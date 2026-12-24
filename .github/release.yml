@@ -1,0 +1,39 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: "⚠️ 破坏性变更 / Breaking Changes"
+      labels:
+        - breaking-change
+        - breaking
+    - title: "✨ 新功能与改进 / Features & Enhancements"
+      labels:
+        - enhancement
+        - feat
+        - feature
+    - title: "🐛 问题修复 / Bug Fixes"
+      labels:
+        - bug
+        - fix
+    - title: "⚡ 性能与体验优化 / Performance & UX"
+      labels:
+        - perf
+        - refactor
+        - accessibility
+    - title: "📝 文档更新 / Documentation"
+      labels:
+        - documentation
+        - docs
+    - title: "🔧 工程与依赖 / Maintenance"
+      labels:
+        - chore
+        - ci
+        - build
+        - dependencies
+    - title: "📦 其他变更 / Other Changes"
+      labels:
+        - "*"

@@ -1,0 +1,23 @@
+# Build outputs & release packaging
+/target/
+/dist/
+/release-assets/
+*.pdb
+
+# Logs & local environment
+*.log
+.env
+.env.*
+
+# Editor & local AI / design scratchpads
+.claude/
+.stitch/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密报告 / Security Advisory
+    url: https://github.com/yangxiaopeipei/statbar/security/advisories/new
+    about: 如发现安全隐患，请勿公开提交 Issue，请通过此入口私密反馈。

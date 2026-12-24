@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify version consistency
+        id: meta
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $manifest = (Select-String -Path app.manifest -Pattern 'assemblyIdentity\s+version="([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $baseVer = ($cargo -split '-')[0]
+          $expectedManifest = "$baseVer.0"
+
+          $lockContent = Get-Content Cargo.lock -Raw
+          $lockMatch = [regex]::Match($lockContent, 'name\s*=\s*"statbar"\r?\nversion\s*=\s*"([^"]+)"')
+          $lockVer = if ($lockMatch.Success) { $lockMatch.Groups[1].Value } else { '' }
+
+          Write-Host "Versions -> Cargo.toml=$cargo | app.manifest=$manifest | Cargo.lock=$lockVer"
+          if ($manifest -ne $expectedManifest) {
+            throw "Version mismatch: Cargo.toml ($cargo) expects app.manifest ($expectedManifest), got ($manifest)"
+          }
+          if ($lockVer -ne $cargo) {
+            throw "Version mismatch: Cargo.toml ($cargo) does not match Cargo.lock ($lockVer)"
+          }
+          "version=$cargo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+
+      - name: Run full test suite
+        run: |
+          $scratch = Join-Path ([IO.Path]::GetTempPath()) ('statbar-ci-test-' + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $env:STATBAR_CONFIG_DIR = $scratch
+            $env:STATBAR_POPUP_DUMP_DIR = $scratch
+            cargo test --locked -- --include-ignored
+          } finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build release binary & verify Win32 metadata
+        run: |
+          cargo build --release --locked
+          $exe = Get-Item target/release/statbar.exe
+          $ver = "${{ steps.meta.outputs.version }}"
+          Write-Host "Embedded FileVersion=$($exe.VersionInfo.FileVersion) | ProductVersion=$($exe.VersionInfo.ProductVersion)"
+          if ($exe.VersionInfo.ProductVersion -ne $ver -or $exe.VersionInfo.FileVersion -ne $ver) {
+            throw "Embedded Win32 version mismatch: expected $ver, got FileVersion=$($exe.VersionInfo.FileVersion), ProductVersion=$($exe.VersionInfo.ProductVersion)"
+          }
+
+      - name: Run Clippy (advisory)
+        continue-on-error: true
+        run: cargo clippy --locked --all-targets

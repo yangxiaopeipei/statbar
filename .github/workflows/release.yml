@@ -1,0 +1,218 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows x64 Portable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify versions & changelog
+        id: meta
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $manifest = (Select-String -Path app.manifest -Pattern 'assemblyIdentity\s+version="([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $baseVer = ($ver -split '-')[0]
+          $expectedManifest = "$baseVer.0"
+          if ($manifest -ne $expectedManifest) {
+            throw "Version mismatch: Cargo.toml ($ver) expects app.manifest ($expectedManifest), got ($manifest)"
+          }
+
+          $lockContent = Get-Content Cargo.lock -Raw
+          $lockMatch = [regex]::Match($lockContent, 'name\s*=\s*"statbar"\r?\nversion\s*=\s*"([^"]+)"')
+          $lockVer = if ($lockMatch.Success) { $lockMatch.Groups[1].Value } else { '' }
+          if ($lockVer -ne $ver) {
+            throw "Version mismatch: Cargo.toml ($ver) does not match Cargo.lock ($lockVer)"
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tagVer = $env:GITHUB_REF_NAME -replace '^v', ''
+            if ($tagVer -ne $ver) {
+              throw "Tag version ($tagVer) does not match Cargo.toml version ($ver)"
+            }
+          }
+
+          if (-not (Test-Path "CHANGELOG.md")) {
+            throw "CHANGELOG.md not found in repository root"
+          }
+          $escapedVer = [regex]::Escape($ver)
+          $lines = Get-Content "CHANGELOG.md" -Encoding utf8
+          $foundHeading = $false
+          $collecting = $false
+          $buf = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines) {
+            if (-not $foundHeading -and $line -match "^##\s+\[$escapedVer\](\s|$)") {
+              $foundHeading = $true
+              $collecting = $true
+              continue
+            }
+            if ($collecting -and $line -match "^##\s+") {
+              break
+            }
+            if ($collecting) {
+              $buf.Add($line)
+            }
+          }
+          if (-not $foundHeading) {
+            throw "CHANGELOG.md is missing a section heading for version [$ver] (expected '## [$ver] ...')"
+          }
+          $changelogSection = ($buf -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($changelogSection)) {
+            throw "CHANGELOG.md section for version [$ver] is empty"
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full test suite
+        run: |
+          $scratch = Join-Path ([IO.Path]::GetTempPath()) ('statbar-release-test-' + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $env:STATBAR_CONFIG_DIR = $scratch
+            $env:STATBAR_POPUP_DUMP_DIR = $scratch
+            cargo test --locked -- --include-ignored
+          } finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          $exe = Get-Item target/release/statbar.exe
+          $ver = "${{ steps.meta.outputs.version }}"
+          Write-Host "Embedded FileVersion=$($exe.VersionInfo.FileVersion) | ProductVersion=$($exe.VersionInfo.ProductVersion)"
+          if ($exe.VersionInfo.ProductVersion -ne $ver -or $exe.VersionInfo.FileVersion -ne $ver) {
+            throw "Embedded Win32 version mismatch: expected $ver, got FileVersion=$($exe.VersionInfo.FileVersion), ProductVersion=$($exe.VersionInfo.ProductVersion)"
+          }
+
+      - name: Package portable ZIP & SHA256 checksums
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $releaseExe = "target/release/statbar.exe"
+          $expectedHash = (Get-FileHash -LiteralPath $releaseExe -Algorithm SHA256).Hash
+
+          $stage = Join-Path $env:RUNNER_TEMP "statbar-portable"
+          if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $releaseExe -Destination "$stage/StatBar.exe"
+          Copy-Item -LiteralPath "README.md" -Destination "$stage/README.md"
+          Copy-Item -LiteralPath "README_EN.md" -Destination "$stage/README_EN.md"
+          Copy-Item -LiteralPath "LICENSE" -Destination "$stage/LICENSE"
+
+          $zipPath = "$outDir/StatBar_${ver}_x64-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath))
+          try {
+            $stream = $archive.GetEntry('StatBar.exe').Open()
+            try { $packedHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+          } finally { $archive.Dispose() }
+          if ($packedHash -ne $expectedHash) {
+            throw "Packaged StatBar.exe hash mismatch ($packedHash != $expectedHash)"
+          }
+
+          $hashes = Get-ChildItem $outDir -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $hashes | Out-File -FilePath "$outDir/SHA256SUMS.txt" -Encoding utf8NoBOM
+          Get-Content "$outDir/SHA256SUMS.txt"
+
+      - name: Generate release notes
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $escapedVer = [regex]::Escape($ver)
+          $lines = Get-Content "CHANGELOG.md" -Encoding utf8
+          $collecting = $false
+          $buf = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines) {
+            if (-not $collecting -and $line -match "^##\s+\[$escapedVer\](\s|$)") {
+              $collecting = $true
+              continue
+            }
+            if ($collecting -and $line -match "^##\s+") {
+              break
+            }
+            if ($collecting) {
+              $buf.Add($line)
+            }
+          }
+          $notes = ($buf -join "`n").Trim()
+
+          $prevTag = ""
+          $oldEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $described = & git describe --tags --abbrev=0 --match "v*.*.*" --exclude "v$ver" 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($described)) {
+            $prevTag = $described.Trim()
+          }
+          $ErrorActionPreference = $oldEap
+
+          $compareLine = if ($prevTag) {
+            "`n`n**Full Changelog**: https://github.com/${{ github.repository }}/compare/$prevTag...v$ver"
+          } else {
+            "`n`n**Full Changelog**: https://github.com/${{ github.repository }}/commits/v$ver"
+          }
+
+          $body = @"
+          ### 更新内容 / What's Changed
+
+          $notes$compareLine
+
+          ---
+
+          ### 下载说明 / Downloads
+
+          - **便携版 / Portable**：``StatBar_${ver}_x64-portable.zip``（解压后直接运行 ``StatBar.exe``，含 ``LICENSE`` 与中英文说明）
+          - **校验文件 / Checksums**：``SHA256SUMS.txt``
+
+          > **Windows SmartScreen 提示**：本发行版由 GitHub Actions 从公开源码自动编译，暂未购买商业代码签名证书。首次运行若出现 SmartScreen 拦截，可点击「更多信息 → 仍要运行」，或核对 ``SHA256SUMS.txt`` / 自行从源码编译。
+          "@
+
+          $body | Out-File -FilePath "release-assets/RELEASE_NOTES.md" -Encoding utf8NoBOM
+          Get-Content "release-assets/RELEASE_NOTES.md" -Encoding utf8
+
+      - name: Upload workflow artifacts (manual dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: statbar-windows-${{ steps.meta.outputs.version }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: StatBar ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: false
+          body_path: release-assets/RELEASE_NOTES.md
+          files: |
+            release-assets/StatBar_${{ steps.meta.outputs.version }}_x64-portable.zip
+            release-assets/SHA256SUMS.txt

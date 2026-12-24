@@ -1,0 +1,716 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::w;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{
+    GetSysColor, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, SYS_COLOR_INDEX,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
+
+// Existing metric/color-choice keys; resolved independently of the semantic roles below.
+pub const BLUE: &str = "#65C5FF";
+pub const PINK: &str = "#FF6B9D";
+pub const MINT: &str = "#5DE0B1";
+pub const GOLD: &str = "#FFC46B";
+pub const CORAL: &str = "#FF9380";
+pub const PURPLE: &str = "#BB9AFF";
+pub const WHITE: &str = "#F4F6FB";
+pub const MUTED: &str = "#A7AFBE";
+
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub canvas: &'static str,
+    pub rail: &'static str,
+    pub card: &'static str,
+    pub card_border: &'static str,
+    pub shell_border: &'static str,
+    pub tile: &'static str,
+    pub selected: &'static str,
+    pub input: &'static str,
+    pub input_border: &'static str,
+    pub line: &'static str,
+    pub ink: &'static str,
+    pub muted: &'static str,
+    pub dim: &'static str,
+    pub accent: &'static str,
+    pub success: &'static str,
+    pub warning: &'static str,
+    pub danger: &'static str,
+    pub chart_blue: &'static str,
+    pub chart_pink: &'static str,
+    pub chart_amber: &'static str,
+    pub chart_mint: &'static str,
+    pub chart_purple: &'static str,
+    pub chart_coral: &'static str,
+    pub track: &'static str,
+    pub quota_track: &'static str,
+    pub preview_bg: &'static str,
+}
+
+// Order matches the six named Palette fields.
+type Series = [&'static str; 6];
+#[cfg(test)]
+const SERIES_KEYS: Series = [BLUE, PINK, GOLD, MINT, PURPLE, CORAL];
+
+struct DataScheme {
+    light: Series,
+    dark: Series,
+}
+
+const CLASSIC: DataScheme = DataScheme {
+    light: [
+        "#0050B0", "#A62451", "#7D3F00", "#006B6D", "#765AA4", "#AF4529",
+    ],
+    dark: [
+        "#67D8F7", "#FF8FBD", "#FFC46B", "#5DEAB3", "#C0A3FF", "#FF9D85",
+    ],
+};
+const OCEAN: DataScheme = DataScheme {
+    light: [
+        "#006AAE", "#523AAC", "#00504F", "#007472", "#25286F", "#004877",
+    ],
+    dark: [
+        "#58D8FF", "#A3ACFF", "#4BDED2", "#61F4CC", "#9AB5D5", "#84EDFF",
+    ],
+};
+const MORANDI: DataScheme = DataScheme {
+    light: [
+        "#4865AF", "#7F3A60", "#856132", "#4D6E62", "#6C5988", "#814638",
+    ],
+    dark: [
+        "#90B6E3", "#DBA3B6", "#E4CC89", "#93E1BB", "#C0C8E4", "#F1A48C",
+    ],
+};
+const MONO: DataScheme = DataScheme {
+    light: [
+        "#181B20", "#44474C", "#26292E", "#53565B", "#35383D", "#62656A",
+    ],
+    dark: [
+        "#B1B2B7", "#DDDFE3", "#BEBFC3", "#EDEEF1", "#CDCFCF", "#FDFDFE",
+    ],
+};
+
+impl Palette {
+    const fn with_data(mut self, colors: Series) -> Self {
+        self.chart_blue = colors[0];
+        self.chart_pink = colors[1];
+        self.chart_amber = colors[2];
+        self.chart_mint = colors[3];
+        self.chart_purple = colors[4];
+        self.chart_coral = colors[5];
+        self
+    }
+}
+
+pub const DARK_PALETTE: Palette = Palette {
+    canvas: "#20232B",
+    rail: "#181B22",
+    card: "#282D37",
+    card_border: "#353B47",
+    shell_border: "#3E4452",
+    tile: "#2C3039",
+    selected: "#35475A",
+    input: "#16191F",
+    input_border: "#7D899A",
+    line: "#3B404B",
+    ink: "#F4F6FB",
+    muted: "#B3BCCB",
+    dim: "#ACB4C3",
+    accent: "#65C5FF",
+    success: "#5DE0B1",
+    warning: "#FFC46B",
+    danger: "#FFA59A",
+    chart_blue: CLASSIC.dark[0],
+    chart_pink: CLASSIC.dark[1],
+    chart_amber: CLASSIC.dark[2],
+    chart_mint: CLASSIC.dark[3],
+    chart_purple: CLASSIC.dark[4],
+    chart_coral: CLASSIC.dark[5],
+    track: "#444A58",
+    quota_track: "#484F5D",
+    preview_bg: "#12161D",
+};
+
+pub const LIGHT_PALETTE: Palette = Palette {
+    canvas: "#EFEFF2",
+    rail: "#E6E8EE",
+    card: "#FCFCFD",
+    card_border: "#DADCE2",
+    shell_border: "#C2C5CE",
+    tile: "#E4E7F0",
+    selected: "#DCEBFF",
+    input: "#FFFFFF",
+    input_border: "#777E89",
+    line: "#D8DBE2",
+    ink: "#1F2329",
+    muted: "#5C6270",
+    dim: "#5E6573",
+    accent: "#0059B8",
+    success: "#086447",
+    warning: "#854B00",
+    danger: "#A3293A",
+    chart_blue: CLASSIC.light[0],
+    chart_pink: CLASSIC.light[1],
+    chart_amber: CLASSIC.light[2],
+    chart_mint: CLASSIC.light[3],
+    chart_purple: CLASSIC.light[4],
+    chart_coral: CLASSIC.light[5],
+    track: "#D7D8DC",
+    quota_track: "#E3E5EA",
+    preview_bg: "#E4E7EE",
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct SystemContrastColors {
+    pub canvas: &'static str,
+    pub ink: &'static str,
+    pub selected: &'static str,
+    pub selected_ink: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct SystemContrast {
+    colors: SystemContrastColors,
+    palette: Palette,
+    light: bool,
+}
+
+thread_local! {
+    static SYSTEM_CONTRAST: Cell<Option<SystemContrast>> = Cell::new(read_system_contrast());
+}
+
+/// Refresh the cached system colors on the UI thread after a theme or system-color change.
+pub fn refresh_system_contrast() {
+    SYSTEM_CONTRAST.with(|cache| cache.set(read_system_contrast()));
+}
+
+pub fn system_high_contrast() -> bool {
+    SYSTEM_CONTRAST.with(|cache| cache.get().is_some())
+}
+
+pub fn system_contrast_colors() -> Option<SystemContrastColors> {
+    SYSTEM_CONTRAST.with(|cache| cache.get().map(|state| state.colors))
+}
+
+pub fn selected_colors(pal: &Palette) -> (&'static str, &'static str) {
+    system_contrast_colors().map_or((pal.selected, pal.accent), |c| (c.selected, c.selected_ink))
+}
+
+fn read_system_contrast() -> Option<SystemContrast> {
+    let size = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let mut state = HIGHCONTRASTW {
+        cbSize: size,
+        ..Default::default()
+    };
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            size,
+            Some((&mut state as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if result.is_err() || state.dwFlags.0 & HCF_HIGHCONTRASTON.0 == 0 {
+        return None;
+    }
+    let colors = SystemContrastColors {
+        canvas: system_color(COLOR_WINDOW),
+        ink: system_color(COLOR_WINDOWTEXT),
+        selected: system_color(COLOR_HIGHLIGHT),
+        selected_ink: system_color(COLOR_HIGHLIGHTTEXT),
+    };
+    Some(SystemContrast {
+        colors,
+        palette: contrast_palette(colors, system_color(COLOR_HOTLIGHT)),
+        light: luminance(colors.canvas) > luminance(colors.ink),
+    })
+}
+
+fn intern_colorref(color: u32) -> &'static str {
+    // Palette's public fields borrow for the lifetime of the process. Keep one hex string per
+    // distinct system color, not one per system-color change.
+    static COLORS: OnceLock<Mutex<HashMap<u32, &'static str>>> = OnceLock::new();
+    let mut colors = COLORS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    colors.entry(color & 0xFFFFFF).or_insert_with(|| {
+        let (r, g, b) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
+        Box::leak(format!("#{r:02X}{g:02X}{b:02X}").into_boxed_str())
+    })
+}
+
+fn system_color(index: SYS_COLOR_INDEX) -> &'static str {
+    intern_colorref(unsafe { GetSysColor(index) })
+}
+
+fn contrast_palette(colors: SystemContrastColors, focus: &'static str) -> Palette {
+    let SystemContrastColors {
+        canvas,
+        ink,
+        selected,
+        ..
+    } = colors;
+    // Older controls draw their text with the same role on both backgrounds. Keep their labels
+    // readable if Windows uses reversed selection ink; callers that can pair the colors use
+    // system_contrast_colors() directly. Focus/active strokes still use system colors.
+    let selected_bg = if contrast(ink, selected) >= 4.5 {
+        selected
+    } else {
+        canvas
+    };
+    let accent = if contrast(focus, canvas).min(contrast(focus, selected_bg)) >= 4.5 {
+        focus
+    } else {
+        ink
+    };
+    Palette {
+        canvas,
+        rail: canvas,
+        card: canvas,
+        tile: canvas,
+        input: canvas,
+        preview_bg: canvas,
+        card_border: ink,
+        shell_border: ink,
+        input_border: ink,
+        line: ink,
+        selected: selected_bg,
+        ink,
+        muted: ink,
+        dim: ink,
+        accent,
+        success: ink,
+        warning: ink,
+        danger: ink,
+        chart_blue: ink,
+        chart_pink: ink,
+        chart_amber: ink,
+        chart_mint: ink,
+        chart_purple: ink,
+        chart_coral: ink,
+        track: canvas,
+        quota_track: canvas,
+    }
+}
+
+fn read_personalize_dword(name: windows::core::PCWSTR) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+pub fn system_taskbar_light() -> bool {
+    if let Some(light) = SYSTEM_CONTRAST.with(|cache| cache.get().map(|state| state.light)) {
+        return light;
+    }
+    read_personalize_dword(w!("SystemUsesLightTheme")) == Some(1)
+}
+
+pub fn system_apps_light() -> bool {
+    if let Some(light) = SYSTEM_CONTRAST.with(|cache| cache.get().map(|state| state.light)) {
+        return light;
+    }
+    read_personalize_dword(w!("AppsUseLightTheme"))
+        .or_else(|| read_personalize_dword(w!("SystemUsesLightTheme")))
+        == Some(1)
+}
+
+pub fn is_light(theme_mode: i32) -> bool {
+    if let Some(light) = SYSTEM_CONTRAST.with(|cache| cache.get().map(|state| state.light)) {
+        return light;
+    }
+    match theme_mode {
+        1 => true,
+        2 => false,
+        _ => system_apps_light(),
+    }
+}
+
+fn resolve_palette(light: bool, scheme: i32) -> Palette {
+    let p = if light { LIGHT_PALETTE } else { DARK_PALETTE };
+    p.with_data(series_for(scheme, light))
+}
+
+pub fn palette(theme_mode: i32) -> Palette {
+    palette_with_scheme(theme_mode, 0)
+}
+
+pub fn palette_with_scheme(theme_mode: i32, scheme: i32) -> Palette {
+    if let Some(palette) = SYSTEM_CONTRAST.with(|cache| cache.get().map(|state| state.palette)) {
+        return palette;
+    }
+    resolve_palette(is_light(theme_mode), scheme)
+}
+
+fn series_for(scheme: i32, light: bool) -> Series {
+    let colors = match scheme {
+        1 => OCEAN,
+        2 => MORANDI,
+        3 => MONO,
+        _ => CLASSIC,
+    };
+    if light {
+        colors.light
+    } else {
+        colors.dark
+    }
+}
+
+#[cfg(test)]
+fn series_index(base: &str) -> Option<usize> {
+    SERIES_KEYS
+        .iter()
+        .position(|key| base.eq_ignore_ascii_case(key))
+}
+
+/// Keep the transparent taskbar independent from the opaque chart palettes.
+pub fn strip_accent(base_accent: &'static str, scheme: i32) -> &'static str {
+    match scheme {
+        1 => match base_accent {
+            BLUE => "#38BDF8",
+            PINK | PURPLE => "#818CF8",
+            GOLD => "#22D3EE",
+            CORAL => "#60A5FA",
+            MINT => "#2DD4BF",
+            _ => base_accent,
+        },
+        2 => match base_accent {
+            BLUE => "#6C95BF",
+            PURPLE => "#9A89B8",
+            GOLD => "#C8A064",
+            PINK | CORAL => "#C97B84",
+            MINT => "#68A48F",
+            _ => base_accent,
+        },
+        3 => "#CBD5E1",
+        _ => base_accent,
+    }
+}
+
+fn strip_dark_ink(color: &str) -> &str {
+    match color {
+        GOLD => "#D97706",
+        CORAL => "#E04F5F",
+        PINK => "#D6336C",
+        BLUE | "#38BDF8" => "#0070E0",
+        PURPLE | "#818CF8" => "#7C3AED",
+        MINT | "#2DD4BF" => "#0D9668",
+        "#22D3EE" => "#0891B2",
+        "#60A5FA" => "#2563EB",
+        "#CBD5E1" => "#334155",
+        "#6C95BF" => "#4E79A7",
+        "#9A89B8" => "#7A689C",
+        "#C8A064" => "#A97D38",
+        "#C97B84" => "#B05B66",
+        "#68A48F" => "#478570",
+        WHITE => "#1E2430",
+        MUTED => "#5E6778",
+        "#D8E6FA" => "#556A84",
+        "#D5D9FF" => "#555FA0",
+        _ => color,
+    }
+}
+
+pub fn strip_ink(color: &str, light: bool) -> &str {
+    if let Some(system) = system_contrast_colors() {
+        system.ink
+    } else if light {
+        strip_dark_ink(color)
+    } else {
+        color
+    }
+}
+
+/// Adapt built-in ink on a light Windows taskbar; preserve unknown custom colors.
+#[cfg(test)]
+fn dark_ink(color: &str) -> &str {
+    if let Some(i) = series_index(color) {
+        return CLASSIC.light[i];
+    }
+    match color {
+        WHITE => LIGHT_PALETTE.ink,
+        MUTED => LIGHT_PALETTE.muted,
+        "#D8E6FA" => "#556A84",
+        "#D5D9FF" => "#555FA0",
+        _ => color,
+    }
+}
+
+#[cfg(test)]
+pub fn taskbar_ink(color: &str, light_taskbar: bool) -> &str {
+    if let Some(colors) = system_contrast_colors() {
+        colors.ink
+    } else if light_taskbar {
+        dark_ink(color)
+    } else {
+        color
+    }
+}
+
+fn linear_rgb(c: D2D1_COLOR_F) -> [f32; 3] {
+    [c.r, c.g, c.b].map(|s| {
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+fn rgb_luminance(color: D2D1_COLOR_F) -> f32 {
+    let [r, g, b] = linear_rgb(color);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn luminance(hex: &str) -> f32 {
+    rgb_luminance(hex_color(hex))
+}
+
+pub fn rgb_contrast(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
+    let (a, b) = (rgb_luminance(a), rgb_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub fn contrast(a: &str, b: &str) -> f32 {
+    rgb_contrast(hex_color(a), hex_color(b))
+}
+
+pub fn hex_color(hex: &str) -> D2D1_COLOR_F {
+    let s = hex.trim_start_matches('#');
+    let (a, r, g, b) = if s.len() == 8 {
+        (
+            u8::from_str_radix(&s[0..2], 16).unwrap_or(255),
+            u8::from_str_radix(&s[2..4], 16).unwrap_or(255),
+            u8::from_str_radix(&s[4..6], 16).unwrap_or(255),
+            u8::from_str_radix(&s[6..8], 16).unwrap_or(255),
+        )
+    } else if s.len() == 6 {
+        (
+            255,
+            u8::from_str_radix(&s[0..2], 16).unwrap_or(255),
+            u8::from_str_radix(&s[2..4], 16).unwrap_or(255),
+            u8::from_str_radix(&s[4..6], 16).unwrap_or(255),
+        )
+    } else {
+        (255, 255, 255, 255)
+    };
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a as f32 / 255.0,
+    }
+}
+
+pub fn hex_with_alpha(hex: &str, alpha: f32) -> D2D1_COLOR_F {
+    let mut c = hex_color(hex);
+    c.a = alpha.clamp(0.0, 1.0);
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn semantic_inks(p: Palette) -> [&'static str; 7] {
+        [
+            p.ink, p.muted, p.dim, p.accent, p.success, p.warning, p.danger,
+        ]
+    }
+
+    fn chart_inks(p: Palette) -> Series {
+        [
+            p.chart_blue,
+            p.chart_pink,
+            p.chart_amber,
+            p.chart_mint,
+            p.chart_purple,
+            p.chart_coral,
+        ]
+    }
+
+    #[test]
+    fn hex_parsing_handles_rgb_and_argb() {
+        let c = hex_color("#65C5FF");
+        assert!((c.a - 1.0).abs() < 1e-4);
+        assert!((c.r - 101.0 / 255.0).abs() < 1e-4);
+        let c2 = hex_color("#4065C5FF");
+        assert!((c2.a - 64.0 / 255.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dark_ink_maps_taskbar_colors() {
+        assert_eq!(dark_ink(WHITE), LIGHT_PALETTE.ink);
+        assert_eq!(dark_ink(BLUE), CLASSIC.light[0]);
+        assert_eq!(dark_ink("#123456"), "#123456");
+    }
+
+    #[test]
+    fn semantic_text_and_required_boundaries_have_contrast() {
+        for p in [LIGHT_PALETTE, DARK_PALETTE] {
+            for bg in [p.canvas, p.rail, p.card, p.tile, p.input, p.selected] {
+                for ink in semantic_inks(p) {
+                    assert!(contrast(ink, bg) >= 4.5, "{ink} on {bg}");
+                }
+            }
+            for bg in [p.card, p.tile, p.input] {
+                assert!(contrast(p.input_border, bg) >= 3.0, "input border on {bg}");
+            }
+        }
+    }
+
+    #[test]
+    fn schemes_change_only_data_colors() {
+        for light in [true, false] {
+            let classic = resolve_palette(light, 0);
+            for scheme in 0..=3 {
+                let p = resolve_palette(light, scheme);
+                assert_eq!(semantic_inks(p), semantic_inks(classic));
+                assert_eq!(chart_inks(p), series_for(scheme, light));
+                for bg in [p.card, p.tile, p.selected] {
+                    for color in chart_inks(p) {
+                        assert!(
+                            contrast(color, bg) >= 4.5,
+                            "light={light} scheme={scheme}: {color} on {bg}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_ne!(series_for(0, true), series_for(0, false));
+    }
+
+    // Machado et al. (2009), full-severity protanopia/deuteranopia on linear sRGB.
+    const PROTANOPIA: [[f32; 3]; 3] = [
+        [0.152286, 1.052583, -0.204868],
+        [0.114503, 0.786281, 0.099216],
+        [-0.003882, -0.048116, 1.051998],
+    ];
+    const DEUTERANOPIA: [[f32; 3]; 3] = [
+        [0.367322, 0.860646, -0.227968],
+        [0.280085, 0.672501, 0.047413],
+        [-0.011820, 0.042940, 0.968881],
+    ];
+
+    fn transform(m: [[f32; 3]; 3], [r, g, b]: [f32; 3]) -> [f32; 3] {
+        m.map(|[x, y, z]| x * r + y * g + z * b)
+    }
+
+    fn simulated_lab(hex: &str, simulation: [[f32; 3]; 3]) -> [f32; 3] {
+        let rgb = transform(simulation, linear_rgb(hex_color(hex))).map(|s| s.clamp(0.0, 1.0));
+        // OKLab's perceptual axes make distances meaningful across hue and lightness.
+        let lms = transform(
+            [
+                [0.4122215, 0.5363325, 0.0514460],
+                [0.2119035, 0.6806995, 0.1073970],
+                [0.0883025, 0.2817188, 0.6299787],
+            ],
+            rgb,
+        )
+        .map(f32::cbrt);
+        transform(
+            [
+                [0.2104543, 0.7936178, -0.0040720],
+                [1.9779985, -2.4285922, 0.4505937],
+                [0.0259040, 0.7827718, -0.8086758],
+            ],
+            lms,
+        )
+    }
+
+    #[test]
+    fn data_marks_contrast_and_categories_survive_color_vision_simulation() {
+        for light in [true, false] {
+            let taskbar = if light { LIGHT_PALETTE } else { DARK_PALETTE };
+            let surfaces = [taskbar.preview_bg, taskbar.card, taskbar.track, taskbar.quota_track];
+            for scheme in 0..=3 {
+                let colors = series_for(scheme, light);
+                for a in colors {
+                    for &bg in &surfaces {
+                        assert!(
+                            contrast(a, bg) >= 3.0,
+                            "scheme={scheme} light={light}: {a} on {bg}"
+                        );
+                    }
+                }
+                for matrix in [PROTANOPIA, DEUTERANOPIA] {
+                    for (i, &a) in colors.iter().enumerate() {
+                        for &b in &colors[i + 1..] {
+                            let [l1, a1, b1] = simulated_lab(a, matrix);
+                            let [l2, a2, b2] = simulated_lab(b, matrix);
+                            let distance =
+                                ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2))
+                                    .sqrt();
+                            // Project guardrails, not WCAG thresholds. Compare all pairs because
+                            // chart order varies. Mono packs six levels into the usable text
+                            // contrast range and needs labels/separators in addition to lightness.
+                            let minimum = if scheme == 3 { 0.04 } else { 0.05 };
+                            assert!(distance >= minimum, "scheme={scheme} light={light}: {a} vs {b}: {distance:.3}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_contrast_uses_opaque_system_color_pairs() {
+        assert_eq!(intern_colorref(0x00563412), "#123456");
+        for (canvas, ink) in [("#000000", "#FFFFFF"), ("#FFFFFF", "#000000")] {
+            let colors = SystemContrastColors {
+                canvas,
+                ink,
+                selected: ink,
+                selected_ink: canvas,
+            };
+            let p = contrast_palette(colors, ink);
+            assert_eq!(p.canvas, canvas);
+            assert_eq!(p.preview_bg, canvas);
+            assert_eq!(p.input_border, ink);
+            assert!(contrast(colors.selected_ink, colors.selected) >= 4.5);
+            assert_eq!(chart_inks(p), [ink; 6]);
+            assert!(contrast(p.accent, p.selected) >= 4.5);
+
+            let light = luminance(canvas) > luminance(ink);
+            SYSTEM_CONTRAST.with(|cache| {
+                let old = cache.replace(Some(SystemContrast {
+                    colors,
+                    palette: p,
+                    light,
+                }));
+                let mode = if light { 2 } else { 1 };
+                let actual = (
+                    is_light(mode),
+                    palette_with_scheme(mode, 2).canvas,
+                    strip_ink(BLUE, !light),
+                    taskbar_ink(WHITE, !light),
+                );
+                cache.set(old);
+                assert_eq!(actual, (light, canvas, ink, ink));
+            });
+        }
+    }
+}
