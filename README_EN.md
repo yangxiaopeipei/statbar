@@ -18,10 +18,22 @@ No external runtime, no WebView, single portable executable transparently embedd
 
 ---
 
-<!--
 ## Screenshots
 
-> Drop screenshots and demo GIF into `docs/images/` (see `docs/images/README.md`), then remove the HTML comment wrapper around this section.
+<div align="center">
+  <img src="docs/images/preview-system.png" alt="StatBar System Monitoring (CPU / Memory / GPU)" width="840" />
+</div>
+
+| Physical Disks & Volumes (Dark / Light) | Laptop Power & Wireless Peripherals |
+| :---: | :---: |
+| ![Physical Disks and Volumes](docs/images/preview-disk.png) | ![Laptop Power and Wireless Peripherals](docs/images/preview-power.png) |
+
+| Live Weather & Direct2D Vector Icons | AI Quotas & Magpie Gateway Usage |
+| :---: | :---: |
+| ![Live Weather and Vector Icons](docs/images/preview-weather.png) | ![AI Quotas and Usage](docs/images/preview-ai.png) |
+
+<!--
+Optional live taskbar screenshot & demo GIF (drop into docs/images/, see docs/images/README.md):
 
 <div align="center">
   <img src="docs/images/hero-taskbar.png" alt="StatBar Taskbar Overview" width="840" />
@@ -32,14 +44,6 @@ No external runtime, no WebView, single portable executable transparently embedd
 <div align="center">
   <img src="docs/images/demo.gif" alt="StatBar Demo" width="760" />
 </div>
-
-| System & Disk Details (CPU / Memory / GPU / Disk) | Network & Diagnostics |
-| :---: | :---: |
-| ![System and Disk Details](docs/images/popup-system.png) | ![Network and Diagnostics](docs/images/popup-network.png) |
-
-| Weather & Device Power | AI Usage & Native Settings |
-| :---: | :---: |
-| ![Weather and Device Power](docs/images/popup-weather-power.png) | ![AI Usage and Settings](docs/images/popup-ai-settings.png) |
 -->
 
 ## Highlights

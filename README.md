@@ -18,13 +18,25 @@
 
 ---
 
-<!--
 ## 界面预览
 
-> 将截图与演示 GIF 放入 `docs/images/`（清单见 `docs/images/README.md`）后，删除本段前后的 HTML 注释即可启用展示。
+<div align="center">
+  <img src="docs/images/preview-system.png" alt="StatBar 系统监控详情（CPU / 内存 / GPU）" width="840" />
+</div>
+
+| 物理磁盘与卷监控（深 / 浅色主题） | 电脑电源与无线外设电量 |
+| :---: | :---: |
+| ![物理磁盘与卷监控](docs/images/preview-disk.png) | ![电源与外设电量](docs/images/preview-power.png) |
+
+| 实时天气与 Direct2D 矢量图标 | AI 额度与 Magpie 网关用量 |
+| :---: | :---: |
+| ![实时天气与矢量图标](docs/images/preview-weather.png) | ![AI 额度与用量](docs/images/preview-ai.png) |
+
+<!--
+如需补充实机任务栏截图或交互 GIF，放入 docs/images/（详见 docs/images/README.md）后取消本段注释即可：
 
 <div align="center">
-  <img src="docs/images/hero-taskbar.png" alt="StatBar 任务栏监控预览" width="840" />
+  <img src="docs/images/hero-taskbar.png" alt="StatBar 任务栏嵌入效果" width="840" />
 </div>
 
 <br/>
@@ -32,14 +44,6 @@
 <div align="center">
   <img src="docs/images/demo.gif" alt="StatBar 交互演示" width="760" />
 </div>
-
-| 系统与磁盘详情（CPU / 内存 / GPU / 磁盘） | 网络速率与连通性诊断 |
-| :---: | :---: |
-| ![系统与磁盘详情](docs/images/popup-system.png) | ![网络与诊断](docs/images/popup-network.png) |
-
-| 天气预报与外设电量 | AI 用量与原生集中设置 |
-| :---: | :---: |
-| ![天气与外设电量](docs/images/popup-weather-power.png) | ![AI 用量与设置](docs/images/popup-ai-settings.png) |
 -->
 
 ## 核心特性
