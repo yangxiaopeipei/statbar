@@ -18,6 +18,30 @@ No external runtime, no WebView, single portable executable transparently embedd
 
 ---
 
+<!--
+## Screenshots
+
+> Drop screenshots and demo GIF into `docs/images/` (see `docs/images/README.md`), then remove the HTML comment wrapper around this section.
+
+<div align="center">
+  <img src="docs/images/hero-taskbar.png" alt="StatBar Taskbar Overview" width="840" />
+</div>
+
+<br/>
+
+<div align="center">
+  <img src="docs/images/demo.gif" alt="StatBar Demo" width="760" />
+</div>
+
+| System & Disk Details (CPU / Memory / GPU / Disk) | Network & Diagnostics |
+| :---: | :---: |
+| ![System and Disk Details](docs/images/popup-system.png) | ![Network and Diagnostics](docs/images/popup-network.png) |
+
+| Weather & Device Power | AI Usage & Native Settings |
+| :---: | :---: |
+| ![Weather and Device Power](docs/images/popup-weather-power.png) | ![AI Usage and Settings](docs/images/popup-ai-settings.png) |
+-->
+
 ## Highlights
 
 | Module | Details |

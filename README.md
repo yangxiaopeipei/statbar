@@ -18,6 +18,30 @@
 
 ---
 
+<!--
+## 界面预览
+
+> 将截图与演示 GIF 放入 `docs/images/`（清单见 `docs/images/README.md`）后，删除本段前后的 HTML 注释即可启用展示。
+
+<div align="center">
+  <img src="docs/images/hero-taskbar.png" alt="StatBar 任务栏监控预览" width="840" />
+</div>
+
+<br/>
+
+<div align="center">
+  <img src="docs/images/demo.gif" alt="StatBar 交互演示" width="760" />
+</div>
+
+| 系统与磁盘详情（CPU / 内存 / GPU / 磁盘） | 网络速率与连通性诊断 |
+| :---: | :---: |
+| ![系统与磁盘详情](docs/images/popup-system.png) | ![网络与诊断](docs/images/popup-network.png) |
+
+| 天气预报与外设电量 | AI 用量与原生集中设置 |
+| :---: | :---: |
+| ![天气与外设电量](docs/images/popup-weather-power.png) | ![AI 用量与设置](docs/images/popup-ai-settings.png) |
+-->
+
 ## 核心特性
 
 | 模块 | 说明 |
