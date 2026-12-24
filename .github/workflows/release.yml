@@ -171,6 +171,7 @@ jobs:
           if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($described)) {
             $prevTag = $described.Trim()
           }
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $oldEap
 
           $compareLine = if ($prevTag) {
