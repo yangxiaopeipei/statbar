@@ -77,6 +77,7 @@ pub enum PopupAction {
     Process(u32, u64, String),
     OpenVolume(String),
     RefreshNetwork(bool),
+    SelectDevice(String),
     SelectDisk(Option<String>),
     SelectAiProvider(String),
     SelectAiPeriod(crate::ai::magpie::MagpiePeriod),
@@ -112,7 +113,7 @@ impl ChartInput<'_> {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Focus {
     Action(PopupAction, usize),
     Chart(usize),
@@ -146,6 +147,7 @@ pub struct DetailPopup {
     charts: Vec<Chart>,
     page: usize,
     focus: Option<Focus>,
+    keyboard_focus: bool,
     chart_sample: Option<usize>,
     pressed: Option<usize>,
     hovered: Option<usize>,
@@ -174,6 +176,7 @@ impl DetailPopup {
             charts: Vec::new(),
             page: 0,
             focus: None,
+            keyboard_focus: false,
             chart_sample: None,
             pressed: None,
             hovered: None,
@@ -224,9 +227,31 @@ impl DetailPopup {
         ai: &AiModule,
         prefs: &Prefs,
     ) {
+        let keep_tab_focus = self.keyboard_focus
+            && matches!(&self.focus, Some(Focus::Action(PopupAction::SelectDevice(k), _)) if k == &key);
         self.set_page(0);
+        if keep_tab_focus {
+            self.focus = Some(Focus::Action(PopupAction::SelectDevice(key.clone()), 0));
+            self.keyboard_focus = true;
+            self.reveal_focus = true;
+        }
         self.active_key = Some(key);
+        self.sync_device_selection(power, prefs);
         self.render(gfx, monitor, weather, power, ai, prefs);
+    }
+
+    pub fn sync_device_selection(&mut self, power: &PowerModule, prefs: &Prefs) -> bool {
+        let Some(id) = self.active_key.as_deref().and_then(|k| k.strip_prefix("power:")) else {
+            return false;
+        };
+        if matches!(id, "pc" | "@all") || power.data.as_ref().is_none_or(|info| {
+            info.visible_devices(prefs).any(|d| d.id == id)
+        }) {
+            return false;
+        }
+        self.set_page(0);
+        self.active_key = Some("power:@all".into());
+        true
     }
 
     pub fn close(&mut self) {
@@ -279,6 +304,7 @@ impl DetailPopup {
         self.page = page;
         self.feedback = None;
         self.focus = None;
+        self.keyboard_focus = false;
         self.chart_sample = None;
         self.hover_dip = None;
         self.pressed = None;
@@ -299,8 +325,10 @@ impl DetailPopup {
             (None, false) => 0,
         };
         self.focus = Some(stops[next].0.clone());
+        self.keyboard_focus = true;
         self.chart_sample = None;
         self.hover_dip = None;
+        self.hovered = None;
         self.reveal_focus = true;
     }
 
@@ -320,7 +348,9 @@ impl DetailPopup {
             let last = chart.samples - 1;
             let index = self.chart_sample.unwrap_or(last).min(last);
             self.chart_sample = Some((index as i32 + step).clamp(0, last as i32) as usize);
+            self.keyboard_focus = true;
             self.hover_dip = None;
+            self.hovered = None;
             self.reveal_focus = true;
         }
     }
@@ -347,12 +377,14 @@ impl DetailPopup {
     }
 
     pub fn pointer_down(&mut self, x: i32, y: i32) {
+        self.keyboard_focus = false;
         self.update_hover(x, y);
         self.pressed = self.hovered;
     }
 
     pub fn pointer_up(&mut self, x: i32, y: i32) -> PopupAction {
         let pressed = self.pressed.take();
+        self.keyboard_focus = false;
         self.update_hover(x, y);
         if let Some(i) = pressed.filter(|i| Some(*i) == self.hovered) {
             let action = self.hits[i].action.clone();
@@ -421,10 +453,9 @@ impl DetailPopup {
         let _ = unsafe { GetDpiForMonitor(monitor_handle, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
         let dpi = if dx > 0 { dx } else { unsafe { GetDpiForWindow(self.hwnd) }.max(96) } as f32;
         let scale = dpi / 96.0;
-        let width_frame = layout::fit(self.anchor, mi.rcWork, scale, 360.0);
         let (footer, page) = footer_layout(&key, power, prefs, self.page);
         self.page = page;
-        let layout = body_layout(&key, monitor, weather, power, ai, prefs, page, width_frame.shell_width - CARD_PAD * 2.0);
+        let layout = body_layout(&key, monitor, weather, power, ai, prefs, page);
         let body_height = layout.height;
         let frame = layout::fit(self.anchor, mi.rcWork, scale, layout::HEADER + body_height + footer);
         let p = frame.pad;
@@ -749,9 +780,7 @@ mod navigation_tests {
         assert_eq!(layout::scroll_into_view(popup.charts[1].rect, viewport, 0.0, 90.0), 60.0);
     }
 
-    #[test]
-    fn five_device_fixture_renders_two_pages_with_fixed_footer_at_175_percent() {
-        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+    fn five_devices() -> PowerModule {
         use crate::power::{Peripheral, PowerInfo};
 
         let mut power = PowerModule::new();
@@ -761,10 +790,147 @@ mod navigation_tests {
             full_mwh: None, remaining_mwh: None, rate_mw: None,
             devices: (0..5).map(|i| Peripheral {
                 id: i.to_string(), name: format!("外设 {i} · 名称较长的蓝牙设备"), receiver: None,
-                level: (i != 4).then_some(i * 20), connected: Some(i != 4),
-                charging: i == 2, unavailable: i == 4, offline: i == 4, cached: false,
+                level: Some(i * 20), connected: Some(true),
+                charging: i == 2, unavailable: false, offline: false, cached: false,
             }).collect(),
         });
+        power
+    }
+
+    #[test]
+    fn device_footer_uses_the_active_connection_and_short_labels() {
+        let mut power = five_devices();
+        power.data.as_mut().unwrap().devices[0].receiver = Some("USB".into());
+        let receiver = devices::footer_actions(&power, "0", false);
+        assert_eq!(receiver, [("管理设备", PopupAction::OpenSettings(DEVICES_KEY.into()))]);
+        for id in ["1", "@all"] {
+            let actions = devices::footer_actions(&power, id, true);
+            assert_eq!(actions[0].0, "管理");
+            assert_eq!(actions[1], ("蓝牙", PopupAction::OpenUrl("ms-settings:bluetooth")));
+        }
+        assert_eq!(devices::footer_actions(&power, "pc", false)[1],
+            ("电源设置", PopupAction::OpenUrl("ms-settings:powersleep")));
+    }
+
+    #[test]
+    fn device_tabs_skip_offline_and_removed_devices_and_stay_in_one_row() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+
+        let mut power = five_devices();
+        power.data.as_mut().unwrap().devices[4].offline = true;
+        power.data.as_mut().unwrap().devices.reverse();
+        let mut prefs = Prefs::default();
+        prefs.remove_battery("1");
+        prefs.remove_battery("3");
+        prefs.battery_names.insert("0".into(), "鼠标".into());
+        let monitor = MonitorModule::new();
+        let weather = WeatherModule::new(&prefs);
+        let ai = AiModule::new();
+        let gfx = Graphics::new().unwrap();
+        let pal = palette_with_scheme(1, 0);
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let mut popup = DetailPopup::new("fixture");
+        popup.dpi = 168.0;
+        let key = "power:0";
+        let layout = body_layout(key, &monitor, &weather, &power, &ai, &prefs, 0);
+        popup.viewport = D2D_RECT_F { left: 0.0, top: 0.0, right: 250.0, bottom: layout.height };
+        gfx.paint_dc_buffered(dc, 438, 480, popup.dpi, |g, _, _| {
+            let mut input = ChartInput { pointer: None, focused: None, charts: &mut popup.charts };
+            draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, true,
+                0.0, 0.0, 250.0, &layout, 0.0, &mut popup.hits, &mut input, 0);
+        }).unwrap();
+        unsafe { let _ = DeleteDC(dc); }
+        popup.body_hits = 0..popup.hits.len();
+        let targets: Vec<_> = popup.hits.iter().filter_map(|hit| match &hit.action {
+            PopupAction::SelectDevice(key) => Some(key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(targets, ["power:@all", "power:pc", "power:0", "power:2"]);
+        let last = popup.hits[3].rect;
+        assert!(last.top >= 3.0 && last.bottom <= devices::TABS_HEIGHT - 3.0);
+        assert_eq!(devices::name_hint(&gfx, &power, &prefs, "power:2", &popup.hits[3]),
+            Some("外设 2 · 名称较长的蓝牙设备"));
+        assert_eq!(devices::name_hint(&gfx, &power, &prefs, "power:0", &popup.hits[2]), None);
+        assert_eq!(popup.hits.len(), 4);
+        assert_eq!(last.top, popup.hits[1].rect.top);
+        let (x, y) = ((last.left * 1.75) as i32 + 4, (last.top * 1.75) as i32 + 4);
+        popup.pointer_down(x, y);
+        assert_eq!(popup.pointer_up(x, y), PopupAction::SelectDevice("power:2".into()));
+        popup.focus_next(true);
+        let next = PopupAction::SelectDevice("power:0".into());
+        assert_eq!(popup.focused_action(), next);
+        popup.switch_section("power:0".into(), &gfx, &monitor, &weather, &power, &ai, &prefs);
+        assert!(popup.keyboard_focus);
+        assert_eq!(popup.focused_action(), next);
+
+        prefs.remove_battery("2");
+        let single = body_layout(key, &monitor, &weather, &power, &ai, &prefs, 0);
+        assert_eq!(layout.height, single.height);
+        assert!(!popup.sync_device_selection(&power, &prefs));
+        power.data.as_mut().unwrap().devices.last_mut().unwrap().connected = Some(false);
+        assert!(popup.sync_device_selection(&power, &prefs));
+        assert_eq!(popup.active_key.as_deref(), Some("power:@all"));
+        assert!(popup.focus.is_none());
+    }
+
+    #[test]
+    fn battery_layout_omits_utilization_and_peripheral_history() {
+        let mut power = five_devices();
+        let mut prefs = Prefs::default();
+        let monitor = MonitorModule::new();
+        let weather = WeatherModule::new(&prefs);
+        let ai = AiModule::new();
+        let layout = |key, power: &PowerModule, prefs: &Prefs| body_layout(key, &monitor, &weather, power, &ai, prefs, 0);
+        let pc = layout("power:pc", &power, &prefs);
+        assert!(pc.top("watts", 0.0).is_some());
+        assert!(pc.top("processes", 0.0).is_none());
+        let before = layout("power:0", &power, &prefs);
+        assert!(before.top("trend", 0.0).is_none());
+        prefs.battery_names.insert("0".into(), "鼠标".into());
+        power.sampled_at = Some(chrono::Local::now());
+        let full = layout("power:0", &power, &prefs);
+        assert_eq!(full.height - before.height, 48.0);
+        prefs.toggle_card("power:0", "info");
+        let summary = layout("power:0", &power, &prefs);
+        assert!(summary.top("info", 0.0).is_none());
+        assert_eq!(summary.height, devices::TABS_HEIGHT + devices::SUMMARY_HEIGHT + 12.0);
+    }
+
+    #[test]
+    fn desktop_power_and_overview_can_switch_without_a_battery_or_peripherals() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+
+        let mut power = five_devices();
+        power.data.as_mut().unwrap().devices.clear();
+        let prefs = Prefs::default();
+        let monitor = MonitorModule::new();
+        let weather = WeatherModule::new(&prefs);
+        let ai = AiModule::new();
+        let gfx = Graphics::new().unwrap();
+        let pal = palette_with_scheme(2, 0);
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        for key in ["power:@all", "power:pc"] {
+            let layout = body_layout(key, &monitor, &weather, &power, &ai, &prefs, 0);
+            let mut hits = Vec::new();
+            gfx.paint_dc_buffered(dc, 338, layout.height as i32, 96.0, |g, _, _| {
+                let mut input = ChartInput { pointer: None, focused: None, charts: &mut Vec::new() };
+                draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, false,
+                    0.0, 0.0, 338.0, &layout, 0.0, &mut hits, &mut input, 0);
+            }).unwrap();
+            assert_eq!(hits[0].action, PopupAction::SelectDevice("power:@all".into()));
+            assert_eq!(hits[1].action, PopupAction::SelectDevice("power:pc".into()));
+            if key == "power:pc" {
+                assert_eq!(hits.len(), 2);
+            }
+        }
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
+    fn five_device_fixture_renders_two_pages_with_fixed_footer_at_175_percent() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+
+        let power = five_devices();
         let mut prefs = Prefs::default();
         prefs.ui_font_size = 14;
         let weather = WeatherModule::new(&prefs);
@@ -779,7 +945,7 @@ mod navigation_tests {
             prefs.theme_mode = mode;
             let pal = palette_with_scheme(mode, 0);
             let (footer, _) = footer_layout("power:@all", &power, &prefs, 0);
-            let body = devices::devices_height(&power, &prefs, 0, POPUP_WIDTH_DIP - 24.0);
+            let body = devices::devices_height(&power, &prefs, 0);
             let frame = layout::fit(anchor, work, 1.75, layout::HEADER + body + footer);
             let p = frame.pad;
             let x = p + CARD_PAD;
@@ -807,6 +973,9 @@ mod navigation_tests {
                     draw_scroll_indicator(g, &pal, viewport, scroll, max);
                 }).unwrap();
                 assert!(popup.hits.iter().any(|h| h.action == PopupAction::Page(1 - page) && h.rect.top >= viewport.bottom));
+                let tabs: Vec<_> = popup.hits.iter().filter(|h| matches!(h.action, PopupAction::SelectDevice(_))).collect();
+                assert!(tabs.iter().all(|hit| hit.rect.top == tabs[0].rect.top));
+                assert_eq!(tabs.last().unwrap().action, PopupAction::SelectDevice("power:3".into()));
                 assert!(popup.hits.iter().any(|h| h.action == PopupAction::RefreshCurrent && h.rect.bottom <= bottom));
                 for (i, hit) in popup.hits.iter().enumerate() {
                     if popup.body_hits.contains(&i) && layout::intersects(hit.rect, viewport).is_none() {
@@ -1156,7 +1325,7 @@ mod navigation_tests {
         let bitmap = unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
         let old = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
 
-        let light_h = body_layout("system:CPU", &monitor, &weather, &power, &ai, &prefs, 0, 338.0);
+        let light_h = body_layout("system:CPU", &monitor, &weather, &power, &ai, &prefs, 0);
         let mut light_charts = Vec::new();
         let mut hits = Vec::new();
         let pal_light = palette_with_scheme(1, 0);
@@ -1494,7 +1663,7 @@ mod navigation_tests {
                 let (footer, page) = footer_layout(key, &power, &prefs, 0);
                 let shell_w = POPUP_WIDTH_DIP;
                 let cw = shell_w - CARD_PAD * 2.0;
-                let body_h = body_layout(key, &monitor, &weather, &power, &ai, &prefs, page, cw);
+                let body_h = body_layout(key, &monitor, &weather, &power, &ai, &prefs, page);
                 let shell_h = layout::HEADER + body_h.height + footer;
                 let pad = SHADOW_PAD;
                 let phys_w = ((shell_w + 2.0 * pad) * scale).ceil() as i32;
@@ -1532,10 +1701,19 @@ mod navigation_tests {
                 assert!(hits.iter().all(|h| h.rect.bottom <= bottom && h.rect.right <= pad + shell_w
                     && h.rect.left >= pad && h.rect.top >= pad && h.rect.top < h.rect.bottom), "{mode_name} {tag}");
                 let has = |f: fn(&PopupAction) -> bool| hits.iter().any(|h| f(&h.action));
-                if matches!(tag, "cpu" | "mem" | "disk" | "power_pc") {
+                if matches!(tag, "cpu" | "mem" | "disk") {
                     assert!(has(|a| matches!(a, PopupAction::Process(..))), "{tag}");
                 }
-                if matches!(tag, "net" | "cpu") {
+                if key.starts_with("power:") {
+                    assert!(!has(|a| matches!(a, PopupAction::Process(..))));
+                    if tag == "peripheral" { assert!(charts.is_empty()); }
+                    let tabs: Vec<_> = hits.iter().filter_map(|h| match &h.action {
+                        PopupAction::SelectDevice(key) => Some(key.as_str()),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(tabs, ["power:@all", "power:pc", "power:node75hp-19f5-2620", "power:vxe-3554-f58a"]);
+                }
+                if tag == "net" || (tag == "cpu" && monitor.processor_name() != "CPU") {
                     assert!(has(|a| matches!(a, PopupAction::Copy(_))), "{tag}");
                 }
                 if tag == "ai" {
@@ -1859,49 +2037,55 @@ fn draw_popup_footer(gfx: &Graphics, key: &str, weather: &WeatherModule, power: 
     if key == "power:@all" && bottom - top >= layout::PAGING_FOOTER - 1.0 {
         devices::draw_footer(gfx, family, pal, power, prefs, x, top + 3.0, cw, hits, page);
     }
-    let has_online_periph = power.data.as_ref().is_some_and(|info| {
-        info.devices
-            .iter()
-            .any(|d| !prefs.is_battery_removed(&d.id) && d.connected != Some(false))
-    });
-    let (items, loading): (Vec<(&str, Option<Icon>, PopupAction)>, _) = match key {
-        "weather" => (vec![("Open-Meteo", Some(Icon::ArrowUpRight), PopupAction::OpenUrl("https://open-meteo.com/"))], weather.loading),
-        "power:@all" => (vec![("管理设备", None, PopupAction::OpenSettings(DEVICES_KEY.into())), ("蓝牙设置", Some(Icon::ArrowUpRight), PopupAction::OpenUrl("ms-settings:bluetooth"))], power.is_loading()),
-        "power:pc" => (
-            if has_online_periph && prefs.card_visible(key, "devices") {
-                vec![]
-            } else {
-                vec![("全部设备", None, PopupAction::OpenSection("power:@all".into()))]
-            },
-            power.is_loading(),
-        ),
-        k if k.starts_with("power:") => (vec![("全部设备", None, PopupAction::OpenSection("power:@all".into())),
-            ("电脑电源", None, PopupAction::OpenSection("power:pc".into()))], power.is_loading()),
-        k if k.starts_with("ai:") => (vec![("AI 服务", None, PopupAction::OpenSettings(SOURCES_KEY.into()))], ai.is_loading()),
+    let refresh_w = (measure_ui_text(gfx, family, "刷新中…", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 16.0).clamp(72.0, 92.0);
+    let (items, loading): (Vec<(&str, PopupAction)>, _) = match key {
+        "weather" => (vec![("Open-Meteo", PopupAction::OpenUrl("https://open-meteo.com/"))], weather.loading),
+        k if k.starts_with("power:") => {
+            let link_w = measure_ui_text(gfx, family, "蓝牙设置", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 26.0;
+            let compact = (cw - refresh_w) * 0.5 - 8.0 < link_w;
+            (devices::footer_actions(power, k.trim_start_matches("power:"), compact), power.is_loading())
+        }
+        k if k.starts_with("ai:") => (vec![("AI 服务", PopupAction::OpenSettings(SOURCES_KEY.into()))], ai.is_loading()),
         _ => return,
     };
-    let y = bottom - 36.0;
-    let refresh_w = (measure_ui_text(gfx, family, if loading { "刷新中…" } else { "刷新" }, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 24.0).clamp(64.0, 82.0);
-    let avail = (cw - refresh_w - 8.0 - (items.len().saturating_sub(1) as f32) * 8.0).max(0.0);
-    let per_max = avail / items.len().max(1) as f32;
+    let y = bottom - 39.0;
+    let per_max = ((cw - refresh_w) / items.len() as f32 - 8.0).max(0.0);
     let mut left = x;
-    for (text, icon, action) in items {
-        let extra = if icon.is_some() { 38.0 } else { 24.0 };
+    for (text, action) in items {
+        let extra = if matches!(action, PopupAction::OpenUrl(_)) { 38.0 } else { 24.0 };
         let w_btn = (measure_ui_text(gfx, family, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + extra)
             .clamp(78.0, 132.0)
             .min(per_max);
         let btn_rect = D2D_RECT_F { left, top: y, right: left + w_btn, bottom: y + 30.0 };
-        if let Some(ic) = icon {
-            popup_link_button(gfx, family, pal, text, ic, btn_rect, action, hits);
-        } else {
-            popup_button(gfx, family, pal, text, btn_rect, action, false, hits);
-        }
+        popup_button(gfx, family, pal, text, btn_rect, action, false, hits);
         left += w_btn + 8.0;
     }
-    let rect = D2D_RECT_F { left: x + cw - refresh_w, top: y, right: x + cw, bottom: y + 30.0 };
+    let rect = D2D_RECT_F { left: x + cw - refresh_w, top: y, right: x + cw, bottom: y + button::HEIGHT };
+    if key == "weather" {
+        if let Some(data) = &weather.data {
+            let status_rect = D2D_RECT_F {
+                left,
+                top: y,
+                right: rect.left - 8.0,
+                bottom: y + 30.0,
+            };
+            if status_rect.right - status_rect.left >= 40.0 {
+                let status = data.updated_hhmm();
+                draw_label_tabular(
+                    gfx,
+                    family,
+                    &status,
+                    11.5,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    status_rect,
+                    hex_color(pal.muted),
+                );
+            }
+        }
+    }
     if loading {
-        draw_label(gfx, family, "刷新中…", 12.0, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER, rect, hex_color(pal.muted));
+        button::text(gfx, family, pal, rect, "刷新中…", ButtonStyle::Disabled);
     } else {
         popup_button(gfx, family, pal, "刷新", rect, PopupAction::RefreshCurrent, true, hits);
     }
@@ -2410,13 +2594,10 @@ fn draw_power_detail(
         return;
     };
 
-    if dev_id == "pc" || info.devices.iter().any(|d| d.id == dev_id && d.receiver.is_none()) {
-        hits.push(PopupHit {
-            rect: D2D_RECT_F { left: x + 6.0, top: y + 5.0, right: x + cw - 6.0,
-                bottom: y + if dev_id == "pc" { 111.0 } else { 91.0 } },
-            action: PopupAction::OpenUrl(if dev_id == "pc" { "ms-settings:powersleep" } else { "ms-settings:bluetooth" }),
-        });
-    }
+    let origin = y;
+    let devices = info.ordered_devices(prefs);
+    devices::draw_tabs(gfx, pal, prefs, &devices, dev_id, x, origin, cw, hits);
+    let y = origin + devices::TABS_HEIGHT;
     if dev_id == "pc" {
         let level = info.level();
         let low = !info.charging() && level.is_some_and(|v| v <= prefs.low_battery_threshold);
@@ -2428,18 +2609,9 @@ fn draw_power_detail(
             ..Default::default()
         };
 
-        // Card 1: Hero Dual Rings (Battery % + Health %) — matching iStat Menus 7 Power
-        let card1_h = 116.0;
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + card1_h,
-            },
-        );
+        let inner = D2D_RECT_F { left: x, top: y, right: x + cw, bottom: y + 116.0 };
+        draw_card(gfx, pal, inner);
+        let compact = cw < 256.0 * gfx.ui_font_scale;
         if info.no_battery() {
             let supply = info.supply_text();
             draw_label_tabular(
@@ -2450,9 +2622,9 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 D2D_RECT_F {
-                    left: x + CARD_PAD,
+                    left: inner.left + CARD_PAD,
                     top: y + 20.0,
-                    right: x + cw - CARD_PAD,
+                    right: inner.right - CARD_PAD,
                     bottom: y + 54.0,
                 },
                 hex_color(pal.ink),
@@ -2465,16 +2637,16 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 D2D_RECT_F {
-                    left: x + CARD_PAD,
+                    left: inner.left + CARD_PAD,
                     top: y + 60.0,
-                    right: x + cw - CARD_PAD,
+                    right: inner.right - CARD_PAD,
                     bottom: y + 84.0,
                 },
                 hex_color(pal.muted),
             );
         } else if info.health().is_some() {
-            let lx = x + cw * 0.25 - 37.0;
-            let rx = x + cw * 0.75 - 37.0;
+            let lx = inner.left + cw * 0.25 - 37.0;
+            let rx = inner.left + cw * 0.75 - 37.0;
             draw_meter(
                 gfx,
                 &big_ring,
@@ -2567,9 +2739,9 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 D2D_RECT_F {
-                    left: x,
+                    left: inner.left,
                     top: y + 90.0,
-                    right: x + cw * 0.5,
+                    right: inner.left + cw * 0.5,
                     bottom: y + 110.0,
                 },
                 hex_color(pal.muted),
@@ -2588,9 +2760,9 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 D2D_RECT_F {
-                    left: x + cw * 0.5,
+                    left: inner.left + cw * 0.5,
                     top: y + 90.0,
-                    right: x + cw,
+                    right: inner.right,
                     bottom: y + 110.0,
                 },
                 hex_color(pal.muted),
@@ -2601,7 +2773,7 @@ fn draw_power_detail(
                 &big_ring,
                 ring_col,
                 level.map(|v| v as f64),
-                x + 22.0,
+                inner.left + 22.0,
                 y + 21.0,
                 74.0,
                 74.0,
@@ -2616,9 +2788,9 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 D2D_RECT_F {
-                    left: x + 22.0,
+                    left: inner.left + 22.0,
                     top: y + 21.0,
-                    right: x + 96.0,
+                    right: inner.left + 96.0,
                     bottom: y + 95.0,
                 },
                 hex_color(pal.ink),
@@ -2631,9 +2803,9 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 D2D_RECT_F {
-                    left: x + 114.0,
+                    left: inner.left + 114.0,
                     top: y + 32.0,
-                    right: x + cw - 12.0,
+                    right: inner.right - CARD_PAD,
                     bottom: y + 56.0,
                 },
                 hex_color(pal.ink),
@@ -2646,16 +2818,16 @@ fn draw_power_detail(
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 D2D_RECT_F {
-                    left: x + 114.0,
+                    left: inner.left + 114.0,
                     top: y + 58.0,
-                    right: x + cw - 12.0,
+                    right: inner.right - CARD_PAD,
                     bottom: y + 80.0,
                 },
                 hex_color(pal.muted),
             );
         }
 
-        if let Some(y) = layout.top("watts", y) {
+        if let Some(y) = layout.top("watts", origin) {
             // Card 2: Current Power + Power History
             let card2_h = 128.0;
             draw_card(
@@ -2672,13 +2844,14 @@ fn draw_power_detail(
             let src_lbl = latest.map_or("功率", |s| s.source_label());
             let cur_w_text = latest.map_or_else(|| "—".into(), |sample| format!("{:.1} W", sample.total_w));
             let peak_w = observed_peak(power.watt_history.iter().map(|s| s.total_w));
-            let header_right = peak_w.map_or_else(|| "峰值 —".into(), |peak| format!("峰值 {peak:.1} W"));
+            let peak_label = if compact { "峰" } else { "峰值" };
+            let header_right = peak_w.map_or_else(|| format!("{peak_label} —"), |peak| format!("{peak_label} {peak:.1} W"));
             let inner_w = cw - CARD_PAD * 2.0;
             let lbl_w = measure_ui_text(gfx, family, src_lbl, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0)
                 .min(inner_w * 0.36);
-            let peak_w_dip = measure_ui_text(gfx, family, &header_right, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 22.0)
+            let peak_w_dip = (measure_ui_text(gfx, family, &header_right, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 22.0) + 3.0)
                 .min(inner_w * 0.38);
-            let val_left = x + CARD_PAD + lbl_w + 8.0;
+            let val_left = x + CARD_PAD + lbl_w + if compact { 4.0 } else { 8.0 };
             let peak_left = (x + cw - CARD_PAD - peak_w_dip).max(val_left + 44.0);
             draw_label(
                 gfx,
@@ -2699,7 +2872,7 @@ fn draw_power_detail(
                 gfx,
                 family,
                 &cur_w_text,
-                16.0,
+                if compact { 13.0 } else { 16.0 },
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 D2D_RECT_F {
@@ -2730,11 +2903,11 @@ fn draw_power_detail(
                 left: x + CARD_PAD,
                 top: y + 36.0,
                 right: x + cw - CARD_PAD,
-                bottom: y + 94.0,
+                bottom: y + if compact { 80.0 } else { 94.0 },
             };
             draw_power_trend(gfx, family, pal, chart_rect, &power.watt_history, charts);
 
-            let half = (cw - CARD_PAD * 2.0 - 12.0) * 0.5;
+            let col_w = if compact { inner_w } else { (inner_w - 12.0) * 0.5 };
             let (left_lbl, left_val, left_col, right_lbl, right_val, right_col) = match latest {
                 Some(s) if s.battery_w.map_or(false, |b| b < -0.2) => {
                     let rem = if info.remaining_seconds > 0 && info.remaining_seconds != u32::MAX {
@@ -2772,14 +2945,14 @@ fn draw_power_detail(
                     )
                 }
                 Some(s) => (
-                    "CPU 封装",
+                    "CPU 功耗",
                     s.cpu_w.map_or("—".into(), |w| format!("{w:.1} W")),
                     pal.chart_blue,
                     "GPU 功耗",
                     s.gpu_w.map_or("—".into(), |w| format!("{w:.1} W")),
                     pal.chart_amber,
                 ),
-                None => ("CPU 封装", "—".into(), pal.chart_blue, "GPU 功耗", "—".into(), pal.chart_amber),
+                None => ("CPU 功耗", "—".into(), pal.chart_blue, "GPU 功耗", "—".into(), pal.chart_amber),
             };
             draw_stat_dot(
                 gfx,
@@ -2787,8 +2960,8 @@ fn draw_power_detail(
                 left_lbl,
                 &left_val,
                 x + CARD_PAD,
-                y + 100.0,
-                half,
+                y + if compact { 82.0 } else { 100.0 },
+                col_w,
                 hex_color(left_col),
                 pal,
             );
@@ -2797,15 +2970,15 @@ fn draw_power_detail(
                 family,
                 right_lbl,
                 &right_val,
-                x + CARD_PAD + half + 12.0,
-                y + 100.0,
-                half,
+                x + cw - CARD_PAD - col_w,
+                y + if compact { 102.0 } else { 100.0 },
+                col_w,
                 hex_color(right_col),
                 pal,
             );
         }
 
-        if let Some(y) = layout.top("capacity", y) {
+        if let Some(y) = layout.top("capacity", origin) {
             // Card 3: Energy Mode & Battery Capacity Bar
             let cap_h = if info.no_battery() {
                 64.0
@@ -2895,9 +3068,9 @@ fn draw_power_detail(
                         );
                         let third = (cw - CARD_PAD * 2.0 - 12.0) / 3.0;
                         for (idx, (lbl, fill, border)) in [
-                            ("当前电量", hex_color(pal.chart_mint), None),
-                            ("可充余量", hex_color(pal.chart_blue), None),
-                            ("容量损耗", hex_color(pal.track), Some(hex_color(pal.muted))),
+                            (if compact { "当前" } else { "当前电量" }, hex_color(pal.chart_mint), None),
+                            (if compact { "可充" } else { "可充余量" }, hex_color(pal.chart_blue), None),
+                            (if compact { "损耗" } else { "容量损耗" }, hex_color(pal.track), Some(hex_color(pal.muted))),
                         ]
                         .into_iter()
                         .enumerate()
@@ -2924,15 +3097,8 @@ fn draw_power_detail(
         }
 
         // Card 4: Peripheral Battery Quick Preview
-        let mut online_devs: Vec<_> = info
-            .devices
-            .iter()
-            .filter(|d| !prefs.is_battery_removed(&d.id) && d.connected != Some(false))
-            .collect();
-        let more = online_devs.len().saturating_sub(2);
-        online_devs.truncate(2);
-        if let Some(y) = layout.top("devices", y) {
-            let ph = 38.0 + online_devs.len() as f32 * 34.0;
+        if let Some(y) = layout.top("devices", origin) {
+            let ph = 38.0 + devices.len().min(2) as f32 * 34.0;
             draw_card(
                 gfx,
                 pal,
@@ -2943,314 +3109,64 @@ fn draw_power_detail(
                     bottom: y + ph,
                 },
             );
-            let link_txt = if more > 0 { format!("还有 {more} 台") } else { "全部设备".into() };
-            draw_label(
-                gfx,
-                family,
-                "外设电量",
-                13.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: x + CARD_PAD,
-                    top: y + 8.0,
-                    right: x + cw - 110.0,
-                    bottom: y + 28.0,
-                },
-                hex_color(pal.ink),
-            );
-            let link_w = (measure_ui_text(gfx, family, &link_txt, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 18.0)
-                .clamp(68.0, 108.0);
-            let link_rect = D2D_RECT_F {
-                left: x + cw - CARD_PAD - link_w,
-                top: y + 8.0,
-                right: x + cw - CARD_PAD,
-                bottom: y + 28.0,
-            };
-            draw_label(
-                gfx,
-                family,
-                &link_txt,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                D2D_RECT_F { right: link_rect.right - 14.0, ..link_rect },
-                hex_color(pal.accent),
-            );
-            draw_vector_icon(
-                gfx,
-                Icon::ChevronRight,
-                11.0,
-                D2D_RECT_F { left: link_rect.right - 12.0, ..link_rect },
-                hex_color(pal.accent),
-            );
-            hits.push(PopupHit {
-                rect: D2D_RECT_F {
-                    left: link_rect.left - 4.0,
-                    top: y + 5.0,
-                    right: x + cw - 6.0,
-                    bottom: y + 31.0,
-                },
-                action: PopupAction::OpenSection("power:@all".into()),
-            });
-            for (i, d) in online_devs.iter().enumerate() {
+            let count = format!("共 {} 台", devices.len());
+            draw_card_header(gfx, family, pal, "外设电量", &count, x + CARD_PAD, y + 8.0, cw - CARD_PAD * 2.0);
+            for (i, d) in devices.iter().take(2).enumerate() {
                 let ry = y + 34.0 + i as f32 * 34.0;
-                draw_compact_device_bar(gfx, family, pal, x + CARD_PAD, ry, cw - CARD_PAD * 2.0, d);
-                hits.push(PopupHit {
-                    rect: D2D_RECT_F {
-                        left: x + 6.0,
-                        top: ry - 2.0,
-                        right: x + cw - 6.0,
-                        bottom: ry + 30.0,
-                    },
-                    action: PopupAction::OpenSection(format!("power:{}", d.id)),
-                });
+                let rect = D2D_RECT_F { left: x + 6.0, top: ry - 2.0, right: x + cw - 6.0, bottom: ry + 28.0 };
+                let inner = popup_action_row(gfx, pal, rect, Icon::ChevronRight,
+                    PopupAction::OpenSection(format!("power:{}", d.id)), hits);
+                draw_compact_device_bar(gfx, prefs, pal, inner.left, ry, inner.right - inner.left, d);
             }
         }
         return;
     }
 
-    // ------------------------------------------------------------------
-    // 3. Individual Peripheral in Battery Hub (`power:<device_id>`)
-    // ------------------------------------------------------------------
-    let dev = info.devices.iter().find(|d| d.id == dev_id);
-    let dev_name = dev.map(|d| d.name.as_str()).unwrap_or("已断开设备");
-    let dev_state = dev.map(|d| d.state_text()).unwrap_or_else(|| "已断开".into());
-    let dev_level = dev.and_then(|d| {
-        d.level
-            .filter(|_| d.cached || (!d.offline && d.connected != Some(false)))
-    });
-
-    // Hero Battery Hub Card
-    let hero_h = 96.0;
-    draw_card(
-        gfx,
-        pal,
-        D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + cw,
-            bottom: y + hero_h,
-        },
-    );
-    devices::draw_device_ring(gfx, pal, prefs, dev, x + 46.0, y + 48.0);
-    let pct_str = dev_level.map_or("—".into(), |v| format!("{v}%"));
-    let pct_w = (measure_ui_text(gfx, family, &pct_str, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 6.0).max(52.0);
-    let text = D2D_RECT_F { left: x + 88.0, top: y + 22.0, right: (x + cw - CARD_PAD - pct_w - 6.0).max(x + 120.0), bottom: y + 48.0 };
-    draw_label(gfx, family, dev_name, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING, text, hex_color(pal.ink));
-    draw_label(gfx, family, &dev_state, 12.0, DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_LEADING, D2D_RECT_F { top: y + 50.0, right: x + cw - CARD_PAD, bottom: y + 72.0, ..text }, hex_color(pal.muted));
-    draw_label_tabular(gfx, family, &pct_str, 20.0,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
-        D2D_RECT_F { left: text.right + 4.0, top: y + 18.0, right: x + cw - CARD_PAD, bottom: y + 48.0 },
-        hex_color(if dev.is_some_and(|d| d.cached) || dev_level.is_none() { pal.muted } else { pal.ink }));
-
-    if let Some(y) = layout.top("trend", y) {
-        let series = &power.history[dev_id];
-        let hh = 112.0;
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + hh,
-            },
-        );
-        let span_txt = if series.len() == 1 {
-            "刚开始记录".to_string()
-        } else {
-            format!(
-                "{} – {}",
-                series.front().unwrap().time.format("%H:%M"),
-                series.back().unwrap().time.format("%H:%M")
-            )
-        };
-        draw_card_header(
-            gfx,
-            family,
-            pal,
-            "电量变化",
-            &span_txt,
-            x + CARD_PAD,
-            y + 10.0,
-            cw - CARD_PAD * 2.0,
-        );
-        let vals: Vec<f64> = series.iter().map(|s| s.level as f64).collect();
-        let labels: Vec<String> = series
-            .iter()
-            .map(|s| {
-                format!(
-                    "{} · {}%{}",
-                    s.time.format("%H:%M"),
-                    s.level,
-                    if s.plugged { " (充电)" } else { "" }
-                )
-            })
-            .collect();
-        draw_trend(
-            gfx,
-            family,
-            pal,
-            D2D_RECT_F {
-                left: x + CARD_PAD,
-                top: y + 36.0,
-                right: x + cw - CARD_PAD,
-                bottom: y + hh - 10.0,
-            },
-            &vals,
-            None,
-            0.0,
-            100.0,
-            hex_color(pal.chart_mint),
-            hex_color(pal.chart_pink),
-            &labels,
-            charts,
-        );
-    }
-
-    if let (Some(dev), Some(y)) = (dev, layout.top("info", y)) {
-        let mut rows_data: Vec<(String, String)> = vec![
-            (
-                "连接方式".into(),
-                dev.receiver
-                    .clone()
-                    .unwrap_or_else(|| "蓝牙 / Windows 设备属性".into()),
-            ),
-            (
-                "任务栏简称".into(),
-                prefs
-                    .battery_names
-                    .get(dev_id)
-                    .cloned()
-                    .unwrap_or_else(|| "默认".into()),
-            ),
-        ];
-        if let Some(t) = power.sampled_at {
-            let last = power.last_device_reading_at(dev_id);
-            let (label, time) = if dev.cached { ("上次有效读数", last.unwrap_or(&t)) } else { ("最近检查", &t) };
-            rows_data.push((label.into(), time.format("%H:%M:%S").to_string()));
-        }
-        let ch = 20.0 + rows_data.len() as f32 * 24.0;
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + ch,
-            },
-        );
-        for (i, (k, v)) in rows_data.iter().enumerate() {
-            draw_pair_row(
-                gfx,
-                family,
-                k,
-                v,
-                x + CARD_PAD,
-                y + 10.0 + i as f32 * 24.0,
-                cw - CARD_PAD * 2.0,
-                hex_color(pal.muted),
-                hex_color(pal.ink),
-                false,
-            );
-        }
-    }
-
-    // Other devices quick switcher
-    let others: Vec<_> = info
-        .devices
-        .iter()
-        .filter(|d| !prefs.is_battery_removed(&d.id) && d.id != dev_id && d.connected != Some(false))
-        .collect();
-    if let Some(y) = layout.top("others", y) {
-        let oh = 38.0 + others.len() as f32 * 34.0;
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + oh,
-            },
-        );
-        draw_card_header(
-            gfx,
-            family,
-            pal,
-            "其他外设",
-            "点击切换",
-            x + CARD_PAD,
-            y + 10.0,
-            cw - CARD_PAD * 2.0,
-        );
-        for (i, od) in others.iter().enumerate() {
-            let ry = y + 34.0 + i as f32 * 34.0;
-            draw_compact_device_bar(gfx, family, pal, x + CARD_PAD, ry, cw - CARD_PAD * 2.0, od);
-            hits.push(PopupHit {
-                rect: D2D_RECT_F {
-                    left: x + 6.0,
-                    top: ry - 2.0,
-                    right: x + cw - 6.0,
-                    bottom: ry + 30.0,
-                },
-                action: PopupAction::OpenSection(format!("power:{}", od.id)),
-            });
-        }
+    if let Some(dev) = devices.into_iter().find(|d| d.id == dev_id) {
+        devices::draw_detail(gfx, pal, power, prefs, dev, x, y, cw, layout.top("info", origin));
     }
 }
 
 fn draw_compact_device_bar(
     gfx: &Graphics,
-    family: Option<&str>,
+    prefs: &Prefs,
     pal: &Palette,
     x: f32,
     y: f32,
     w: f32,
     dev: &crate::power::Peripheral,
 ) {
-    let col = if dev.cached || dev.level.is_none() {
-        pal.muted
-    } else if dev.level.map_or(false, |v| v <= 15) {
-        pal.chart_coral
-    } else if dev.level.map_or(false, |v| v <= 30) {
-        pal.chart_amber
-    } else {
-        pal.chart_mint
-    };
+    let (ink, col, _) = devices::level_colors(pal, prefs, dev.level, dev.charging, dev.cached);
     let right_txt = match (dev.level, dev.charging) {
-        (Some(v), _) if dev.cached => format!("上次读数 · {v}%"),
+        (Some(v), _) if dev.cached => format!("上次记录 · {v}%"),
         (Some(v), true) => format!("{} · 充电 {v}%", dev.link_badge()),
         (Some(v), false) => format!("{} · {v}%", dev.link_badge()),
         _ => dev.state_text(),
     };
     draw_pair_row(
         gfx,
-        family,
-        &dev.name,
+        prefs.typeface.as_deref(),
+        devices::display_name(dev, prefs),
         &right_txt,
         x,
         y,
         w,
         hex_color(pal.ink),
-        hex_color(if dev.cached { pal.muted } else { pal.ink }),
+        hex_color(ink),
         true,
     );
+    let Some(level) = dev.level else { return };
     draw_segmented_bar(
         gfx,
         D2D_RECT_F {
             left: x,
-            top: y + 22.0,
+            top: y + 20.0,
             right: x + w,
-            bottom: y + 28.0,
+            bottom: y + 25.0,
         },
         hex_color(pal.track),
         &[(
-            (dev.level.unwrap_or(0) as f32 / 100.0).clamp(0.0, 1.0),
+            (level as f32 / 100.0).clamp(0.0, 1.0),
             hex_color(col),
         )],
     );
@@ -4620,6 +4536,14 @@ fn popup_link_button(
     };
     draw_vector_icon(gfx, icon, icon_sz, icon_rect, hex_color(pal.accent));
     hits.push(PopupHit { rect, action });
+}
+
+fn popup_action_row(gfx: &Graphics, pal: &Palette, rect: D2D_RECT_F, icon: Icon,
+    action: PopupAction, hits: &mut Vec<PopupHit>) -> D2D_RECT_F {
+    let glyph = D2D_RECT_F { left: rect.right - 22.0, right: rect.right - 4.0, ..rect };
+    draw_vector_icon(gfx, icon, 13.0, glyph, hex_color(pal.muted));
+    hits.push(PopupHit { rect, action });
+    D2D_RECT_F { left: rect.left + 6.0, right: rect.right - 24.0, ..rect }
 }
 
 fn draw_card(gfx: &Graphics, pal: &Palette, rect: D2D_RECT_F) {

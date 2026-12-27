@@ -30,13 +30,12 @@ pub(super) fn body_layout(
     ai: &AiModule,
     prefs: &Prefs,
     page: usize,
-    cw: f32,
 ) -> BodyLayout {
     if key.starts_with("ai:") {
         return BodyLayout::fixed(ai_detail::body_height(ai, prefs, key));
     }
     if key == "power:@all" {
-        return BodyLayout::fixed(devices::devices_height(power, prefs, page, cw));
+        return BodyLayout::fixed(devices::devices_height(power, prefs, page));
     }
     if (key.starts_with("system:") && monitor.latest.is_none())
         || (key.starts_with("power:") && power.data.is_none())
@@ -45,6 +44,9 @@ pub(super) fn body_layout(
         return BodyLayout::fixed(72.0);
     }
     let mut layout = BodyLayout::fixed(0.0);
+    if key.starts_with("power:") {
+        layout.height = devices::TABS_HEIGHT;
+    }
     for id in prefs.card_order(key) {
         if !prefs.card_visible(key, id) {
             continue;
@@ -101,41 +103,15 @@ pub(super) fn body_layout(
                     64.0
                 }
             }
-            ("power:pc", "devices") | (_, "others") => {
-                let id = &key[6..];
-                let mut count = power
-                    .data
-                    .as_ref()
-                    .unwrap()
-                    .devices
-                    .iter()
-                    .filter(|d| {
-                        !prefs.is_battery_removed(&d.id) && d.connected != Some(false) && d.id != id
-                    })
-                    .count();
+            ("power:pc", "devices") => {
+                let count = devices::device_count(power, prefs).min(2);
                 if count == 0 {
                     continue;
                 }
-                if id == "pc" {
-                    count = count.min(2);
-                }
                 38.0 + count as f32 * 34.0
             }
-            (_, "device") => 96.0,
-            (_, "info") => {
-                if !power
-                    .data
-                    .as_ref()
-                    .unwrap()
-                    .devices
-                    .iter()
-                    .any(|d| d.id == key[6..])
-                {
-                    continue;
-                }
-                20.0 + (2 + usize::from(power.sampled_at.is_some())) as f32 * 24.0
-            }
-            (_, "trend") if power.history.get(&key[6..]).is_some_and(|s| !s.is_empty()) => 112.0,
+            (_, "device") => devices::SUMMARY_HEIGHT,
+            (_, "info") => devices::info_height(power, prefs, key.trim_start_matches("power:")),
             _ => continue,
         };
         if height > 0.0 {
@@ -169,7 +145,7 @@ mod tests {
         let power = PowerModule::new();
         let ai = AiModule::new();
         let key = "system:MEM";
-        let layout = |p: &Prefs| body_layout(key, &monitor, &weather, &power, &ai, p, 0, 338.0);
+        let layout = |p: &Prefs| body_layout(key, &monitor, &weather, &power, &ai, p, 0);
         let before = layout(&prefs);
         prefs.move_card(key, "trend", "commit", false);
         prefs.toggle_card(key, "processes");

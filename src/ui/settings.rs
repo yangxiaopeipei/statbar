@@ -3692,7 +3692,7 @@ fn draw_reset_button(
     }
 }
 
-fn draw_toggle(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, on: bool) {
+pub(super) fn draw_toggle(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, on: bool) {
     let h = rect.bottom - rect.top;
     let r = h * 0.5;
     let (selected_bg, selected_fg) = selected_colors(pal);

@@ -1,8 +1,8 @@
 use super::{D2D_RECT_F, POINT, POPUP_WIDTH_DIP, RECT, SHADOW_PAD};
 
 pub(super) const HEADER: f32 = 46.0;
-pub(super) const FOOTER: f32 = 42.0;
-pub(super) const PAGING_FOOTER: f32 = 80.0;
+pub(super) const FOOTER: f32 = 48.0;
+pub(super) const PAGING_FOOTER: f32 = 86.0;
 
 pub(super) struct Frame {
     pub origin: POINT,

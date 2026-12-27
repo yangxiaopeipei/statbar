@@ -27,6 +27,7 @@ use crate::theme::{CORAL, GOLD, MINT};
 use receiver::{poll_receivers, ReceiverSample, KEYBOARD_RECEIVER, MOUSE_RECEIVER};
 
 pub const WM_POWER_DONE: u32 = WM_APP + 13;
+pub const BATTERY_TITLE: &str = "电池";
 
 #[derive(Debug, Clone)]
 pub struct Peripheral {
@@ -42,14 +43,21 @@ pub struct Peripheral {
 }
 
 impl Peripheral {
+    fn is_node_keyboard(&self) -> bool {
+        self.name.eq_ignore_ascii_case("Node 75 HP")
+            || self.name.rsplit_once('-').is_some_and(|(model, slot)| {
+                model.eq_ignore_ascii_case("Node 75 HP") && matches!(slot, "1" | "2" | "3")
+            })
+    }
+
     pub fn state_text(&self) -> String {
         if let Some(ref r) = self.receiver {
             let link = if r == "USB" { "USB" } else { "2.4G" };
             let detail = if self.cached && self.level.is_some() {
                 if self.offline {
-                    "休眠 · 上次读数"
+                    "休眠 · 上次记录"
                 } else {
-                    "上次读数"
+                    "上次记录"
                 }
             } else if self.level.is_some() {
                 if self.charging {
@@ -58,7 +66,7 @@ impl Peripheral {
                     "已连接"
                 }
             } else if self.unavailable {
-                "未上报电量"
+                "未提供电量"
             } else if self.offline {
                 "休眠或离线"
             } else {
@@ -69,7 +77,7 @@ impl Peripheral {
             match self.connected {
                 Some(true) => "蓝牙 · 已连接".into(),
                 Some(false) => "已断开".into(),
-                None => "系统上报".into(),
+                None => "系统读取".into(),
             }
         }
     }
@@ -100,6 +108,30 @@ pub struct PowerInfo {
 }
 
 impl PowerInfo {
+    pub fn visible_devices<'a>(
+        &'a self,
+        prefs: &'a Prefs,
+    ) -> impl Iterator<Item = &'a Peripheral> + 'a {
+        let online = self.devices.iter().filter(|d| !d.offline && d.connected != Some(false));
+        // Only suppress unconfirmed Node slots if a live link or its receiver is present.
+        // Without either, separate Bluetooth IDs may belong to different keyboards.
+        let node = online
+            .clone()
+            .filter(|d| d.is_node_keyboard() && (d.connected == Some(true) || d.receiver.is_some()))
+            .max_by_key(|d| d.connected == Some(true));
+        // Apply preferences last so removing the receiver cannot reveal its duplicate slots.
+        online.filter(move |d| {
+            (d.connected == Some(true) || !d.is_node_keyboard() || node.is_none_or(|n| n.id == d.id))
+                && !prefs.is_battery_removed(&d.id)
+        })
+    }
+
+    pub fn ordered_devices<'a>(&'a self, prefs: &'a Prefs) -> Vec<&'a Peripheral> {
+        let mut devices: Vec<_> = self.visible_devices(prefs).collect();
+        devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        devices
+    }
+
     pub fn no_battery(&self) -> bool {
         self.valid && self.battery_flag != 255 && (self.battery_flag & 128) != 0
     }
@@ -146,71 +178,44 @@ impl PowerInfo {
                 d.level = None;
             }
         }
-        for radio in radios {
-            let match_idx = if radio.is_mouse {
-                None
-            } else {
-                let paired: Vec<usize> = self
-                    .devices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| {
-                        d.name.eq_ignore_ascii_case("Node 75 HP")
-                            || d.name.to_ascii_lowercase().starts_with("node 75 hp-")
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if paired.len() == 1 {
-                    Some(paired[0])
-                } else {
-                    None
-                }
+        // USB and the dongle share one receiver ID. Pick the usable reading before merging.
+        for is_mouse in [true, false] {
+            let Some(radio) = radios
+                .iter()
+                .filter(|r| r.is_mouse == is_mouse)
+                .max_by_key(|r| (!r.offline, r.level.is_some(), r.cable))
+            else {
+                continue;
             };
-
-            if let Some(idx) = match_idx {
-                if self.devices[idx].connected == Some(true) && radio.level.is_none() {
+            let (id, name, link) = if is_mouse {
+                ("vxe-3554-f58a", "VXE 鼠标", MOUSE_RECEIVER)
+            } else {
+                let link = if radio.cable { "USB" } else { KEYBOARD_RECEIVER };
+                ("node75hp-19f5-2620", "Node 75 HP", link)
+            };
+            let mut device = Peripheral {
+                id: id.into(),
+                name: name.into(),
+                receiver: Some(link.into()),
+                level: radio.level,
+                connected: radio.level.map(|_| true),
+                charging: radio.charging,
+                unavailable: radio.unavailable,
+                offline: radio.offline,
+                cached: false,
+            };
+            if !is_mouse {
+                let mut paired = self.devices.iter_mut().filter(|d| d.is_node_keyboard());
+                if let (Some(slot), None) = (paired.next(), paired.next()) {
+                    if slot.connected == Some(true) && radio.level.is_none() {
+                        continue;
+                    }
+                    device.id = std::mem::take(&mut slot.id);
+                    *slot = device;
                     continue;
                 }
-                let m = &mut self.devices[idx];
-                m.receiver = Some(if radio.cable {
-                    "USB".into()
-                } else {
-                    KEYBOARD_RECEIVER.into()
-                });
-                m.name = "Node 75 HP".into();
-                m.unavailable = radio.unavailable;
-                m.offline = radio.offline;
-                m.level = radio.level;
-                m.connected = if radio.level.is_some() { Some(true) } else { None };
-                m.charging = radio.charging;
-                m.cached = false;
-            } else {
-                self.devices.push(Peripheral {
-                    id: if radio.is_mouse {
-                        "vxe-3554-f58a".into()
-                    } else {
-                        "node75hp-19f5-2620".into()
-                    },
-                    name: if radio.is_mouse {
-                        "VXE 鼠标".into()
-                    } else {
-                        "Node 75 HP".into()
-                    },
-                    receiver: Some(if radio.is_mouse {
-                        MOUSE_RECEIVER.into()
-                    } else if radio.cable {
-                        "USB".into()
-                    } else {
-                        KEYBOARD_RECEIVER.into()
-                    }),
-                    level: radio.level,
-                    connected: if radio.level.is_some() { Some(true) } else { None },
-                    charging: radio.charging,
-                    unavailable: radio.unavailable,
-                    offline: radio.offline,
-                    cached: false,
-                });
             }
+            self.devices.push(device);
         }
     }
 }
@@ -225,13 +230,6 @@ pub struct PowerSource {
     pub level: Option<i32>,
     pub status: String,
     pub accent: &'static str,
-}
-
-#[derive(Debug, Clone)]
-pub struct PowerHistorySample {
-    pub time: DateTime<Local>,
-    pub level: i32,
-    pub plugged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -251,7 +249,7 @@ impl PowerWattSample {
             Some(w) if w < -0.2 => "电池放电",
             Some(w) if w > 0.2 => "电池充电",
             _ if self.cpu_w.is_some() && self.gpu_w.is_some() => "CPU+GPU",
-            _ if self.cpu_w.is_some() => "CPU 封装",
+            _ if self.cpu_w.is_some() => "CPU 功耗",
             _ if self.gpu_w.is_some() => "GPU 功耗",
             _ => "电池功率",
         }
@@ -269,11 +267,10 @@ pub fn shade_for(pct: Option<i32>) -> &'static str {
 pub struct PowerModule {
     pub data: Option<PowerInfo>,
     pub sampled_at: Option<DateTime<Local>>,
-    pub history: HashMap<String, VecDeque<PowerHistorySample>>,
     pub watt_history: VecDeque<PowerWattSample>,
 
     alerted: HashMap<String, i32>,
-    // Cached values are display-only, not measurements for alerts or history.
+    // Cached readings are for display only and never trigger alerts.
     cached_levels: HashMap<String, (i32, DateTime<Local>)>,
     polling: bool,
     next_poll: Option<Instant>,
@@ -285,7 +282,6 @@ impl PowerModule {
         Self {
             data: None,
             sampled_at: None,
-            history: HashMap::new(),
             watt_history: VecDeque::with_capacity(64),
 
             alerted: HashMap::new(),
@@ -327,8 +323,9 @@ impl PowerModule {
         let level = if id == "pc" {
             info.level()
         } else {
-            info.devices.iter().find(|d| d.id == id && !d.cached && !d.offline
-                && !d.unavailable && !prefs.is_battery_removed(id)).and_then(|d| d.level)
+            info.visible_devices(prefs)
+                .find(|d| d.id == id && !d.cached && !d.unavailable && !d.charging)
+                .and_then(|d| d.level)
         };
         level.is_some_and(|v| v <= prefs.low_battery_threshold.clamp(10, 30))
     }
@@ -387,14 +384,14 @@ impl PowerModule {
         }
 
         // 2. Connected peripherals (2.4G / Bluetooth / USB)
-        for d in &info.devices {
-            if d.cached || d.offline || prefs.is_battery_removed(&d.id) {
+        for d in info.visible_devices(prefs) {
+            if d.cached || d.unavailable {
                 continue;
             }
             let Some(lvl) = d.level else {
                 continue;
             };
-            if d.connected == Some(false) || d.charging || lvl >= reset_at {
+            if d.charging || lvl >= reset_at {
                 self.alerted.remove(&d.id);
                 continue;
             }
@@ -500,14 +497,10 @@ impl PowerModule {
 
     pub fn sources(&self, prefs: &Prefs) -> Vec<PowerSource> {
         let mut list = Vec::new();
-        let has_online_periph = self.data.as_ref().map_or(false, |d| {
-            d.devices
-                .iter()
-                .any(|dev| !prefs.is_battery_removed(&dev.id) && dev.connected != Some(false))
-        });
+        let devs = self.data.as_ref().map(|info| info.ordered_devices(prefs)).unwrap_or_default();
         let no_bat = self.data.as_ref().map_or(false, |d| d.no_battery());
 
-        if self.data.is_none() || !no_bat || !has_online_periph {
+        if !no_bat || devs.is_empty() {
             let level = self.data.as_ref().and_then(|d| d.level());
             let ac = self.data.as_ref().map_or(0, |d| d.ac_line);
             let reading = match level {
@@ -515,16 +508,12 @@ impl PowerModule {
                 None if ac == 1 => "AC".into(),
                 None => "—".into(),
             };
-            let name = if no_bat { "电源" } else { "电源 · 电脑电池" }.to_string();
-            let label = prefs
-                .battery_names
-                .get("pc")
-                .cloned()
-                .unwrap_or_else(|| "电源".into());
+            let name = if no_bat { "电源" } else { BATTERY_TITLE };
+            let label = prefs.battery_names.get("pc").cloned().unwrap_or_else(|| name.into());
             list.push(PowerSource {
                 id: "pc".into(),
                 key: "power:pc".into(),
-                name,
+                name: name.into(),
                 label,
                 reading,
                 level,
@@ -537,36 +526,35 @@ impl PowerModule {
             });
         }
 
-        if let Some(ref info) = self.data {
-            let mut devs: Vec<&Peripheral> = info
-                .devices
-                .iter()
-                .filter(|d| !prefs.is_battery_removed(&d.id) && d.connected != Some(false))
-                .collect();
-            devs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-            for d in devs {
-                let reading = d
-                    .level
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into());
-                let label = short_device_label(&d.id, &d.name, prefs);
-                list.push(PowerSource {
-                    id: d.id.clone(),
-                    key: format!("power:{}", d.id),
-                    name: d.name.clone(),
-                    label,
-                    reading,
-                    level: d.level,
-                    status: d.state_text(),
-                    accent: shade_for(d.level),
-                });
-            }
+        for d in devs {
+            let reading = d
+                .level
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "—".into());
+            let label = short_device_label(&d.id, &d.name, prefs);
+            list.push(PowerSource {
+                id: d.id.clone(),
+                key: format!("power:{}", d.id),
+                name: d.name.clone(),
+                label,
+                reading,
+                level: d.level,
+                status: d.state_text(),
+                accent: shade_for(d.level),
+            });
         }
         list
     }
 
     pub fn any_visible(&self, prefs: &Prefs) -> bool {
-        self.sources(prefs).iter().any(|s| prefs.shown(&s.key))
+        // Keep polling enabled taskbar devices while disconnected so they can reappear.
+        let Some(info) = &self.data else {
+            return prefs.shown("power:pc");
+        };
+        info.devices.iter().any(|d| {
+            !prefs.is_battery_removed(&d.id) && prefs.shown(&format!("power:{}", d.id))
+        }) || (prefs.shown("power:pc")
+            && (!info.no_battery() || info.visible_devices(prefs).next().is_none()))
     }
 
     pub fn poll_if_due(&mut self, host_hwnd: HWND, force: bool) {
@@ -596,45 +584,14 @@ impl PowerModule {
         });
     }
 
-    pub fn on_poll_done(&mut self, prefs: &Prefs) {
+    pub fn on_poll_done(&mut self) {
         self.polling = false;
         let info = self.pending.lock().ok().and_then(|mut g| g.take());
-        if let Some(result) = info {
+        if let Some(mut result) = info {
             let now = Local::now();
+            self.apply_sleep_cache(&mut result, now);
             self.data = Some(result);
             self.sampled_at = Some(now);
-            let sources = self.sources(prefs);
-            for src in sources {
-                let Some(lvl) = src.level else {
-                    continue;
-                };
-                let plugged = if src.id == "pc" {
-                    self.data.as_ref().map_or(false, |d| d.ac_line == 1)
-                } else {
-                    self.data
-                        .as_ref()
-                        .map_or(false, |d| d.devices.iter().any(|x| x.id == src.id && x.charging))
-                };
-                let series = self.history.entry(src.id).or_default();
-                if let Some(last) = series.back() {
-                    if (now - last.time).num_seconds() > 90 {
-                        series.clear();
-                    }
-                }
-                series.push_back(PowerHistorySample {
-                    time: now,
-                    level: lvl,
-                    plugged,
-                });
-                while series.len() > 60 {
-                    series.pop_front();
-                }
-            }
-            // Restore display-only values after recording genuine measurements.
-            if let Some(mut info) = self.data.take() {
-                self.apply_sleep_cache(&mut info, now);
-                self.data = Some(info);
-            }
             self.next_poll = Some(Instant::now() + Duration::from_secs(self.interval_secs()));
         }
     }
@@ -957,9 +914,8 @@ fn read_bluetooth_states() -> HashMap<String, bool> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn merges_paired_bluetooth_node_and_receiver_without_duplicating() {
-        let mut info = PowerInfo {
+    fn paired_node() -> PowerInfo {
+        PowerInfo {
             valid: true,
             scan_failed: false,
             ac_line: 1,
@@ -982,7 +938,12 @@ mod tests {
                 offline: false,
                 cached: false,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn merges_paired_bluetooth_node_and_receiver_without_duplicating() {
+        let mut info = paired_node();
         let mut states = HashMap::new();
         states.insert("11111111-2222-3333-4444-555555555555".into(), false);
         let mut sample = ReceiverSample::new(false, false);
@@ -993,6 +954,89 @@ mod tests {
         assert_eq!(info.devices[0].id, "11111111-2222-3333-4444-555555555555");
         assert_eq!(info.devices[0].level, Some(65));
         assert!(info.devices[0].charging);
+    }
+
+    #[test]
+    fn node_slots_and_usb_share_one_live_receiver_reading() {
+        let mut info = paired_node();
+        let mut second = info.devices[0].clone();
+        second.id = "bt2".into();
+        second.name = "Node 75 HP-2".into();
+        info.devices.push(second);
+        let mut prefs = Prefs::default();
+        let mut dongle = ReceiverSample::new(false, false);
+        dongle.unavailable = true;
+        let mut idle = info.clone();
+        idle.merge_radio(&HashMap::new(), vec![dongle.clone()]);
+        let visible: Vec<_> = idle.visible_devices(&prefs).collect();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].unavailable);
+
+        let mut bluetooth = info.clone();
+        bluetooth.merge_radio(&HashMap::from([("bt2".into(), true)]), vec![dongle.clone()]);
+        let visible: Vec<_> = bluetooth.visible_devices(&prefs).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "bt2");
+        assert_eq!(visible[0].level, Some(80));
+
+        let mut cable = ReceiverSample::new(false, true);
+        let mut wireless = info.clone();
+        let mut live = ReceiverSample::new(false, false);
+        live.level = Some(73);
+        wireless.merge_radio(&HashMap::new(), vec![cable.clone(), live]);
+        let visible: Vec<_> = wireless.visible_devices(&prefs).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].level, Some(73));
+        assert_eq!(visible[0].link_badge(), "2.4G");
+
+        cable.level = Some(12);
+        info.merge_radio(&HashMap::new(), vec![cable, dongle]);
+        let mut module = PowerModule::new();
+        module.data = Some(info);
+        let id = "node75hp-19f5-2620";
+        prefs.battery_names.insert(id.into(), "键盘".into());
+        let sources = module.sources(&prefs);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].label, "键盘");
+        assert_eq!(sources[0].level, Some(12));
+        assert!(sources[0].status.starts_with("USB"));
+        assert_eq!(module.check_low_battery_alerts(&prefs).len(), 1);
+        assert!(module.low_battery_active(id, &prefs));
+        prefs.remove_battery(id);
+        assert!(!module.low_battery_active(id, &prefs));
+        assert_eq!(module.sources(&prefs)[0].id, "pc");
+    }
+
+    #[test]
+    fn distinct_online_keyboards_keep_their_ids_even_with_identical_names() {
+        let mut info = paired_node();
+        info.devices[0].connected = Some(true);
+        let mut second = info.devices[0].clone();
+        second.id = "another".into();
+        info.devices.push(second);
+        info.merge_radio(&HashMap::new(), vec![ReceiverSample::new(false, false)]);
+        let prefs = Prefs::default();
+        let ids: Vec<_> = info.visible_devices(&prefs).map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["11111111-2222-3333-4444-555555555555", "another"]);
+    }
+
+    #[test]
+    fn unknown_bluetooth_connections_need_evidence_before_hiding_a_slot() {
+        let mut info = paired_node();
+        info.devices[0].connected = None;
+        let mut second = info.devices[0].clone();
+        second.id = "bt2".into();
+        second.name = "Node 75 HP-2".into();
+        info.devices.push(second);
+        let mut prefs = Prefs::default();
+        assert_eq!(info.visible_devices(&prefs).count(), 2);
+        info.merge_radio(&HashMap::new(), vec![ReceiverSample::new(false, false)]);
+        let visible: Vec<_> = info.visible_devices(&prefs).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].link_badge(), "2.4G");
+        let id = visible[0].id.clone();
+        prefs.remove_battery(&id);
+        assert_eq!(info.visible_devices(&prefs).count(), 0);
     }
 
     #[test]
@@ -1116,16 +1160,22 @@ mod tests {
         let mut low = sleeping.clone();
         low.devices[0].level = Some(5);
         module.data = Some(low);
-        assert!(module.check_low_battery_alerts(&Prefs::default()).is_empty());
+        let mut prefs = Prefs::default();
+        prefs.toggle_item("power:pc");
+        assert!(module.check_low_battery_alerts(&prefs).is_empty());
+        assert_eq!(module.sources(&prefs).len(), 1);
+        assert_eq!(module.sources(&prefs)[0].id, "pc");
+        assert!(module.any_visible(&prefs));
+        assert_eq!(module.interval_secs(), 12);
         assert!(sleeping.devices[0].state_text().contains("休眠"));
         let mut missed = awake.clone();
         missed.devices[0].level = None;
         missed.devices[0].connected = None;
         *module.pending.lock().unwrap() = Some(awake);
-        module.on_poll_done(&Prefs::default());
+        module.on_poll_done();
+        assert_eq!(module.sources(&prefs)[1].level, Some(95));
         *module.pending.lock().unwrap() = Some(missed);
-        module.on_poll_done(&Prefs::default());
-        assert_eq!(module.history["vxe-3554-f58a"].len(), 1);
+        module.on_poll_done();
         assert!(module.data.unwrap().devices[0].cached);
     }
 }

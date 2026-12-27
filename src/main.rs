@@ -218,6 +218,9 @@ impl AppState {
     fn sync_ui(&mut self) {
         self.gfx.ui_font_scale = self.prefs.ui_font_scale();
         self.rebuild_items();
+        if self.popup.sync_device_selection(&self.power, &self.prefs) {
+            self.band.active_key = self.popup.active_key.clone();
+        }
         self.band
             .refresh(&self.gfx, &self.visible_items, &self.prefs, std::ptr::null());
         if self.popup.is_open() {
@@ -918,7 +921,7 @@ unsafe extern "system" fn host_wnd_proc(
     }
     if msg == WM_POWER_DONE {
         with_app(|app| {
-            app.power.on_poll_done(&app.prefs);
+            app.power.on_poll_done();
             app.check_alerts();
             app.sync_ui();
         });
@@ -1438,15 +1441,16 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.sync_ui();
                         }
                     }
-                    PopupAction::OpenSection(sec) => {
+                    PopupAction::SelectDevice(ref sec) if app.popup.active_key.as_ref() == Some(sec) => {}
+                    PopupAction::OpenSection(sec) | PopupAction::SelectDevice(sec) => {
                         let _ = KillTimer(app.host_hwnd, TIMER_APP_PRIME);
                         app.monitor.clear_apps();
                         if app.monitor.sample_apps(&sec, &app.prefs) {
                             let _ = SetTimer(app.host_hwnd, TIMER_APP_PRIME, 350, None);
                         }
-                        app.band.active_key = Some(sec.clone());
-                        app.band.render(&app.gfx, &app.visible_items, &app.prefs);
                         app.popup.switch_section(sec, &app.gfx, &app.monitor, &app.weather, &app.power, &app.ai, &app.prefs);
+                        app.band.active_key = app.popup.active_key.clone();
+                        app.band.render(&app.gfx, &app.visible_items, &app.prefs);
                     }
                     PopupAction::CycleHistoryPeriod(key) => {
                         let next = match app.prefs.period_seconds(&key) {

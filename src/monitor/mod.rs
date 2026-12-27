@@ -48,7 +48,7 @@ impl MonitorModule {
             return false;
         }
         let mode = match key {
-            "system:CPU" | "power:pc" => RankMode::Cpu,
+            "system:CPU" => RankMode::Cpu,
             "system:MEM" => RankMode::Memory,
             "system:DISK" => RankMode::DiskIo,
             _ => return false,

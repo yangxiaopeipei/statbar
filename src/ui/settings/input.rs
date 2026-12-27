@@ -672,8 +672,11 @@ mod tests {
             win.select_page(Some("power:pc".into()), &prefs);
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
             assert!(win.all_body_focus.iter().any(|(_, target)| *target == Target::Button(
-                SettingsAction::SetProcessCount("power:pc".into(), 6)
+                SettingsAction::TogglePopupCard("power:pc".into(), "watts")
             )));
+            assert!(!win.all_body_focus.iter().any(|(_, target)| {
+                matches!(target, Target::Button(SettingsAction::SetProcessCount(..)))
+            }));
         }
         // Drive the short-window dropdown through the same key handler as the native EDIT.
         win.select_page(None, &prefs);

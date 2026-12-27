@@ -109,14 +109,11 @@ pub fn popup_cards(key: &str) -> &'static [(&'static str, &'static str)] {
             ("watts", "实时功率"),
             ("capacity", "供电与容量"),
             ("devices", "外设电量"),
-            ("processes", "CPU 占用排行"),
         ],
         "power:@all" => &[],
         k if k.starts_with("power:") => &[
             ("device", "设备电量"),
-            ("trend", "电量变化"),
             ("info", "设备信息"),
-            ("others", "其他外设"),
         ],
         "ai:@overview" => &[
             ("account", "订阅账号"),
@@ -189,12 +186,14 @@ impl Prefs {
         self.popup_layouts.remove(layout_key(key));
     }
 
+    pub const DEFAULT_PROCESS_COUNT: usize = 6;
+
     pub fn process_count(&self, key: &str) -> usize {
         self.popup_layouts
             .get(key)
             .and_then(|layout| layout.process_count)
             .filter(|&n| valid_process_count(n as u64))
-            .unwrap_or(6)
+            .unwrap_or(Self::DEFAULT_PROCESS_COUNT)
     }
 
     pub fn set_process_count(&mut self, key: &str, count: usize) {
@@ -277,10 +276,23 @@ mod tests {
     fn quota_views_share_layout_but_peripherals_are_independent() {
         let mut p = Prefs::default();
         p.toggle_card("ai:account:300:1", "trend");
-        p.toggle_card("power:mouse", "trend");
+        p.toggle_card("power:mouse", "info");
         assert!(!p.card_visible("ai:@overview", "trend"));
-        assert!(p.card_visible("power:keyboard", "trend"));
-        assert!(!p.card_visible("power:mouse", "trend"));
+        assert!(p.card_visible("power:keyboard", "info"));
+        assert!(!p.card_visible("power:mouse", "info"));
         assert!(!p.card_visible("power:mouse", "processes"));
+    }
+
+    #[test]
+    fn old_power_layouts_ignore_removed_cards() {
+        let p: Prefs = serde_json::from_str(r#"{"PopupLayouts":{
+            "power:pc":{"Order":["processes","capacity","watts"],"ProcessCount":8},
+            "power:mouse":{"Order":["trend","info"]}
+        }}"#).unwrap();
+        assert_eq!(p.card_order("power:pc"), ["battery", "capacity", "watts", "devices"]);
+        assert_eq!(p.card_order("power:mouse"), ["device", "info"]);
+        assert!(!p.card_visible("power:pc", "processes"));
+        assert!(!p.card_visible("power:mouse", "trend"));
+        assert!(p.card_visible("system:CPU", "processes"));
     }
 }
