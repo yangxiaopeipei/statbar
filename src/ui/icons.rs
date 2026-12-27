@@ -32,10 +32,13 @@ pub enum Icon {
     Pen,
     Weather,
     AiMetric,
+    Copy,
     Reset,
     ChevronDown,
+    ChevronUp,
     ChevronLeft,
     ChevronRight,
+    Check,
     ArrowUpRight,
     Pin,
     PinFilled,
@@ -479,6 +482,10 @@ pub fn draw_vector_icon(
             dot(10.2, 8.3, 1.05);
             line(6.1, 10.8, 9.9, 10.8, sw * 0.88);
         }
+        Icon::Copy => {
+            polyline(&[(4.0, 10.5), (2.0, 10.5), (2.0, 1.8), (10.0, 1.8), (10.0, 3.6)], false, sw);
+            rrect(5.5, 5.4, 13.8, 14.2, 1.4, sw);
+        }
         Icon::Reset => {
             // Crisp counter-clockwise circular reset arrow with axis-aligned L-arrowhead
             if let Ok(geo) = unsafe { g.d2d.CreatePathGeometry() } {
@@ -508,11 +515,17 @@ pub fn draw_vector_icon(
         Icon::ChevronDown => {
             polyline(&[(4.2, 6.2), (8.0, 10.2), (11.8, 6.2)], false, sw);
         }
+        Icon::ChevronUp => {
+            polyline(&[(4.2, 10.2), (8.0, 6.2), (11.8, 10.2)], false, sw);
+        }
         Icon::ChevronLeft => {
             polyline(&[(10.0, 3.8), (5.8, 8.0), (10.0, 12.2)], false, sw);
         }
         Icon::ChevronRight => {
             polyline(&[(6.0, 3.8), (10.2, 8.0), (6.0, 12.2)], false, sw);
+        }
+        Icon::Check => {
+            polyline(&[(3.6, 8.4), (6.6, 11.4), (12.6, 4.8)], false, sw * 1.05);
         }
         Icon::ArrowUpRight => {
             line(4.5, 11.5, 11.4, 4.6, sw);

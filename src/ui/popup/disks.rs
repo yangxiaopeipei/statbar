@@ -1,9 +1,9 @@
 use super::*;
 use crate::monitor::disks::{PhysicalDiskInfo, PERF_MAX_AGE};
 
-const TREND_HEIGHT: f32 = 218.0;
+const TREND_HEIGHT: f32 = 252.0;
 const SELECT_COLUMNS: usize = 4;
-const SELECT_ROW: f32 = 29.0;
+const SELECT_ROW: f32 = tabs::ROW_H;
 const DISK_ROW: f32 = 99.0;
 const VOLUME_ROW: f32 = 72.0;
 const CARD_HEADER: f32 = 36.0;
@@ -112,8 +112,10 @@ fn disk_age(now: Instant, at: Instant) -> String {
     }
 }
 
+#[cfg(test)]
 type DiskSample = (Instant, Option<f64>, Option<f64>);
 
+#[cfg(test)]
 fn disk_trend_samples(
     series: impl IntoIterator<Item = DiskSample>,
     now: Instant,
@@ -161,51 +163,75 @@ fn draw_disk_trend(
     };
     let now = Instant::now();
     let window = prefs.period_seconds("system:DISK");
-    let series = monitor
-        .history
-        .iter()
-        .chain(std::iter::once(snap))
-        .filter_map(|sample| rates(sample, selected_id));
-    let points = disk_trend_samples(series, now, window);
-    let mut read = Vec::with_capacity(points.len());
-    let mut write = Vec::with_capacity(points.len());
-    let mut read_labels = Vec::with_capacity(points.len());
-    let mut write_labels = Vec::with_capacity(points.len());
-    let mut times = Vec::with_capacity(points.len());
-    for (at, r, w) in points {
-        read.push(r.unwrap_or(f64::NAN));
-        write.push(w.unwrap_or(f64::NAN));
-        let age = disk_age(now, at);
-        times.push(1.0 - now.saturating_duration_since(at).as_secs_f32() / window.max(1) as f32);
-        read_labels.push(format!("{age} · 读取 {}", format_speed(r)));
-        write_labels.push(format!("{age} · 写入 {}", format_speed(w)));
+    let query = monitor.series_for_window(window, prefs.interval.max(1) as u64);
+    let timed = build_timed_slots(&query.points, query.now_ms, query.effective_window_secs, query.gap_ms);
+    let axis_start = format_axis_start(&query);
+    let mut read = Vec::with_capacity(timed.slots.len());
+    let mut write = Vec::with_capacity(timed.slots.len());
+    let mut read_peaks = Vec::with_capacity(timed.slots.len());
+    let mut write_peaks = Vec::with_capacity(timed.slots.len());
+    let mut read_labels = Vec::with_capacity(timed.slots.len());
+    let mut write_labels = Vec::with_capacity(timed.slots.len());
+    let mut peak_read: Option<f64> = None;
+    let mut peak_write: Option<f64> = None;
+    for slot in &timed.slots {
+        if let Some(pt) = slot {
+            let (r, w, r_max, w_max) = pt.disk_rates(selected_id);
+            read.push(r.unwrap_or(f64::NAN));
+            write.push(w.unwrap_or(f64::NAN));
+            read_peaks.push(r_max.unwrap_or(f64::NAN));
+            write_peaks.push(w_max.unwrap_or(f64::NAN));
+            if let Some(v) = r_max.filter(|v| v.is_finite() && *v >= 0.0) {
+                peak_read = Some(peak_read.map_or(v, |m| m.max(v)));
+            }
+            if let Some(v) = w_max.filter(|v| v.is_finite() && *v >= 0.0) {
+                peak_write = Some(peak_write.map_or(v, |m| m.max(v)));
+            }
+            let ts_label = format_sample_time(query.now_ms, pt.ts, query.effective_window_secs);
+            let r_peak_note = match (query.is_aggregated, r, r_max) {
+                (true, Some(avg), Some(mx)) if mx > avg * 1.2 + 1024.0 => format!(" (峰 {})", format_speed(Some(mx))),
+                _ => String::new(),
+            };
+            let w_peak_note = match (query.is_aggregated, w, w_max) {
+                (true, Some(avg), Some(mx)) if mx > avg * 1.2 + 1024.0 => format!(" (峰 {})", format_speed(Some(mx))),
+                _ => String::new(),
+            };
+            read_labels.push(format!("{ts_label} · 读取 {}{r_peak_note}", format_speed(r)));
+            write_labels.push(format!("{ts_label} · 写入 {}{w_peak_note}", format_speed(w)));
+        } else {
+            read.push(f64::NAN);
+            write.push(f64::NAN);
+            read_peaks.push(f64::NAN);
+            write_peaks.push(f64::NAN);
+            read_labels.push(String::new());
+            write_labels.push(String::new());
+        }
     }
     let (age, read_now, write_now) = rates(snap, selected_id)
         .filter(|(at, _, _)| now.saturating_duration_since(*at) <= PERF_MAX_AGE)
         .map_or((None, None, None), |(at, read, write)| {
             (Some(disk_age(now, at)), read, write)
         });
-    let peak_read = observed_peak(read.iter().copied());
-    let peak_write = observed_peak(write.iter().copied());
     let scale = peak_read
         .unwrap_or(0.0)
         .max(peak_write.unwrap_or(0.0))
         .max(1024.0);
-    let subject = selected.map_or_else(
-        || "总计读写趋势".into(),
-        |disk| format!("磁盘 {} 读写趋势", disk.number),
-    );
     let width = rect.right - rect.left;
-    let scale_label = format!(
-        "0–{} · {}",
-        format_speed(Some(scale)),
-        age.as_deref().unwrap_or("暂无样本")
+    let compact = width < 240.0 * gfx.ui_font_scale;
+    let subject = selected.map_or_else(
+        || "总读写趋势".into(),
+        |disk| format!("硬盘 {} 读写趋势", disk.number),
     );
+    let scale_label = if compact {
+        if age.is_some() { format!("0–{}", format_speed(Some(scale))) } else { "暂无数据".into() }
+    } else {
+        format!("0–{} · {}", format_speed(Some(scale)), age.as_deref().unwrap_or("暂无数据"))
+    };
     draw_card_header(
         gfx,
         family,
         pal,
-        &subject,
+        if compact { "读写趋势" } else { &subject },
         &scale_label,
         rect.left,
         rect.top + 10.0,
@@ -213,37 +239,35 @@ fn draw_disk_trend(
     );
 
     if !disks.is_empty() {
-        let gap = 5.0;
-        let col_width = (width - gap * (SELECT_COLUMNS - 1) as f32) / SELECT_COLUMNS as f32;
-        let choices = std::iter::once(None).chain(disks.iter().map(Some));
-        for (index, disk) in choices.enumerate() {
-            let left = rect.left + (index % SELECT_COLUMNS) as f32 * (col_width + gap);
-            let top = rect.top + CARD_HEADER + (index / SELECT_COLUMNS) as f32 * SELECT_ROW;
-            let label = disk.map_or_else(|| "总计".into(), |disk| format!("磁盘 {}", disk.number));
-            popup_button(
-                gfx,
-                family,
-                pal,
-                &label,
-                D2D_RECT_F {
-                    left,
-                    top,
-                    right: left + col_width,
-                    bottom: top + 24.0,
-                },
-                PopupAction::SelectDisk(disk.map(|disk| disk.id.clone())),
-                selected_id == disk.map(|disk| disk.id.as_str()),
-                hits,
-            );
+        let columns = (disks.len() + 1).min(SELECT_COLUMNS);
+        let col_width = width / columns as f32;
+        let mut choices = std::iter::once(None).chain(disks.iter().map(Some));
+        for i in 0..selector_rows(disks.len()) {
+            let top = rect.top + CARD_HEADER + i as f32 * SELECT_ROW;
+            let n = columns.min(disks.len() + 1 - i * columns);
+            let r = D2D_RECT_F { left: rect.left, top, right: rect.left + col_width * n as f32,
+                bottom: top + tabs::HEIGHT };
+            let mut group = button::Segments::new(gfx, family, pal, r);
+            for (col, disk) in choices.by_ref().take(n).enumerate() {
+                let label = match disk {
+                    None => "总计".into(),
+                    Some(disk) if col_width < 54.0 * gfx.ui_font_scale => format!("盘{}", disk.number),
+                    Some(disk) => format!("硬盘 {}", disk.number),
+                };
+                let selected = selected_id == disk.map(|disk| disk.id.as_str());
+                let rect = group.item(r.left + (col + 1) as f32 * col_width, &label, selected);
+                hits.push(PopupHit { rect, action: PopupAction::SelectDisk(disk.map(|disk| disk.id.clone())) });
+            }
         }
     }
     let base = rect.top + CARD_HEADER + selector_rows(disks.len()) as f32 * SELECT_ROW;
-    for (lane, (name, now, peak, marks, labels, series_color)) in [
+    for (lane, (name, now, peak, marks, peak_line, labels, series_color)) in [
         (
             "读取",
             read_now,
             peak_read,
             &read,
+            &read_peaks,
             &read_labels,
             pal.chart_pink,
         ),
@@ -252,6 +276,7 @@ fn draw_disk_trend(
             write_now,
             peak_write,
             &write,
+            &write_peaks,
             &write_labels,
             pal.chart_blue,
         ),
@@ -259,7 +284,7 @@ fn draw_disk_trend(
     .into_iter()
     .enumerate()
     {
-        let y = base + lane as f32 * 84.0;
+        let y = base + lane as f32 * 94.0;
         let color = hex_color(chart_mark(series_color, pal));
         draw_lane_header(
             gfx,
@@ -269,15 +294,15 @@ fn draw_disk_trend(
             y,
             width,
             name,
-            &format_speed(now),
-            &format!("峰值 {}", format_speed(peak)),
+            now,
+            peak,
             color,
         );
-        draw_timed_trend(
+        draw_timed_trend_styled(
             gfx,
             family,
             pal,
-            row(rect, y + 22.0, 48.0),
+            row(rect, y + 22.0, 58.0),
             marks,
             None,
             0.0,
@@ -286,9 +311,24 @@ fn draw_disk_trend(
             color,
             labels,
             charts,
-            &times,
+            TrendStyle {
+                times: &timed.times,
+                gaps: &timed.gaps,
+                peak_upper: query.is_aggregated.then_some(peak_line.as_slice()),
+                fill_area: true,
+                mid_guide: true,
+            },
         );
     }
+    draw_time_axis_pair(
+        gfx,
+        family,
+        pal,
+        rect.left,
+        rect.right,
+        base + 94.0 + 82.0,
+        &axis_start,
+    );
 }
 
 fn empty_row(gfx: &Graphics, family: Option<&str>, pal: &Palette, rect: D2D_RECT_F, text: &str) {
@@ -349,14 +389,14 @@ fn draw_physical_disks(
         gfx,
         family,
         pal,
-        "物理磁盘",
-        &format!("{} 个磁盘", disks.len()),
+        "物理硬盘",
+        &format!("{} 块硬盘", disks.len()),
         rect.left,
         rect.top + 10.0,
         rect.right - rect.left,
     );
     if disks.is_empty() {
-        empty_row(gfx, family, pal, rect, "等待物理磁盘数据");
+        empty_row(gfx, family, pal, rect, "等待硬盘数据");
         return;
     }
     for (index, disk) in disks.iter().enumerate() {
@@ -368,7 +408,7 @@ fn draw_physical_disks(
             gfx,
             family,
             pal,
-            &format!("磁盘 {}", disk.number),
+            &format!("硬盘 {}", disk.number),
             disk.kind.label(),
             rect.left,
             y,
@@ -379,7 +419,7 @@ fn draw_physical_disks(
             family,
             row(rect, y + 20.0, 18.0),
             pal.muted,
-            disk.model.as_deref().unwrap_or("型号不可用"),
+            disk.model.as_deref().unwrap_or("未知型号"),
         );
         let split = (rect.left + rect.right) * 0.5;
         let columns = [
@@ -392,8 +432,12 @@ fn draw_physical_disks(
                 ..rect
             },
         ];
+        let compact = rect.right - rect.left < 244.0 * gfx.ui_font_scale;
+        let speed = if compact { format_speed_compact } else { format_speed };
         let active = format_percent_precise(disk.active_percent);
-        let iops = disk.iops.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
+        let iops = disk.iops.map_or_else(|| "—".into(), |v| {
+            if compact { format!("{v:.1}") } else { format!("{v:.1} 次") }
+        });
         let response = disk.response_ms.map_or_else(
             || "—".into(),
             |v| {
@@ -405,16 +449,16 @@ fn draw_physical_disks(
             },
         );
         for (i, (label, value, color)) in [
-            ("读取", format_speed(disk.read_bps), pal.chart_pink),
-            ("写入", format_speed(disk.write_bps), pal.chart_blue),
-            ("活动时间", active, pal.ink),
-            ("IOPS", iops, pal.ink),
-            ("平均响应", response, pal.ink),
+            (if compact { "读" } else { "读取" }, speed(disk.read_bps), pal.chart_pink),
+            (if compact { "写" } else { "写入" }, speed(disk.write_bps), pal.chart_blue),
+            (if compact { "活动" } else { "活动时间" }, active, pal.ink),
+            (if compact { "IOPS" } else { "每秒读写" }, iops, pal.ink),
+            ("响应时间", response, pal.ink),
         ]
         .into_iter()
         .enumerate()
         {
-            let col = columns[i % 2];
+            let col = if compact && i == 4 { rect } else { columns[i % 2] };
             draw_pair_row(
                 gfx,
                 family,
@@ -451,13 +495,13 @@ fn draw_volumes(
     let meta = if volumes.is_empty() {
         String::new()
     } else {
-        format!("{} 个卷", volumes.len())
+        format!("{} 个分区", volumes.len())
     };
     draw_card_header(
         gfx,
         family,
         pal,
-        "本地磁盘",
+        "磁盘分区",
         &meta,
         rect.left,
         rect.top + 10.0,
@@ -470,9 +514,9 @@ fn draw_volumes(
             pal,
             rect,
             if reported {
-                "本地卷数据不可用"
+                "无法获取分区信息"
             } else {
-                "等待本地卷数据"
+                "等待分区数据"
             },
         );
         return;
@@ -492,7 +536,7 @@ fn draw_volumes(
         if index != 0 {
             separator(gfx, pal, rect, y - 4.0);
         }
-        let button_width = 41.0;
+        let button_width = 54.0;
         popup_button(
             gfx,
             family,
@@ -504,7 +548,7 @@ fn draw_volumes(
                     ..rect
                 },
                 y,
-                24.0,
+                button::HEIGHT,
             ),
             PopupAction::OpenVolume(volume.name.clone()),
             false,
@@ -514,46 +558,45 @@ fn draw_volumes(
             left: rect.left + button_width + 8.0,
             ..rect
         };
-        let mut meta = volume.file_system.as_deref().unwrap_or("").to_owned();
-        if volume.is_system {
-            if !meta.is_empty() {
-                meta.push_str(" · ");
-            }
-            meta.push_str("系统盘");
-        }
+        let compact = rect.right - rect.left < 240.0 * gfx.ui_font_scale;
         let low = volume.low_capacity(threshold);
-        if low {
-            if !meta.is_empty() {
-                meta.push_str(" · ");
-            }
-            meta.push_str("容量低");
-        }
+        let mut meta = [
+            volume.file_system.as_deref().filter(|s| !s.is_empty()),
+            volume.is_system.then_some("系统盘"),
+            low.then_some("空间不足"),
+        ].into_iter().flatten();
+        let meta = if compact {
+            meta.next_back().unwrap_or_default().to_owned()
+        } else {
+            meta.collect::<Vec<_>>().join(" · ")
+        };
         draw_card_header(
             gfx,
             family,
             pal,
-            volume.label.as_deref().unwrap_or("本地卷"),
+            volume.label.as_deref().unwrap_or("本地磁盘"),
             &meta,
             name_rect.left,
-            y + 2.0,
+            y + 5.0,
             name_rect.right - name_rect.left,
         );
         let free_pct = volume.free_percent();
+        let mut remaining = format!("剩余 {}", format_percent_precise(free_pct));
+        if !compact {
+            remaining.push_str(" · ");
+            remaining.push_str(&format_bytes(volume.remaining() as f64, false));
+        }
         draw_pair_row(
             gfx,
             family,
-            &format!(
-                "剩余 {} · {}",
-                format_percent_precise(free_pct),
-                format_bytes(volume.remaining() as f64, false)
-            ),
+            &remaining,
             &format!(
                 "{} / {}",
                 format_bytes(volume.used as f64, false),
                 format_bytes(volume.total as f64, false)
             ),
             rect.left,
-            y + 26.0,
+            y + 30.0,
             rect.right - rect.left,
             hex_color(if low { pal.warning } else { pal.ink }),
             hex_color(pal.muted),

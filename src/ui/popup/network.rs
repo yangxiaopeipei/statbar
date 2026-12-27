@@ -63,6 +63,9 @@ impl Interface<'_> {
     }
 }
 
+pub(super) const TREND_HEIGHT: f32 = 184.0;
+pub(super) const TOTALS_HEIGHT: f32 = 38.0;
+
 pub(super) fn height(monitor: &MonitorModule, card: &str) -> f32 {
     match card {
         "interfaces" => {

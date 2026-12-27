@@ -19,7 +19,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     COLORREF, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -30,19 +30,20 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
     VK_TAB, VK_SHIFT, VK_LEFT, VK_RIGHT, VK_RETURN, VK_SPACE, VK_PRIOR, VK_NEXT, VK_UP, VK_DOWN,
-    SetFocus, GetCapture, VIRTUAL_KEY,
+    VK_HOME, VK_END, SetFocus, GetCapture, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics,
     KillTimer, GetCursorPos, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    EN_CHANGE, HICON, IDC_ARROW, IMAGE_ICON, LR_SHARED, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
-    SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_NCDESTROY, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
+    EN_CHANGE, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_SHARED, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
+    SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CONTEXTMENU, WM_NCDESTROY, WM_COMMAND,
+    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CTLCOLOREDIT, WM_DPICHANGED, SetWindowPos,
     SWP_NOZORDER, SWP_NOACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW,
+    SetCursor, WM_SETCURSOR, WNDCLASSEXW,
 };
 
 use ai::{AiModule, WM_AI_DONE};
@@ -115,10 +116,10 @@ impl AppState {
 
         // 1. System Monitor indicators
         let tips = [
-            "处理器使用率",
-            "物理内存",
+            "CPU 使用率",
+            "内存使用率",
             "GPU 使用率",
-            "首个固定磁盘的已用空间",
+            "首个本地磁盘已用空间",
             "上方为上传速度，下方为下载速度",
         ];
         for i in 0..MONITOR_KEYS.len() {
@@ -265,6 +266,7 @@ impl AppState {
             self.monitor.clear_when_paused();
         } else {
             self.monitor.sample();
+            self.monitor.save_history_if_due(Prefs::config_dir());
             if let Some(ref snap) = self.monitor.latest {
                 self.power.record_watt_sample(snap.cpu_power_w, snap.gpu_power_w);
             }
@@ -575,6 +577,7 @@ impl AppState {
     }
 
     fn quit(&mut self) {
+        self.monitor.save_history_to(&Prefs::config_dir());
         self.hide_band_tooltip();
         self.disarm_drag_page();
         self.popup.close();
@@ -714,9 +717,12 @@ fn run_app(show_settings_msg: u32) -> windows::core::Result<()> {
     let settings = SettingsWindow::new(SETTINGS_CLASS);
     let tray = TrayIcon::new(host_hwnd);
 
+    let mut monitor = MonitorModule::new();
+    monitor.load_history_from(&Prefs::config_dir());
+
     let state = Rc::new(RefCell::new(AppState {
         prefs,
-        monitor: MonitorModule::new(),
+        monitor,
         alerts: alerts::Alerts::default(),
         weather,
         power: PowerModule::new(),
@@ -1005,7 +1011,18 @@ unsafe extern "system" fn host_wnd_proc(
         });
         return LRESULT(0);
     }
+    if msg == WM_ENDSESSION {
+        if wparam.0 != 0 {
+            with_app(|app| {
+                app.monitor.save_history_to(&Prefs::config_dir());
+            });
+        }
+        return LRESULT(0);
+    }
     if msg == WM_DESTROY {
+        with_app(|app| {
+            app.monitor.save_history_to(&Prefs::config_dir());
+        });
         PostQuitMessage(0);
         return LRESULT(0);
     }
@@ -1258,6 +1275,24 @@ unsafe extern "system" fn band_wnd_proc(
     }
 }
 
+// WM_SETCURSOR precedes WM_MOUSEMOVE and can also be forwarded by a child EDIT.
+unsafe fn set_client_cursor(
+    hwnd: HWND, wparam: WPARAM, lparam: LPARAM,
+    cursor_at: impl FnOnce(&AppState, i32, i32) -> Option<PCWSTR>,
+) -> bool {
+    if wparam.0 != hwnd.0 as usize || lo_i16(lparam) != HTCLIENT as i32 {
+        return false;
+    }
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+        return false;
+    }
+    let Some(id) = with_app(|app| cursor_at(app, pt.x, pt.y)).flatten() else { return false };
+    let Ok(cursor) = LoadCursorW(None, id) else { return false };
+    SetCursor(cursor);
+    true
+}
+
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1265,6 +1300,9 @@ unsafe extern "system" fn popup_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_SETCURSOR if set_client_cursor(hwnd, wparam, lparam, |app, x, y| {
+            app.popup.clickable_at(x, y).then_some(IDC_HAND)
+        }) => LRESULT(1),
         WM_MOUSEMOVE => {
             let x = lo_i16(lparam);
             let y = hi_i16(lparam);
@@ -1375,6 +1413,44 @@ unsafe extern "system" fn popup_wnd_proc(
                     let Some(request) = app.popup.process_menu(lo_i16(lparam), hi_i16(lparam)) else { return };
                     shortcut = Some(request);
                     return;
+                } else if app.popup.is_history_menu_open() {
+                    match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wparam.0 as u16) {
+                        VK_ESCAPE if GetCapture() == hwnd => {
+                            app.popup.cancel_press();
+                            let _ = ReleaseCapture();
+                            app.redraw_popup();
+                            return;
+                        }
+                        VK_ESCAPE => PopupAction::CloseHistoryMenu,
+                        VK_UP => {
+                            app.popup.move_history_menu_focus(-1);
+                            app.redraw_popup();
+                            return;
+                        }
+                        VK_DOWN => {
+                            app.popup.move_history_menu_focus(1);
+                            app.redraw_popup();
+                            return;
+                        }
+                        VK_HOME => {
+                            app.popup.set_history_menu_focus(0);
+                            app.redraw_popup();
+                            return;
+                        }
+                        VK_END => {
+                            app.popup.set_history_menu_focus(usize::MAX);
+                            app.redraw_popup();
+                            return;
+                        }
+                        VK_RETURN | VK_SPACE => app.popup.focused_history_menu_action(),
+                        VK_TAB => {
+                            app.popup.close_history_menu();
+                            app.popup.focus_next(GetKeyState(VK_SHIFT.0 as i32) < 0);
+                            app.redraw_popup();
+                            return;
+                        }
+                        _ => return,
+                    }
                 } else {
                     match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wparam.0 as u16) {
                         VK_ESCAPE if GetCapture() == hwnd => {
@@ -1452,15 +1528,25 @@ unsafe extern "system" fn popup_wnd_proc(
                         app.band.active_key = app.popup.active_key.clone();
                         app.band.render(&app.gfx, &app.visible_items, &app.prefs);
                     }
-                    PopupAction::CycleHistoryPeriod(key) => {
-                        let next = match app.prefs.period_seconds(&key) {
-                            30 => 120,
-                            120 => 300,
-                            _ => 30,
-                        };
+                    PopupAction::ToggleHistoryMenu => {
+                        let current = app
+                            .popup
+                            .active_key
+                            .as_deref()
+                            .map_or(config::DEFAULT_HISTORY_SECS, |k| app.prefs.period_seconds(k));
+                        app.popup.toggle_history_menu(current);
+                        app.redraw_popup();
+                    }
+                    PopupAction::CloseHistoryMenu => {
+                        app.popup.close_history_menu();
+                        app.redraw_popup();
+                    }
+                    PopupAction::SelectHistoryPeriod(key, next) => {
+                        app.popup.close_history_menu();
                         if let Err(e) = app.prefs.update_and_save(|p| {
                             p.history_seconds.insert(key.clone(), next);
                         }) {
+                            app.redraw_popup();
                             if let Some(ref mut tray) = app.tray {
                                 tray.notify("未保存趋势范围", &e.to_string(), true);
                             }
@@ -1723,7 +1809,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 x: lo_i16(lparam),
                 y: hi_i16(lparam),
             };
-            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
             with_app(|app| app.settings.on_mouse_wheel(pt.x, pt.y, delta));
             LRESULT(0)
         }

@@ -62,12 +62,12 @@ pub(super) fn body_layout(
                 classes.dedup();
                 84.0 + classes.len().max(1) as f32 * 22.0
             }
-            ("system:CPU", "hardware") => 104.0,
+            ("system:CPU", "hardware") => CPU_HARDWARE_HEIGHT,
             ("system:MEM", "memory") => 136.0,
             ("system:MEM", "commit") => 74.0,
-            ("system:MEM", "trend") => 112.0,
+            ("system:MEM", "trend") => 136.0,
             ("system:GPU", "trend") => {
-                150.0 + gpu_switcher_height(monitor.latest.as_ref().unwrap())
+                GPU_TREND_CARD_HEIGHT + gpu_switcher_height(monitor.latest.as_ref().unwrap())
             }
             ("system:GPU", "vram") => 90.0,
             ("system:GPU", "engines") => {
@@ -79,8 +79,8 @@ pub(super) fn body_layout(
                 42.0 + format_gpu_engines(engines).len().max(1) as f32 * 24.0
             }
             ("system:DISK", _) => disks::height(monitor, id),
-            ("system:NET", "trend") => 180.0,
-            ("system:NET", "totals") => 44.0,
+            ("system:NET", "trend") => network::TREND_HEIGHT,
+            ("system:NET", "totals") => network::TOTALS_HEIGHT,
             ("system:NET", _) => network::height(monitor, id),
             ("weather", "current") => 140.0,
             ("weather", "hourly") => {
@@ -121,9 +121,9 @@ pub(super) fn body_layout(
     }
     layout.height += if key == "weather" {
         if weather.failed {
-            48.0
+            20.0
         } else {
-            28.0
+            0.0
         }
     } else {
         4.0
@@ -152,7 +152,7 @@ mod tests {
         let after = layout(&prefs);
         assert_eq!(after.top("processes", 0.0), None);
         assert_eq!(after.top("trend", 10.0), Some(154.0));
-        assert_eq!(after.top("commit", 10.0), Some(274.0));
+        assert_eq!(after.top("commit", 10.0), Some(298.0));
         assert_eq!(before.height - after.height, 80.0);
     }
 }

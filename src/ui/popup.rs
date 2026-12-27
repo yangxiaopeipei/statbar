@@ -5,10 +5,13 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_COMBINE_MODE_INTERSECT, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_COMBINE_MODE_INTERSECT, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -21,8 +24,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 mod actions;
@@ -37,16 +40,17 @@ use cards::{body_layout, BodyLayout};
 mod layout;
 use crate::ai::AiModule;
 use super::settings::{SOURCES_KEY, DEVICES_KEY};
-use crate::config::{MeterKind, MeterStyle, Prefs};
+use crate::config::{history_period_spec, HistoryPeriod, MeterKind, MeterStyle, Prefs, HISTORY_PERIODS};
+use crate::monitor::history::{HistoryPoint, SeriesQuery};
 use crate::monitor::stats::{Snapshot, WindowsStats};
 use crate::monitor::{
-    format_bytes, format_percent, format_percent_precise, format_speed,
+    format_bytes, format_percent, format_percent_precise, format_speed, format_speed_compact,
     MonitorModule,
 };
 use crate::power::PowerModule;
 use crate::theme::rgb_contrast;
 use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, palette_with_scheme, Palette};
-use crate::ui::icons::{device_icon, draw_vector_icon, item_icon, Icon};
+use crate::ui::icons::{draw_vector_icon, item_icon, Icon};
 use crate::ui::meter::draw_meter;
 use crate::ui::button::{self, ButtonStyle, Feedback};
 use crate::ui::{to_wide, Graphics};
@@ -71,7 +75,9 @@ pub enum PopupAction {
     RestoreBatteries,
     Page(usize),
     ToggleItem(String),
-    CycleHistoryPeriod(String),
+    ToggleHistoryMenu,
+    CloseHistoryMenu,
+    SelectHistoryPeriod(String, i32),
     SelectGpu(usize),
     Copy(String),
     Process(u32, u64, String),
@@ -133,6 +139,26 @@ impl Focus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuTarget {
+    Item(usize),
+    Trigger,
+    Panel,
+    Outside,
+}
+
+const HISTORY_MENU_HEADER_H: f32 = 24.0;
+const HISTORY_MENU_ROW_H: f32 = button::HEIGHT;
+const HISTORY_MENU_ROW_GAP: f32 = 4.0;
+const HISTORY_MENU_FOOTER_H: f32 = 32.0;
+const HISTORY_MENU_PAD: f32 = 6.0;
+const HISTORY_MENU_TOTAL_H: f32 = HISTORY_MENU_PAD
+    + HISTORY_MENU_HEADER_H
+    + HISTORY_PERIODS.len() as f32 * HISTORY_MENU_ROW_H
+    + (HISTORY_PERIODS.len().saturating_sub(1)) as f32 * HISTORY_MENU_ROW_GAP
+    + HISTORY_MENU_FOOTER_H
+    + HISTORY_MENU_PAD;
+
 pub struct DetailPopup {
     pub hwnd: HWND,
     class_name: Vec<u16>,
@@ -151,6 +177,13 @@ pub struct DetailPopup {
     chart_sample: Option<usize>,
     pressed: Option<usize>,
     hovered: Option<usize>,
+    history_menu_open: bool,
+    history_menu_focus: usize,
+    history_menu_rect: D2D_RECT_F,
+    history_menu_trigger: D2D_RECT_F,
+    history_menu_hits: Vec<PopupHit>,
+    history_menu_hovered: Option<usize>,
+    history_menu_pressed: Option<MenuTarget>,
     pub feedback: Option<&'static str>,
     scroll: f32,
     max_scroll: f32,
@@ -180,6 +213,13 @@ impl DetailPopup {
             chart_sample: None,
             pressed: None,
             hovered: None,
+            history_menu_open: false,
+            history_menu_focus: 2,
+            history_menu_rect: D2D_RECT_F::default(),
+            history_menu_trigger: D2D_RECT_F::default(),
+            history_menu_hits: Vec::new(),
+            history_menu_hovered: None,
+            history_menu_pressed: None,
             feedback: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -212,6 +252,10 @@ impl DetailPopup {
         self.switch_section(key, gfx, monitor, weather, power, ai, prefs);
         if !self.hwnd.0.is_null() {
             unsafe {
+                // UpdateLayeredWindow handles position and size. Raising on every sample would
+                // cover the native process menu while TrackPopupMenu pumps timer messages.
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 let _ = SetForegroundWindow(self.hwnd);
             }
         }
@@ -260,6 +304,10 @@ impl DetailPopup {
         self.hover_dip = None;
         self.hits.clear();
         self.charts.clear();
+        self.history_menu_open = false;
+        self.history_menu_hits.clear();
+        self.history_menu_hovered = None;
+        self.history_menu_pressed = None;
         self.set_page(0);
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -268,12 +316,112 @@ impl DetailPopup {
         }
     }
 
+    pub fn is_history_menu_open(&self) -> bool {
+        self.history_menu_open
+    }
+
+    pub fn toggle_history_menu(&mut self, current_secs: u64) {
+        if self.history_menu_open {
+            self.close_history_menu();
+        } else {
+            self.open_history_menu(current_secs);
+        }
+    }
+
+    pub fn open_history_menu(&mut self, current_secs: u64) {
+        self.history_menu_open = true;
+        self.history_menu_focus = HISTORY_PERIODS
+            .iter()
+            .position(|p| p.secs == current_secs)
+            .unwrap_or(2);
+        self.hover_dip = None;
+        self.hovered = None;
+        self.pressed = None;
+        self.history_menu_hovered = None;
+        self.history_menu_pressed = None;
+    }
+
+    pub fn close_history_menu(&mut self) {
+        if !self.history_menu_open {
+            return;
+        }
+        self.history_menu_open = false;
+        self.history_menu_hovered = None;
+        self.history_menu_pressed = None;
+        if self.keyboard_focus {
+            self.focus = Some(Focus::Action(PopupAction::ToggleHistoryMenu, 0));
+        }
+    }
+
+    pub fn move_history_menu_focus(&mut self, delta: isize) {
+        let len = HISTORY_PERIODS.len() as isize;
+        if len == 0 {
+            return;
+        }
+        let next = (self.history_menu_focus as isize + delta).rem_euclid(len) as usize;
+        self.history_menu_focus = next;
+        self.keyboard_focus = true;
+        self.history_menu_hovered = None;
+    }
+
+    pub fn set_history_menu_focus(&mut self, idx: usize) {
+        if !HISTORY_PERIODS.is_empty() {
+            self.history_menu_focus = idx.min(HISTORY_PERIODS.len() - 1);
+            self.keyboard_focus = true;
+            self.history_menu_hovered = None;
+        }
+    }
+
+    pub fn focused_history_menu_action(&self) -> PopupAction {
+        if let Some(hit) = self.history_menu_hits.get(self.history_menu_focus) {
+            hit.action.clone()
+        } else if let (Some(key), Some(spec)) = (
+            self.active_key.as_deref(),
+            HISTORY_PERIODS.get(self.history_menu_focus),
+        ) {
+            PopupAction::SelectHistoryPeriod(key.to_owned(), spec.secs as i32)
+        } else {
+            PopupAction::CloseHistoryMenu
+        }
+    }
+
+    fn menu_target(&self, x: i32, y: i32) -> MenuTarget {
+        let (dx, dy) = self.dip_point(x, y);
+        if let Some(i) = self
+            .history_menu_hits
+            .iter()
+            .position(|h| layout::contains(h.rect, dx, dy))
+        {
+            return MenuTarget::Item(i);
+        }
+        if layout::contains(self.history_menu_trigger, dx, dy) {
+            return MenuTarget::Trigger;
+        }
+        if layout::contains(self.history_menu_rect, dx, dy) {
+            return MenuTarget::Panel;
+        }
+        MenuTarget::Outside
+    }
+
     fn dip_point(&self, x: i32, y: i32) -> (f32, f32) {
         let scale = self.dpi / 96.0;
         (x as f32 / scale, y as f32 / scale)
     }
 
     pub fn update_hover(&mut self, x: i32, y: i32) -> bool {
+        if self.history_menu_open {
+            let next_menu_hover = match self.menu_target(x, y) {
+                MenuTarget::Item(i) => Some(i),
+                _ => None,
+            };
+            let changed = self.history_menu_hovered != next_menu_hover
+                || self.hover_dip.is_some()
+                || self.hovered.is_some();
+            self.history_menu_hovered = next_menu_hover;
+            self.hover_dip = None;
+            self.hovered = None;
+            return changed;
+        }
         let p = self.dip_point(x, y);
         let inside = layout::contains(self.viewport, p.0, p.1)
             && self.charts.iter().any(|c| layout::contains(c.rect, p.0, p.1));
@@ -285,10 +433,15 @@ impl DetailPopup {
     }
 
     pub fn clear_hover(&mut self) -> bool {
-        self.hover_dip.take().is_some() | self.hovered.take().is_some()
+        self.hover_dip.take().is_some()
+            | self.hovered.take().is_some()
+            | self.history_menu_hovered.take().is_some()
     }
 
     pub fn scroll_by(&mut self, dip: f32) -> bool {
+        if self.history_menu_open {
+            return false;
+        }
         let next = (self.scroll + dip).clamp(0.0, self.max_scroll);
         let changed = self.scroll != next;
         if changed {
@@ -309,6 +462,9 @@ impl DetailPopup {
         self.hover_dip = None;
         self.pressed = None;
         self.hovered = None;
+        self.history_menu_open = false;
+        self.history_menu_hovered = None;
+        self.history_menu_pressed = None;
         self.scroll = 0.0;
         self.reveal_focus = false;
     }
@@ -376,13 +532,48 @@ impl DetailPopup {
         }).map(|(i, _)| i)
     }
 
+    pub fn clickable_at(&self, x: i32, y: i32) -> bool {
+        if self.history_menu_open {
+            return matches!(self.menu_target(x, y), MenuTarget::Item(_) | MenuTarget::Trigger);
+        }
+        self.hit_index(x, y).is_some_and(|i| self.hits[i].action != PopupAction::None)
+    }
+
     pub fn pointer_down(&mut self, x: i32, y: i32) {
         self.keyboard_focus = false;
+        if self.history_menu_open {
+            let target = self.menu_target(x, y);
+            self.history_menu_pressed = Some(target);
+            self.history_menu_hovered = match target {
+                MenuTarget::Item(i) => Some(i),
+                _ => None,
+            };
+            return;
+        }
         self.update_hover(x, y);
         self.pressed = self.hovered;
     }
 
     pub fn pointer_up(&mut self, x: i32, y: i32) -> PopupAction {
+        if self.history_menu_open {
+            let pressed = self.history_menu_pressed.take();
+            let target = self.menu_target(x, y);
+            self.keyboard_focus = false;
+            self.history_menu_hovered = match target {
+                MenuTarget::Item(i) => Some(i),
+                _ => None,
+            };
+            return match (pressed, target) {
+                (Some(MenuTarget::Item(i)), MenuTarget::Item(j)) if i == j => {
+                    self.history_menu_hits
+                        .get(i)
+                        .map_or(PopupAction::CloseHistoryMenu, |h| h.action.clone())
+                }
+                (Some(MenuTarget::Trigger), MenuTarget::Trigger) => PopupAction::CloseHistoryMenu,
+                (Some(MenuTarget::Outside), _) => PopupAction::CloseHistoryMenu,
+                _ => PopupAction::None,
+            };
+        }
         let pressed = self.pressed.take();
         self.keyboard_focus = false;
         self.update_hover(x, y);
@@ -397,6 +588,7 @@ impl DetailPopup {
 
     pub fn cancel_press(&mut self) {
         self.pressed = None;
+        self.history_menu_pressed = None;
     }
 
     fn ensure_window(&mut self, wnd_param: *const c_void) {
@@ -457,7 +649,20 @@ impl DetailPopup {
         self.page = page;
         let layout = body_layout(&key, monitor, weather, power, ai, prefs, page);
         let body_height = layout.height;
-        let frame = layout::fit(self.anchor, mi.rcWork, scale, layout::HEADER + body_height + footer);
+        if !key.starts_with("system:") {
+            self.history_menu_open = false;
+        }
+        let min_for_menu = if self.history_menu_open {
+            layout::HEADER + HISTORY_MENU_TOTAL_H + 14.0
+        } else {
+            0.0
+        };
+        let frame = layout::fit(
+            self.anchor,
+            mi.rcWork,
+            scale,
+            (layout::HEADER + body_height + footer).max(min_for_menu),
+        );
         let p = frame.pad;
         let bottom = p + frame.shell_height;
         let available = frame.shell_height.max(0.0);
@@ -485,24 +690,30 @@ impl DetailPopup {
         let mut hits = Vec::new();
         let mut charts = Vec::new();
         let mut body_hits = 0..0;
+        let mut menu_rect = D2D_RECT_F::default();
+        let mut menu_trigger = D2D_RECT_F::default();
+        let mut menu_hits = Vec::new();
         let origin = frame.origin;
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, origin.x, origin.y, frame.width, frame.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        let header_icon = popup_icon(&key, power);
+        let header_icon = popup_icon(&key);
         // First layout obtains the measured hit rectangles. A focus move that reveals a clipped
         // target needs one more paint with the same layout, translated to its new scroll offset.
         for attempt in 0..2 {
             hits.clear();
             charts.clear();
+            menu_hits.clear();
+            menu_rect = D2D_RECT_F::default();
+            menu_trigger = D2D_RECT_F::default();
             let _ = gfx.paint_layered(self.hwnd, frame.width, frame.height, dpi, Some(origin), |g, _, _| {
-                draw_popup_shell(g, prefs, &key, header_icon, &pal, light, p, p, frame.shell_width,
-                    frame.shell_height, self.pinned, &mut hits);
+                menu_trigger = draw_popup_shell(g, prefs, &key, header_icon, &pal, light, p, p, frame.shell_width,
+                    frame.shell_height, self.pinned, self.history_menu_open, &mut hits).unwrap_or_default();
                 let start = hits.len();
                 let mut chart_input = ChartInput {
-                    pointer: self.hover_dip.filter(|&(x, y)| layout::contains(viewport, x, y)),
-                    focused: focused_chart, charts: &mut charts,
+                    pointer: (!self.history_menu_open)
+                        .then_some(self.hover_dip)
+                        .flatten()
+                        .filter(|&(x, y)| layout::contains(viewport, x, y)),
+                    focused: if self.history_menu_open { None } else { focused_chart },
+                    charts: &mut charts,
                 };
                 let x = p + CARD_PAD;
                 // A fixed gutter keeps content from shifting when the scroll indicator appears.
@@ -511,20 +722,8 @@ impl DetailPopup {
                 let y = viewport.top - self.scroll;
                 draw_popup_contents(g, &key, monitor, weather, power, ai, prefs, &pal, light,
                     x, y, cw, &layout, anim, &mut hits, &mut chart_input, page);
+                draw_scroll_fades(g, &pal, viewport, self.scroll, max_scroll, footer > 0.0);
                 unsafe { g.dc_target.PopAxisAlignedClip(); }
-                if self.scroll > 1.0 {
-                    if let Ok(line) = g.brush(hex_color(pal.line)) {
-                        unsafe {
-                            g.dc_target.DrawLine(
-                                D2D_POINT_2F { x, y: viewport.top },
-                                D2D_POINT_2F { x: x + cw, y: viewport.top },
-                                &line,
-                                1.0,
-                                None,
-                            );
-                        }
-                    }
-                }
                 body_hits = start..hits.len();
                 draw_popup_footer(g, &key, weather, power, ai, prefs, &pal, x, viewport.bottom, cw, bottom, page, &mut hits);
                 draw_scroll_indicator(g, &pal, viewport, self.scroll, max_scroll);
@@ -533,41 +732,33 @@ impl DetailPopup {
                     Some(Focus::Chart(i)) => chart_input.charts.get(*i).map(|c| (c.rect, true)),
                     _ => None,
                 };
-                if let Some((rect, body)) = focused {
-                    draw_control_outline(g, hex_color(pal.accent), rect, body.then_some(viewport), 2.0);
-                }
-                let control = |i: usize| hits.get(i).map(|hit| (hit.rect, body_hits.contains(&i)));
-                if let Some((rect, body)) = self.hovered.and_then(control) {
-                    draw_control_outline(g, hex_with_alpha(pal.accent, 0.65), rect, body.then_some(viewport), 1.0);
-                }
-                if let Some((rect, body)) = self.pressed.and_then(control) {
-                    draw_control_outline(g, hex_color(pal.accent), rect, body.then_some(viewport), 2.0);
-                }
-                if let Some(hit) = self.hovered.and_then(|i| hits.get(i)) {
-                    if let Some(rect) = layout::intersects(hit.rect, viewport) {
-                        let label = match &hit.action {
-                            PopupAction::Process(..) => Some("进程操作"),
-                            PopupAction::Copy(_) => Some("复制"),
-                            PopupAction::OpenVolume(_) => Some("打开磁盘"),
-                            PopupAction::OpenUrl(url) => match *url {
-                                "ms-settings:bluetooth" => Some("蓝牙设置"),
-                                "ms-settings:powersleep" => Some("电源设置"),
-                                "ms-settings:network-status" => Some("网络设置"),
+                if !self.history_menu_open {
+                    let control = |i: usize| {
+                        hits.get(i).map(|hit| (hit.rect, body_hits.contains(&i).then_some(viewport)))
+                    };
+                    if let Some((rect, clip)) = self.hovered.and_then(control) {
+                        let state = if self.pressed == self.hovered { Feedback::Pressed } else { Feedback::Hover };
+                        button::draw_feedback(g, &pal, rect, state, clip);
+                    }
+                    if self.keyboard_focus {
+                        if let Some((rect, body)) = focused {
+                            button::draw_feedback(g, &pal, rect, Feedback::Focus, body.then_some(viewport));
+                        }
+                    }
+                    if let Some(hit) = self.hovered.and_then(|i| hits.get(i)) {
+                        if let Some(rect) = layout::intersects(hit.rect, viewport) {
+                            let label = match &hit.action {
+                                PopupAction::SelectDevice(key) | PopupAction::OpenSection(key) => {
+                                    devices::name_hint(g, power, prefs, key, hit)
+                                }
                                 _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(text) = label {
-                            if let Ok(b) = g.brush(hex_with_alpha(pal.accent, 0.065)) {
-                                unsafe { g.dc_target.FillRoundedRectangle(&round_rect(rect, 5.0), &b); }
-                            }
-                            if matches!(hit.action, PopupAction::Process(..)) && rect.bottom - rect.top >= 14.0 {
-                                draw_vector_icon(g, Icon::ChevronRight, 10.0,
-                                    D2D_RECT_F { left: rect.right - 16.0, ..rect }, hex_color(pal.accent));
-                            } else if self.feedback.is_none() {
-                                let top = if rect.top >= viewport.top + 26.0 { rect.top - 25.0 } else { rect.bottom + 2.0 };
-                                if top + 24.0 <= viewport.bottom {
-                                    draw_feedback(g, prefs, &pal, text, viewport, top);
+                            };
+                            if let Some(text) = label {
+                                if self.feedback.is_none() {
+                                    let top = if rect.top >= viewport.top + 28.0 { rect.top - 26.0 } else { rect.bottom + 3.0 };
+                                    if top + 24.0 <= viewport.bottom {
+                                        draw_feedback(g, prefs, &pal, text, viewport, top);
+                                    }
                                 }
                             }
                         }
@@ -578,6 +769,31 @@ impl DetailPopup {
                         .and_then(|(r, _)| layout::intersects(viewport, r))
                         .map_or(viewport.top + 4.0, |r| r.top.max(viewport.top + 2.0));
                     draw_feedback(g, prefs, &pal, text, viewport, top.min(viewport.bottom - 26.0));
+                }
+                if self.history_menu_open && menu_trigger.right > menu_trigger.left {
+                    let pressed_item = match self.history_menu_pressed {
+                        Some(MenuTarget::Item(i)) => Some(i),
+                        _ => None,
+                    };
+                    menu_rect = draw_history_dropdown(
+                        g,
+                        prefs,
+                        &key,
+                        monitor.recorded_span_ms(),
+                        &pal,
+                        light,
+                        D2D_RECT_F {
+                            left: p,
+                            top: p,
+                            right: p + frame.shell_width,
+                            bottom: p + frame.shell_height,
+                        },
+                        menu_trigger,
+                        self.history_menu_hovered,
+                        pressed_item,
+                        self.keyboard_focus.then_some(self.history_menu_focus),
+                        &mut menu_hits,
+                    );
                 }
             });
             if attempt > 0 || !self.reveal_focus { break; }
@@ -598,6 +814,12 @@ impl DetailPopup {
         self.hits = hits;
         self.charts = charts;
         self.body_hits = body_hits;
+        self.history_menu_rect = menu_rect;
+        self.history_menu_trigger = menu_trigger;
+        self.history_menu_hits = menu_hits;
+        if self.history_menu_open && self.history_menu_hits.is_empty() {
+            self.history_menu_open = false;
+        }
         if self.focus.as_ref().is_some_and(|f| match f {
             Focus::Action(..) => f.hit(&self.hits).is_none(),
             Focus::Chart(i) => *i >= self.charts.len(),
@@ -645,6 +867,29 @@ mod navigation_tests {
         unsafe { DestroyWindow(popup.hwnd).unwrap(); }
         popup.ensure_window(std::ptr::null());
         assert!(unsafe { IsWindow(popup.hwnd) }.as_bool());
+    }
+
+    #[test]
+    fn detail_redraw_preserves_the_window_above_it() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowRect, GW_HWNDPREV};
+
+        // Two hidden topmost windows exercise native stacking without opening a modal menu.
+        let mut popup = DetailPopup::new("STATIC");
+        popup.ensure_window(std::ptr::null());
+        popup.active_key = Some("system:CPU".into());
+        let mut menu = DetailPopup::new("STATIC");
+        menu.ensure_window(std::ptr::null());
+        let above = |hwnd| std::iter::successors(Some(hwnd), |&w| unsafe { GetWindow(w, GW_HWNDPREV) }.ok())
+            .any(|w| w == menu.hwnd);
+        assert!(above(popup.hwnd));
+
+        let prefs = Prefs::default();
+        popup.render(&Graphics::new().unwrap(), &MonitorModule::new(), &WeatherModule::new(&prefs),
+            &PowerModule::new(), &AiModule::new(), &prefs);
+        let mut bounds = RECT::default();
+        unsafe { GetWindowRect(popup.hwnd, &mut bounds).unwrap() };
+        assert!(bounds.right - bounds.left > 1 && bounds.bottom - bounds.top > 1);
+        assert!(above(popup.hwnd), "redraw raised the popup over its menu");
     }
 
     #[test]
@@ -698,10 +943,15 @@ mod navigation_tests {
             }).collect();
         popup.body_hits = 0..2;
         popup.focus_next(true);
+        assert!(popup.keyboard_focus);
         assert_eq!(popup.focused_action(), PopupAction::ToggleItem("power:mouse".into()));
         popup.focus_next(false);
         assert_eq!(popup.focused_action(), PopupAction::Page(1));
+        assert!(popup.clickable_at(175, 56));
+        assert!(!popup.clickable_at(150, 36)); // clipped control
+        assert!(!popup.clickable_at(137, 56)); // gap between controls at 175% DPI
         popup.pointer_down(175, 56);
+        assert!(!popup.keyboard_focus);
         assert_eq!((popup.pressed, popup.hovered), (Some(1), Some(1)));
         assert!(popup.update_hover(150, 36)); // clipped above the viewport
         assert_eq!((popup.pressed, popup.hovered), (Some(1), None));
@@ -961,7 +1211,7 @@ mod navigation_tests {
                 gfx.paint_dc_buffered(dc, frame.width, frame.height, popup.dpi, |g, _, _| {
                     unsafe { g.dc_target.Clear(Some(&hex_color(pal.rail))); }
                     draw_popup_shell(g, &prefs, "power:@all", Icon::Devices, &pal, mode == 1, p, p,
-                        frame.shell_width, frame.shell_height, false, &mut popup.hits);
+                        frame.shell_width, frame.shell_height, false, false, &mut popup.hits);
                     let start = popup.hits.len();
                     unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
                     devices::draw_devices(g, None, &pal, &power, &prefs, x, viewport.top - scroll,
@@ -1041,8 +1291,9 @@ mod navigation_tests {
             gfx.paint_dc_buffered(dc, width, height, dpi, |g, _, _| {
                 unsafe { g.dc_target.Clear(Some(&hex_color(pal.canvas))); }
                 draw_dual_lane_card(g, None, &pal, bounds(12.0, 8.0, 352.0, 180.0),
-                    "下载", "560 B/s", &samples, &labels, hex_color(pal.chart_blue),
-                    "上传", "389 B/s", &other, &labels, hex_color(pal.chart_pink), &mut input);
+                    "下载", 560.0, &samples, None, None, &labels, hex_color(pal.chart_blue),
+                    "上传", 389.0, &other, None, None, &labels, hex_color(pal.chart_pink),
+                    &[], &[], "-5 分钟", &mut input);
                 draw_card(g, &pal, bounds(12.0, 188.0, 352.0, 230.0));
                 draw_pair_row(g, None, "存储组成", "50% · 25%", 24.0, 194.0, 316.0,
                     hex_color(pal.ink), hex_color(pal.ink), true);
@@ -1223,17 +1474,20 @@ mod navigation_tests {
             draw_percent_trend(
                 g, None, &pal, full, &samples, None, 0.0, 40.0,
                 hex_color(pal.chart_blue), hex_color(pal.chart_pink), &labels, &mut input,
+                TrendStyle::default(), Some("-5 分钟"),
             );
             let mut input = ChartInput { pointer: None, focused: None, charts: &mut full_charts };
             draw_percent_trend(
                 g, None, &pal, full, &samples, None, 0.0, 100.0,
                 hex_color(pal.chart_blue), hex_color(pal.chart_pink), &labels, &mut input,
+                TrendStyle::default(), Some("-5 分钟"),
             );
             let empty = [f64::NAN, f64::NAN];
             let mut input = ChartInput { pointer: None, focused: None, charts: &mut empty_charts };
             draw_percent_trend(
                 g, None, &pal, full, &empty, None, 0.0, 100.0,
                 hex_color(pal.chart_blue), hex_color(pal.chart_pink), &labels, &mut input,
+                TrendStyle::default(), Some("-5 分钟"),
             );
         }).unwrap();
 
@@ -1248,6 +1502,414 @@ mod navigation_tests {
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
             let _ = DeleteDC(dc);
         }
+    }
+
+    #[test]
+    fn history_dropdown_intercepts_input_and_supports_keyboard_navigation() {
+        let mut popup = DetailPopup::new("dropdown_test");
+        popup.dpi = 96.0;
+        popup.active_key = Some("system:CPU".into());
+        popup.viewport = D2D_RECT_F { left: 12.0, top: 58.0, right: 374.0, bottom: 420.0 };
+        popup.max_scroll = 100.0;
+        popup.hits.push(PopupHit {
+            rect: D2D_RECT_F { left: 24.0, top: 70.0, right: 350.0, bottom: 110.0 },
+            action: PopupAction::Copy("underlying".into()),
+        });
+        popup.body_hits = 0..1;
+
+        popup.open_history_menu(900);
+        assert!(popup.is_history_menu_open());
+        assert_eq!(popup.history_menu_focus, 3);
+        assert!(!popup.scroll_by(20.0));
+
+        popup.history_menu_trigger = D2D_RECT_F { left: 110.0, top: 23.0, right: 196.0, bottom: 47.0 };
+        popup.history_menu_rect = D2D_RECT_F { left: 110.0, top: 51.0, right: 316.0, bottom: 300.0 };
+        popup.history_menu_hits = HISTORY_PERIODS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let top = 80.0 + i as f32 * 32.0;
+                PopupHit {
+                    rect: D2D_RECT_F { left: 116.0, top, right: 310.0, bottom: top + 30.0 },
+                    action: PopupAction::SelectHistoryPeriod("system:CPU".into(), p.secs as i32),
+                }
+            })
+            .collect();
+
+        // Clicking an item selects that period.
+        assert!(popup.clickable_at(140, 245));
+        assert!(popup.clickable_at(140, 35)); // trigger
+        assert!(!popup.clickable_at(140, 65)); // panel header
+        assert!(!popup.clickable_at(40, 90)); // masked control
+        popup.pointer_down(140, 245); // index 5 (1h: top=240..270)
+        assert_eq!(
+            popup.pointer_up(140, 245),
+            PopupAction::SelectHistoryPeriod("system:CPU".into(), 3600)
+        );
+
+        // Clicking outside closes the dropdown without triggering the underlying hit.
+        popup.pointer_down(40, 90);
+        assert_eq!(popup.pointer_up(40, 90), PopupAction::CloseHistoryMenu);
+
+        // Clicking the trigger closes the open dropdown.
+        popup.pointer_down(140, 35);
+        assert_eq!(popup.pointer_up(140, 35), PopupAction::CloseHistoryMenu);
+
+        // Keyboard navigation wraps cleanly across all 6 options.
+        popup.move_history_menu_focus(1);
+        assert_eq!(popup.focused_history_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 1800));
+        popup.set_history_menu_focus(usize::MAX);
+        assert_eq!(popup.focused_history_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 3600));
+        popup.move_history_menu_focus(1);
+        assert_eq!(popup.focused_history_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 30));
+
+        popup.close_history_menu();
+        assert!(!popup.is_history_menu_open());
+        assert!(popup.clickable_at(40, 90));
+        assert_eq!(popup.focus, Some(Focus::Action(PopupAction::ToggleHistoryMenu, 0)));
+    }
+
+    #[test]
+    fn compact_history_dropdown_keeps_every_period_visible() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let prefs = Prefs::default();
+        let pal = palette_with_scheme(1, 0);
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        for (w, h) in [(244.0, 288.0), (208.0, 240.0), (184.0, 202.0)] {
+            let shell = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
+            let mut hits = Vec::new();
+            let mut items = Vec::new();
+            gfx.paint_dc_buffered(dc, 500, 600, 192.0, |g, _, _| {
+                let trigger = draw_popup_shell(g, &prefs, "system:CPU", Icon::Cpu, &pal, true,
+                    0.0, 0.0, w, h, false, true, &mut hits).unwrap();
+                assert!(hits.iter().all(|hit| hit.action == PopupAction::ToggleHistoryMenu
+                    || layout::intersects(trigger, hit.rect).is_none()));
+                let menu = draw_history_dropdown(g, &prefs, "system:CPU", None, &pal, true,
+                    shell, trigger, None, None, Some(5), &mut items);
+                assert_eq!(layout::intersects(menu, shell), Some(menu));
+                assert!(menu.top > trigger.bottom);
+                assert_eq!(items.len(), HISTORY_PERIODS.len());
+                assert!(items.iter().all(|item| layout::intersects(menu, item.rect) == Some(item.rect)
+                    && item.rect.bottom - item.rect.top >= 20.0));
+                assert!(items.windows(2).all(|pair| pair[0].rect.bottom < pair[1].rect.top));
+            }).unwrap();
+        }
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
+    fn timed_slots_insert_gap_breaks_and_format_span_labels() {
+        let now = 1_750_000_000_000i64;
+        let mk = |ts| HistoryPoint {
+            ts,
+            cpu: Some(30.0),
+            cpu_max: None,
+            user: Some(20.0),
+            kernel: Some(10.0),
+            mem_pct: None,
+            mem_pct_max: None,
+            mem_bytes: None,
+            gpu: None,
+            gpu_max: None,
+            gpu_temp: None,
+            gpus: Vec::new(),
+            disk_read: None,
+            disk_write: None,
+            disk_read_max: None,
+            disk_write_max: None,
+            disks: Vec::new(),
+            net_up_hw: 0.0,
+            net_down_hw: 0.0,
+            net_up_hw_max: None,
+            net_down_hw_max: None,
+            net_up_all: 0.0,
+            net_down_all: 0.0,
+            net_up_all_max: None,
+            net_down_all_max: None,
+        };
+        let pts = vec![mk(now - 240_000), mk(now - 238_000), mk(now - 10_000), mk(now)];
+        let timed = build_timed_slots(&pts, now, 300, 15_000);
+        assert_eq!(timed.slots.len(), 5);
+        assert_eq!(timed.times.len(), 5);
+        assert_eq!(timed.gaps.len(), 1);
+        assert!(timed.slots[2].is_none(), "expected synthetic gap break between distant points");
+        assert!((timed.times[0] - 0.2).abs() < 0.01);
+        assert!((timed.times[4] - 1.0).abs() < 0.01);
+
+        assert_eq!(format_sample_time(now, now, 300), "现在");
+        assert_eq!(format_sample_time(now, now - 18_000, 300), "18秒前");
+        assert_eq!(format_recorded_span(None), "刚开始记录");
+        assert_eq!(format_recorded_span(Some(42 * 60 * 1000)), "已记录 42 分钟");
+        assert_eq!(format_recorded_span(Some(3600 * 1000)), "已记录 1 小时");
+    }
+
+    #[test]
+    fn history_dropdown_renders_cleanly_in_light_and_dark_themes() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
+        };
+        let now = std::time::Instant::now();
+        let now_ms = crate::monitor::history::now_unix_ms();
+        let mut monitor = MonitorModule::new();
+        for i in 0..40 {
+            let t = i as f64;
+            let user = 16.0 + 18.0 * (t * 0.3).sin().abs();
+            let kernel = 4.0 + 6.0 * (t * 0.5).cos().abs();
+            let snap = Snapshot {
+                at: now,
+                cpu: Some(user + kernel),
+                user,
+                kernel,
+                memory: 11.2 * 1024.0 * 1024.0 * 1024.0,
+                total_memory: 16.0 * 1024.0 * 1024.0 * 1024.0,
+                committed: None,
+                commit_limit: None,
+                cache: None,
+                nonpaged: None,
+                frequency_mhz: Some(2480.0),
+                cpu_temp_c: Some(54.0),
+                cpu_power_w: Some(18.5),
+                gpu: None,
+                gpu_temp_c: None,
+                gpu_power_w: None,
+                video_memory: None,
+                video_memory_total: None,
+                shared_video: None,
+                disk_read_bps: None,
+                disk_write_bps: None,
+                disk_sample_at: None,
+                net_down_bps: 0.0,
+                net_up_bps: 0.0,
+                threads: BTreeMap::new(),
+                engines: BTreeMap::new(),
+                gpus: Vec::new(),
+                volumes: Vec::new(),
+                volumes_at: None,
+                disks: Vec::new(),
+                interfaces: Vec::new(),
+            };
+            monitor.push_test_snapshot(snap, now_ms - (39 - i) * 5000);
+        }
+
+        let mut prefs = Prefs::default();
+        prefs.history_seconds.insert("system:CPU".into(), 300);
+        let weather = WeatherModule::new(&prefs);
+        let power = PowerModule::new();
+        let ai = AiModule::new();
+        let gfx = Graphics::new().unwrap();
+        let scale = 1.5f32;
+        let dpi = 96.0 * scale;
+        let pad = SHADOW_PAD;
+        let shell_w = POPUP_WIDTH_DIP;
+        let cw = shell_w - CARD_PAD * 2.0;
+        let layout = body_layout("system:CPU", &monitor, &weather, &power, &ai, &prefs, 0);
+        let shell_h = (layout::HEADER + layout.height).max(layout::HEADER + HISTORY_MENU_TOTAL_H + 14.0);
+        let phys_w = ((shell_w + 2.0 * pad) * scale).ceil() as i32;
+        let phys_h = ((shell_h + 2.0 * pad) * scale).ceil() as i32;
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: phys_w,
+                biHeight: -phys_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dump_dir = std::env::var("STATBAR_DROPDOWN_DUMP_DIR").ok();
+        for (mode, name) in [(1, "light"), (2, "dark")] {
+            prefs.theme_mode = mode;
+            let light = mode == 1;
+            let pal = palette_with_scheme(mode, 0);
+            let mut bits = std::ptr::null_mut();
+            let hbm = unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
+            let old = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
+            let mut hits = Vec::new();
+            let mut menu_hits = Vec::new();
+            let mut charts = Vec::new();
+            let mut menu_rect = D2D_RECT_F::default();
+            let viewport = D2D_RECT_F {
+                left: pad,
+                top: pad + layout::HEADER,
+                right: pad + shell_w,
+                bottom: pad + shell_h,
+            };
+            gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
+                unsafe { g.dc_target.Clear(Some(&hex_color(if light { "#E0E4EC" } else { "#111318" }))); }
+                let trigger = draw_popup_shell(
+                    g, &prefs, "system:CPU", Icon::Cpu, &pal, light, pad, pad, shell_w, shell_h,
+                    false, true, &mut hits,
+                ).expect("system:CPU header must render history trigger pill");
+                let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
+                unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
+                draw_popup_contents(
+                    g, "system:CPU", &monitor, &weather, &power, &ai, &prefs, &pal, light,
+                    pad + CARD_PAD, viewport.top, cw, &layout, 0.0, &mut hits, &mut input, 0,
+                );
+                unsafe { g.dc_target.PopAxisAlignedClip(); }
+                menu_rect = draw_history_dropdown(
+                    g, &prefs, "system:CPU", Some(42 * 60 * 1000), &pal, light,
+                    D2D_RECT_F { left: pad, top: pad, right: pad + shell_w, bottom: pad + shell_h },
+                    trigger, Some(3), None, None, &mut menu_hits,
+                );
+            }).unwrap();
+
+            assert_eq!(menu_hits.len(), HISTORY_PERIODS.len());
+            assert!(menu_rect.left >= pad && menu_rect.right <= pad + shell_w);
+            assert!(menu_rect.top >= pad + layout::HEADER - 12.0 && menu_rect.bottom <= pad + shell_h);
+            for pair in menu_hits.windows(2) {
+                assert!(pair[0].rect.bottom <= pair[1].rect.top);
+            }
+
+            if let Some(ref dir) = dump_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize) };
+                let mut bmp = Vec::with_capacity(54 + slice.len());
+                bmp.extend_from_slice(b"BM");
+                bmp.extend_from_slice(&((54 + slice.len()) as u32).to_le_bytes());
+                bmp.extend_from_slice(&0u32.to_le_bytes());
+                bmp.extend_from_slice(&54u32.to_le_bytes());
+                bmp.extend_from_slice(&40u32.to_le_bytes());
+                bmp.extend_from_slice(&phys_w.to_le_bytes());
+                bmp.extend_from_slice(&(-phys_h).to_le_bytes());
+                bmp.extend_from_slice(&1u16.to_le_bytes());
+                bmp.extend_from_slice(&32u16.to_le_bytes());
+                bmp.extend_from_slice(&0u32.to_le_bytes());
+                bmp.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                bmp.extend_from_slice(&[0u8; 16]);
+                bmp.extend_from_slice(slice);
+                std::fs::write(format!("{dir}/dropdown_{name}.bmp"), bmp).unwrap();
+            }
+            unsafe {
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(hbm.0));
+            }
+        }
+
+        // Also verify long-window visualizations (sleep gap + peak envelope + sqrt network scale)
+        if let Some(ref dir) = dump_dir {
+            let mut long_mon = MonitorModule::new();
+            let base = now_ms - 6 * 3600 * 1000;
+            for min in 0..=360 {
+                // Simulate a 1.2h sleep gap between min 140 and min 215
+                if (140..=215).contains(&min) {
+                    continue;
+                }
+                let ts = base + min * 60_000;
+                let wave = ((min as f64) * 0.12).sin().abs();
+                let spike = if min == 70 || min == 290 { 82.0 } else { 0.0 };
+                let user = (8.0 + wave * 14.0 + spike * 0.8).min(80.0);
+                let kernel = (3.0 + wave * 4.0 + spike * 0.2).min(18.0);
+                let down = if min == 95 {
+                    82.0 * 1024.0 * 1024.0
+                } else {
+                    (400.0 + wave * 1800.0) * 1024.0
+                };
+                let up = if min == 260 {
+                    16.0 * 1024.0 * 1024.0
+                } else {
+                    (80.0 + wave * 320.0) * 1024.0
+                };
+                let snap = Snapshot {
+                    at: now,
+                    cpu: Some(user + kernel),
+                    user,
+                    kernel,
+                    memory: (10.5 + wave * 1.4) * 1024.0 * 1024.0 * 1024.0,
+                    total_memory: 16.0 * 1024.0 * 1024.0 * 1024.0,
+                    committed: None,
+                    commit_limit: None,
+                    cache: None,
+                    nonpaged: None,
+                    frequency_mhz: Some(2650.0),
+                    cpu_temp_c: Some(56.0),
+                    cpu_power_w: Some(19.2),
+                    gpu: None,
+                    gpu_temp_c: None,
+                    gpu_power_w: None,
+                    video_memory: None,
+                    video_memory_total: None,
+                    shared_video: None,
+                    disk_read_bps: None,
+                    disk_write_bps: None,
+                    disk_sample_at: None,
+                    net_down_bps: down,
+                    net_up_bps: up,
+                    threads: BTreeMap::new(),
+                    engines: BTreeMap::new(),
+                    gpus: Vec::new(),
+                    volumes: Vec::new(),
+                    volumes_at: None,
+                    disks: Vec::new(),
+                    interfaces: Vec::new(),
+                };
+                long_mon.push_test_snapshot(snap, ts);
+            }
+            prefs.history_seconds.insert("system:CPU".into(), 21600);
+            prefs.history_seconds.insert("system:NET".into(), 21600);
+            for (key, tag) in [("system:CPU", "cpu_6h"), ("system:NET", "net_6h")] {
+                prefs.theme_mode = 1;
+                let pal = palette_with_scheme(1, 0);
+                let ly = body_layout(key, &long_mon, &weather, &power, &ai, &prefs, 0);
+                let sh = layout::HEADER + ly.height;
+                let ph = ((sh + 2.0 * pad) * scale).ceil() as i32;
+                let bmi2 = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: phys_w,
+                        biHeight: -ph,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let hbm = unsafe { CreateDIBSection(dc, &bmi2, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
+                let old = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
+                let mut hits = Vec::new();
+                let mut charts = Vec::new();
+                let vp = D2D_RECT_F { left: pad, top: pad + layout::HEADER, right: pad + shell_w, bottom: pad + sh };
+                gfx.paint_dc_buffered(dc, phys_w, ph, dpi, |g, _, _| {
+                    unsafe { g.dc_target.Clear(Some(&hex_color("#E0E4EC"))); }
+                    draw_popup_shell(g, &prefs, key, popup_icon(key), &pal, true, pad, pad, shell_w, sh, false, false, &mut hits);
+                    let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
+                    unsafe { g.dc_target.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_ALIASED); }
+                    draw_popup_contents(g, key, &long_mon, &weather, &power, &ai, &prefs, &pal, true,
+                        pad + CARD_PAD, vp.top, cw, &ly, 0.0, &mut hits, &mut input, 0);
+                    unsafe { g.dc_target.PopAxisAlignedClip(); }
+                }).unwrap();
+                let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * ph * 4) as usize) };
+                let mut bmp = Vec::with_capacity(54 + slice.len());
+                bmp.extend_from_slice(b"BM");
+                bmp.extend_from_slice(&((54 + slice.len()) as u32).to_le_bytes());
+                bmp.extend_from_slice(&0u32.to_le_bytes());
+                bmp.extend_from_slice(&54u32.to_le_bytes());
+                bmp.extend_from_slice(&40u32.to_le_bytes());
+                bmp.extend_from_slice(&phys_w.to_le_bytes());
+                bmp.extend_from_slice(&(-ph).to_le_bytes());
+                bmp.extend_from_slice(&1u16.to_le_bytes());
+                bmp.extend_from_slice(&32u16.to_le_bytes());
+                bmp.extend_from_slice(&0u32.to_le_bytes());
+                bmp.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                bmp.extend_from_slice(&[0u8; 16]);
+                bmp.extend_from_slice(slice);
+                std::fs::write(format!("{dir}/opt_{tag}.bmp"), bmp).unwrap();
+                unsafe {
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(hbm.0));
+                }
+            }
+        }
+        unsafe { let _ = DeleteDC(dc); }
     }
 
     #[test]
@@ -1298,8 +1960,11 @@ mod navigation_tests {
                 interfaces: Vec::new(),
             });
         }
-        monitor.latest = history.back().cloned();
-        monitor.history = history;
+        let now_ms = crate::monitor::history::now_unix_ms();
+        let len = history.len();
+        for (i, snap) in history.into_iter().enumerate() {
+            monitor.push_test_snapshot(snap, now_ms - ((len - 1 - i) as i64) * 2000);
+        }
 
         let mut prefs = Prefs::default();
         prefs.theme_mode = 1;
@@ -1432,7 +2097,7 @@ mod navigation_tests {
                     },
                     InterfaceStat {
                         luid: 26,
-                        name: "FlClash Meta Tunnel".into(),
+                        name: "FlClash".into(),
                         is_hardware: false,
                         up_bps: 305.0 * 1024.0,
                         down_bps: 2.5 * 1024.0 * 1024.0,
@@ -1440,11 +2105,24 @@ mod navigation_tests {
                         received: 7_420_000_000,
                         ipv4: Some("198.18.0.1".into()),
                     },
+                    InterfaceStat {
+                        luid: 35,
+                        name: "vEthernet (WSL)".into(),
+                        is_hardware: false,
+                        up_bps: 0.0,
+                        down_bps: 0.0,
+                        sent: 0,
+                        received: 0,
+                        ipv4: Some("172.20.0.1".into()),
+                    },
                 ],
             });
         }
-        monitor.latest = history.back().cloned();
-        monitor.history = history;
+        let now_ms = crate::monitor::history::now_unix_ms();
+        let len = history.len();
+        for (i, snap) in history.into_iter().enumerate() {
+            monitor.push_test_snapshot(snap, now_ms - ((len - 1 - i) as i64) * 2000);
+        }
         monitor.ranked_apps = vec![
             AppEntry { pid: 1, created: 100, name: "chrome".into(), cpu_pct: Some(12.4), memory_bytes: 1_850_000_000, read_bps: Some(5_200_000.0), write_bps: Some(1_100_000.0), icon_bgra: None },
             AppEntry { pid: 2, created: 100, name: "Code".into(), cpu_pct: Some(6.8), memory_bytes: 1_240_000_000, read_bps: Some(2_400_000.0), write_bps: Some(420_000.0), icon_bgra: None },
@@ -1640,7 +2318,10 @@ mod navigation_tests {
             prefs.ui_font_size = size.parse::<i32>().unwrap().clamp(10, 14);
             gfx.ui_font_scale = prefs.ui_font_scale();
         }
-        let dpi = 144.0f32;
+        let dpi = std::env::var("STATBAR_PREVIEW_DPI")
+            .map_or(144.0, |v| v.parse::<f32>().unwrap().clamp(96.0, 288.0));
+        let shell_w = std::env::var("STATBAR_PREVIEW_WIDTH")
+            .map_or(POPUP_WIDTH_DIP, |v| v.parse::<f32>().unwrap().clamp(244.0, POPUP_WIDTH_DIP));
         let scale = dpi / 96.0;
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
         let pages = [
@@ -1661,7 +2342,6 @@ mod navigation_tests {
             let light = is_light(mode);
             for (tag, key) in pages {
                 let (footer, page) = footer_layout(key, &power, &prefs, 0);
-                let shell_w = POPUP_WIDTH_DIP;
                 let cw = shell_w - CARD_PAD * 2.0;
                 let body_h = body_layout(key, &monitor, &weather, &power, &ai, &prefs, page);
                 let shell_h = layout::HEADER + body_h.height + footer;
@@ -1686,12 +2366,12 @@ mod navigation_tests {
                 let mut hits = Vec::new();
                 let mut charts = Vec::new();
                 let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
-                let header_icon = popup_icon(key, &power);
+                let header_icon = popup_icon(key);
                 let bottom = pad + shell_h;
                 let viewport = D2D_RECT_F { left: pad, top: pad + layout::HEADER, right: pad + shell_w, bottom: bottom - footer };
                 gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
                     unsafe { g.dc_target.Clear(Some(&hex_color(if light { "#E0E4EC" } else { "#111318" }))); }
-                    draw_popup_shell(g, &prefs, key, header_icon, &pal, light, pad, pad, shell_w, shell_h, tag == "cpu", &mut hits);
+                    draw_popup_shell(g, &prefs, key, header_icon, &pal, light, pad, pad, shell_w, shell_h, tag == "cpu", false, &mut hits);
                     unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
                     draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, light,
                         pad + CARD_PAD, viewport.top, cw, &body_h, 0.0, &mut hits, &mut input, page);
@@ -1700,6 +2380,10 @@ mod navigation_tests {
                 }).unwrap();
                 assert!(hits.iter().all(|h| h.rect.bottom <= bottom && h.rect.right <= pad + shell_w
                     && h.rect.left >= pad && h.rect.top >= pad && h.rect.top < h.rect.bottom), "{mode_name} {tag}");
+                for (i, hit) in hits.iter().enumerate() {
+                    assert!(hits[..i].iter().all(|other| layout::intersects(hit.rect, other.rect).is_none()),
+                        "{mode_name} {tag}: overlapping control {:?}", hit.action);
+                }
                 let has = |f: fn(&PopupAction) -> bool| hits.iter().any(|h| f(&h.action));
                 if matches!(tag, "cpu" | "mem" | "disk") {
                     assert!(has(|a| matches!(a, PopupAction::Process(..))), "{tag}");
@@ -1750,6 +2434,73 @@ mod navigation_tests {
                     SelectObject(dc, old);
                     let _ = DeleteObject(HGDIOBJ(hbm.0));
                 }
+                if tag == "ai" {
+                    let clip_shell_h = 540.0f32.min(shell_h);
+                    let phys_h = ((clip_shell_h + 2.0 * pad) * scale).ceil() as i32;
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: phys_w,
+                            biHeight: -phys_h,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bits = std::ptr::null_mut();
+                    let hbm = unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
+                    let old = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
+                    let bottom = pad + clip_shell_h;
+                    let viewport = D2D_RECT_F { left: pad, top: pad + layout::HEADER, right: pad + shell_w, bottom: bottom - footer };
+                    let max_scroll = (body_h.height - (viewport.bottom - viewport.top)).max(0.0);
+                    for (state, scroll) in [("scrolled", (max_scroll * 0.45).min(64.0)), ("bottom", max_scroll)] {
+                        let mut hits = Vec::new();
+                        let mut charts = Vec::new();
+                        let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
+                        gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
+                            unsafe { g.dc_target.Clear(Some(&hex_color(if light { "#E0E4EC" } else { "#111318" }))); }
+                            draw_popup_shell(g, &prefs, key, header_icon, &pal, light, pad, pad, shell_w, clip_shell_h, false, false, &mut hits);
+                            unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
+                            draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, light,
+                                pad + CARD_PAD, viewport.top - scroll, cw, &body_h, 0.0, &mut hits, &mut input, page);
+                            draw_scroll_fades(g, &pal, viewport, scroll, max_scroll, footer > 0.0);
+                            unsafe { g.dc_target.PopAxisAlignedClip(); }
+                            draw_popup_footer(g, key, &weather, &power, &ai, &prefs, &pal, pad + CARD_PAD, viewport.bottom, cw, bottom, page, &mut hits);
+                            draw_scroll_indicator(g, &pal, viewport, scroll, max_scroll);
+                        }).unwrap();
+                        let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize) };
+                        if state == "bottom" {
+                            // The left gutter must flow uninterrupted into the fixed footer.
+                            let pixel = |y: f32| {
+                                let x = ((viewport.left + 5.0) * scale) as usize;
+                                let offset = ((y * scale) as usize * phys_w as usize + x) * 4;
+                                &slice[offset..offset + 3]
+                            };
+                            assert_eq!(pixel(viewport.bottom - 0.5), pixel(viewport.bottom + 2.0));
+                        }
+                        let mut bmp = Vec::with_capacity(54 + slice.len());
+                        bmp.extend_from_slice(b"BM");
+                        bmp.extend_from_slice(&((54 + slice.len()) as u32).to_le_bytes());
+                        bmp.extend_from_slice(&0u32.to_le_bytes());
+                        bmp.extend_from_slice(&54u32.to_le_bytes());
+                        bmp.extend_from_slice(&40u32.to_le_bytes());
+                        bmp.extend_from_slice(&phys_w.to_le_bytes());
+                        bmp.extend_from_slice(&(-phys_h).to_le_bytes());
+                        bmp.extend_from_slice(&1u16.to_le_bytes());
+                        bmp.extend_from_slice(&32u16.to_le_bytes());
+                        bmp.extend_from_slice(&0u32.to_le_bytes());
+                        bmp.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                        bmp.extend_from_slice(&[0u8; 16]);
+                        bmp.extend_from_slice(slice);
+                        std::fs::write(format!("{out_dir}/{mode_name}_ai_{state}.bmp"), bmp).unwrap();
+                    }
+                    unsafe {
+                        SelectObject(dc, old);
+                        let _ = DeleteObject(HGDIOBJ(hbm.0));
+                    }
+                }
             }
         }
         unsafe { let _ = DeleteDC(dc); }
@@ -1767,30 +2518,19 @@ impl Drop for DetailPopup {
     }
 }
 
-fn popup_icon(key: &str, power: &PowerModule) -> Icon {
-    if let Some(id) = key.strip_prefix("power:") {
-        if id == "pc" {
-            return Icon::PowerPc;
-        }
-        if id == "@all" {
-            return Icon::Devices;
-        }
-        let dev = power
-            .data
-            .as_ref()
-            .and_then(|info| info.devices.iter().find(|d| d.id == id));
-        return device_icon(dev);
-    }
-    item_icon(key, "")
+fn popup_icon(key: &str) -> Icon {
+    if key.starts_with("power:") { Icon::Devices } else { item_icon(key, "") }
 }
 
 fn gpu_switcher_height(snap: &Snapshot) -> f32 {
-    if snap.gpus.len() > 1 { snap.gpus.len().div_ceil(3) as f32 * 34.0 } else { 0.0 }
+    if snap.gpus.len() > 1 { snap.gpus.len().div_ceil(3) as f32 * tabs::ROW_H } else { 0.0 }
 }
+
+const PROCESS_ROW_H: f32 = button::HEIGHT + 4.0;
 
 fn process_card_height(monitor: &MonitorModule, count: usize) -> f32 {
     if !monitor.ranked_apps.is_empty() {
-        40.0 + monitor.ranked_apps.len().min(count) as f32 * 24.0
+        40.0 + monitor.ranked_apps.len().min(count) as f32 * PROCESS_ROW_H
     } else if monitor.apps_loading {
         72.0
     } else {
@@ -1798,7 +2538,9 @@ fn process_card_height(monitor: &MonitorModule, count: usize) -> f32 {
     }
 }
 
-const CPU_TREND_CARD_HEIGHT: f32 = 148.0;
+const CPU_TREND_CARD_HEIGHT: f32 = 172.0;
+const CPU_HARDWARE_HEIGHT: f32 = button::HEIGHT + 78.0;
+const GPU_TREND_CARD_HEIGHT: f32 = 144.0 + button::HEIGHT + 4.0;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_popup_shell(
@@ -1813,8 +2555,9 @@ fn draw_popup_shell(
     w: f32,
     h: f32,
     pinned: bool,
+    history_menu_open: bool,
     hits: &mut Vec<PopupHit>,
-) {
+) -> Option<D2D_RECT_F> {
     let family = prefs.typeface.as_deref();
 
     let shell = D2D_RECT_F { left: ox, top: oy, right: ox + w, bottom: oy + h };
@@ -1838,33 +2581,82 @@ fn draw_popup_shell(
         }
     }
 
-    // Header icon badge + title + gear + pin + close (matching Settings page header style)
-    let (selected_fill, selected_ink) = selected_colors(pal);
     let badge_rect = D2D_RECT_F {
-        left: ox + CARD_PAD,
-        top: oy + 9.0,
-        right: ox + CARD_PAD + 28.0,
-        bottom: oy + 37.0,
+        left: ox + CARD_PAD, top: oy + 9.0, right: ox + CARD_PAD + 28.0, bottom: oy + 37.0,
     };
-    let badge_rad = 6.0;
-    if let Ok(b) = gfx.brush(hex_color(selected_fill)) {
-        unsafe { gfx.dc_target.FillRoundedRectangle(&round_rect(badge_rect, badge_rad), &b); }
-    }
-    draw_vector_icon(gfx, icon, 15.0, badge_rect, hex_color(selected_ink));
-
+    let mut title_left = badge_rect.right + 4.0;
+    let mut title_right = ox + w - 108.0;
     let title = match key {
         "system:CPU" => "处理器".into(),
         "system:MEM" => "内存".into(),
         "system:GPU" => "GPU".into(),
         "system:DISK" => "磁盘".into(),
         "system:NET" => "网络".into(),
-        "weather" => format!("天气 · {}", prefs.city),
-        "power:pc" => "电源".into(),
-        "power:@all" => "设备电量".into(),
+        "weather" => {
+            let rect = D2D_RECT_F { left: badge_rect.left, top: oy + 8.0, right: title_right, bottom: oy + 38.0 };
+            let inner = popup_action_row(gfx, pal, rect, Icon::ChevronRight, PopupAction::OpenCitySearch, hits);
+            let label_w = measure_ui_text(gfx, family, "切换", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
+            let title = format!("天气 · {}", prefs.city);
+            let title_w = |s: &str| measure_ui_text(gfx, family, s, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
+            title_right = inner.right - label_w - 8.0;
+            if title_w(&title) <= title_right - title_left {
+                draw_label(gfx, family, "切换", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    D2D_RECT_F { left: title_right + 4.0, ..inner }, hex_color(pal.accent));
+                title
+            } else {
+                title_right = inner.right;
+                if title_w(&prefs.city) > title_right - title_left { title_left = inner.left; }
+                prefs.city.clone()
+            }
+        }
         k if k.starts_with("power:") => "设备电量".into(),
         k if k.starts_with("ai:") => "AI 用量".into(),
         _ => "详情".into(),
     };
+    let mut trigger_rect = None;
+    if key.starts_with("system:") && title_right - badge_rect.left >= 28.0 {
+        let period = history_period_spec(prefs.period_seconds(key)).pill_label;
+        let left = title_left + 8.0
+            + measure_ui_text(gfx, family, &title, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
+        let text_w = measure_ui_text(gfx, family, period, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
+        let compact = title_right - left < text_w + 30.0;
+        let width = if compact { 28.0 } else { text_w + 30.0 };
+        if left + width > title_right {
+            title_left = badge_rect.left;
+        }
+        let left = left.min(title_right - width);
+        let pill = D2D_RECT_F { left, top: oy + 8.0, right: left + width, bottom: oy + 38.0 };
+        let arrow = if history_menu_open { Icon::ChevronUp } else { Icon::ChevronDown };
+        let style = ButtonStyle::choice(history_menu_open);
+        if compact {
+            button::icon(gfx, pal, pill, arrow, style);
+        } else {
+            let fg_hex = button::face(gfx, pal, pill, style);
+            draw_label(
+                gfx,
+                family,
+                period,
+                12.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                D2D_RECT_F { left: pill.left + 8.0, right: pill.right - 18.0, ..pill },
+                hex_color(fg_hex),
+            );
+            draw_vector_icon(
+                gfx,
+                arrow,
+                9.5,
+                D2D_RECT_F { left: pill.right - 17.0, right: pill.right - 5.0, ..pill },
+                hex_color(fg_hex),
+            );
+        }
+        title_right = left - 4.0;
+        hits.push(PopupHit { rect: pill, action: PopupAction::ToggleHistoryMenu });
+        trigger_rect = Some(pill);
+    }
+    if badge_rect.right < title_left {
+        draw_vector_icon(gfx, icon, 17.0, badge_rect, hex_color(pal.accent));
+    }
     draw_label(
         gfx,
         family,
@@ -1873,68 +2665,13 @@ fn draw_popup_shell(
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         D2D_RECT_F {
-            left: ox + CARD_PAD + 36.0,
+            left: title_left,
             top: oy + 8.0,
-            right: ox + w - 108.0,
+            right: title_right,
             bottom: oy + 38.0,
         },
         hex_color(pal.ink),
     );
-    if key == "weather" {
-        hits.push(PopupHit {
-            rect: D2D_RECT_F { left: ox + CARD_PAD, top: oy + 8.0, right: ox + w - 108.0, bottom: oy + 38.0 },
-            action: PopupAction::OpenCitySearch,
-        });
-    }
-
-    if key.starts_with("system:") {
-        let period = match prefs.period_seconds(key) {
-            30 => "近 30 秒",
-            300 => "近 5 分钟",
-            _ => "近 2 分钟",
-        };
-        let left = ox + CARD_PAD + 44.0
-            + measure_ui_text(gfx, family, &title, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
-        let right = ox + w - 108.0;
-        let text_w = measure_ui_text(gfx, family, period, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 22.0);
-        let pill_w = text_w + 22.0;
-        if right - left >= pill_w {
-            let pill = D2D_RECT_F {
-                left,
-                top: oy + 12.0,
-                right: left + pill_w,
-                bottom: oy + 34.0,
-            };
-            let shape = round_rect(pill, badge_rad);
-            if let Ok(bg) = gfx.brush(hex_color(pal.tile)) {
-                unsafe { gfx.dc_target.FillRoundedRectangle(&shape, &bg); }
-            }
-            if let Ok(bd) = gfx.brush(hex_color(pal.card_border)) {
-                unsafe { gfx.dc_target.DrawRoundedRectangle(&shape, &bd, 1.0, None); }
-            }
-            draw_label(
-                gfx,
-                family,
-                period,
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: pill.left + 6.0, right: pill.right - 14.0, ..pill },
-                hex_color(pal.muted),
-            );
-            draw_vector_icon(
-                gfx,
-                Icon::ChevronDown,
-                9.5,
-                D2D_RECT_F { left: pill.right - 15.0, right: pill.right - 3.0, ..pill },
-                hex_color(pal.muted),
-            );
-            hits.push(PopupHit {
-                rect: pill,
-                action: PopupAction::CycleHistoryPeriod(key.to_owned()),
-            });
-        }
-    }
 
     let gear_rect = D2D_RECT_F {
         left: ox + w - 104.0,
@@ -1955,42 +2692,282 @@ fn draw_popup_shell(
         bottom: oy + 37.0,
     };
 
-    if pinned {
-        let shape = round_rect(pin_rect, badge_rad);
-        if let Ok(b) = gfx.brush(hex_color(selected_fill)) {
-            unsafe { gfx.dc_target.FillRoundedRectangle(&shape, &b); }
-        }
-        if let Ok(bd) = gfx.brush(hex_color(pal.accent)) {
-            unsafe { gfx.dc_target.DrawRoundedRectangle(&shape, &bd, 1.0, None); }
-        }
-    }
-    draw_vector_icon(gfx, Icon::General, 14.0, gear_rect, hex_color(pal.muted));
-    draw_vector_icon(
-        gfx,
-        if pinned { Icon::PinFilled } else { Icon::Pin },
-        14.0,
-        pin_rect,
-        hex_color(if pinned { selected_ink } else { pal.muted }),
-    );
-    draw_vector_icon(gfx, Icon::Close, 13.5, close_rect, hex_color(pal.muted));
-
     let settings_target = match key {
         "power:@all" => DEVICES_KEY,
         "ai:@overview" => SOURCES_KEY,
         _ => key,
     }.to_owned();
-    hits.push(PopupHit {
-        rect: gear_rect,
-        action: PopupAction::OpenSettings(settings_target),
-    });
-    hits.push(PopupHit {
-        rect: pin_rect,
-        action: PopupAction::TogglePin,
-    });
-    hits.push(PopupHit {
-        rect: close_rect,
-        action: PopupAction::Close,
-    });
+    let pin_icon = if pinned { Icon::PinFilled } else { Icon::Pin };
+    for (rect, icon, action, active) in [
+        (gear_rect, Icon::General, PopupAction::OpenSettings(settings_target), false),
+        (pin_rect, pin_icon, PopupAction::TogglePin, pinned),
+        (close_rect, Icon::Close, PopupAction::Close, false),
+    ] {
+        let fg = button::segment(gfx, pal, rect, active);
+        draw_vector_icon(gfx, icon, 14.0, rect, hex_color(fg));
+        hits.push(PopupHit { rect, action });
+    }
+    trigger_rect
+}
+
+fn format_recorded_span(span_ms: Option<i64>) -> String {
+    let Some(ms) = span_ms else {
+        return "刚开始记录".into();
+    };
+    let secs = (ms / 1000).max(0);
+    if secs < 5 {
+        return "刚开始记录".into();
+    }
+    if secs < 60 {
+        return format!("已记录 {secs} 秒");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("已记录 {mins} 分钟");
+    }
+    let hours = mins / 60;
+    if hours >= 1 {
+        "已记录 1 小时".into()
+    } else {
+        format!("已记录 {mins} 分钟")
+    }
+}
+
+fn dropdown_period_hint(period: HistoryPeriod, recorded_span_ms: Option<i64>) -> String {
+    if period.secs > 60 {
+        if let Some(ms) = recorded_span_ms {
+            if ms * 10 < (period.secs as i64) * 8000 {
+                if ms < 60_000 {
+                    return "积累中".into();
+                }
+                if ms < 3_600_000 {
+                    return format!("已有 {} 分", (ms / 60_000).max(1));
+                }
+                return format!("已有 {} 时", (ms / 3_600_000).max(1));
+            }
+        }
+    }
+    period.resolution_hint.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_history_dropdown(
+    gfx: &Graphics,
+    prefs: &Prefs,
+    key: &str,
+    recorded_span_ms: Option<i64>,
+    pal: &Palette,
+    light: bool,
+    shell: D2D_RECT_F,
+    trigger: D2D_RECT_F,
+    hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    focused_idx: Option<usize>,
+    menu_hits: &mut Vec<PopupHit>,
+) -> D2D_RECT_F {
+    let family = prefs.typeface.as_deref();
+    let hc = crate::theme::system_high_contrast();
+    let current_secs = prefs.period_seconds(key);
+    let footer_text = format!(
+        "每 {} 秒采集 · {}",
+        prefs.interval.max(1),
+        format_recorded_span(recorded_span_ms)
+    );
+    let row_hints: Vec<String> = HISTORY_PERIODS
+        .iter()
+        .map(|&p| dropdown_period_hint(p, recorded_span_ms))
+        .collect();
+
+    let max_row_w = HISTORY_PERIODS
+        .iter()
+        .zip(&row_hints)
+        .map(|(p, hint)| {
+            let lw = measure_ui_text(gfx, family, p.pill_label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0);
+            let rw = measure_ui_text(gfx, family, hint, 11.0, DWRITE_FONT_WEIGHT_NORMAL, 24.0);
+            26.0 + lw + 18.0 + rw + 20.0
+        })
+        .fold(0.0f32, f32::max);
+    let footer_w = measure_ui_text(gfx, family, &footer_text, 11.0, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 24.0;
+    let max_avail_w = (shell.right - shell.left - 16.0).max(0.0);
+    let menu_w = max_row_w.max(footer_w).max(204.0).min(max_avail_w);
+    let menu_h = HISTORY_MENU_TOTAL_H.min((shell.bottom - trigger.bottom - 10.0).max(0.0));
+    let left = trigger
+        .left
+        .clamp(shell.left + 8.0, (shell.right - menu_w - 8.0).max(shell.left + 8.0));
+    let top = (trigger.bottom + 4.0).min((shell.bottom - menu_h - 6.0).max(shell.top + 4.0));
+    let menu_rect = D2D_RECT_F {
+        left,
+        top,
+        right: left + menu_w,
+        bottom: top + menu_h,
+    };
+
+    if hc {
+        gfx.contrast_panel(menu_rect, pal.ink, pal.canvas);
+    } else {
+        for step in 1..=6 {
+            let spread = step as f32;
+            let alpha = (7.0 - spread) * if light { 0.012 } else { 0.022 };
+            let shadow = D2D_RECT_F {
+                left: menu_rect.left - spread * 0.7,
+                top: menu_rect.top - spread * 0.3 + 2.5,
+                right: menu_rect.right + spread * 0.7,
+                bottom: menu_rect.bottom + spread + 2.5,
+            };
+            if let Ok(b) = gfx.brush(hex_with_alpha("#000000", alpha)) {
+                unsafe {
+                    gfx.dc_target
+                        .FillRoundedRectangle(&round_rect(shadow, 8.0 + spread * 0.6), &b);
+                }
+            }
+        }
+        let shape = round_rect(menu_rect, 8.0);
+        if let Ok(bg) = gfx.brush(hex_color(pal.card)) {
+            unsafe {
+                gfx.dc_target.FillRoundedRectangle(&shape, &bg);
+            }
+        }
+        if let Ok(bd) = gfx.brush(hex_color(pal.shell_border)) {
+            unsafe {
+                gfx.dc_target.DrawRoundedRectangle(&shape, &bd, 1.0, None);
+            }
+        }
+    }
+
+    let inner_l = menu_rect.left + HISTORY_MENU_PAD;
+    let inner_r = menu_rect.right - HISTORY_MENU_PAD;
+    let mut y = menu_rect.top + HISTORY_MENU_PAD;
+
+    // Keep every keyboard target visible before allocating space for optional text.
+    let count = HISTORY_PERIODS.len() as f32;
+    let gap = HISTORY_MENU_ROW_GAP.min(menu_h / (count * 6.0));
+    let available = menu_h - 2.0 * HISTORY_MENU_PAD - (count - 1.0) * gap;
+    let header_h = if available >= count * 20.0 + HISTORY_MENU_HEADER_H { HISTORY_MENU_HEADER_H } else { 0.0 };
+    let footer_h = if available - header_h >= count * 24.0 + HISTORY_MENU_FOOTER_H { HISTORY_MENU_FOOTER_H } else { 0.0 };
+    let row_h = (available - header_h - footer_h) / count;
+    if row_h <= 0.0 { return menu_rect; }
+    draw_label(
+        gfx,
+        family,
+        "趋势时间范围",
+        11.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        D2D_RECT_F {
+            left: inner_l + 6.0,
+            top: y,
+            right: inner_r - 6.0,
+            bottom: y + header_h,
+        },
+        hex_color(pal.muted),
+    );
+    y += header_h;
+
+    for (idx, period) in HISTORY_PERIODS.iter().enumerate() {
+        let row = D2D_RECT_F {
+            left: inner_l,
+            top: y,
+            right: inner_r,
+            bottom: y + row_h,
+        };
+        let selected = period.secs == current_secs;
+        let hovered = hovered_idx == Some(idx);
+        let pressed = pressed_idx == Some(idx);
+        let focused = focused_idx == Some(idx);
+
+        let fg = button::segment(gfx, pal, row, selected);
+        if hovered {
+            let state = if pressed { Feedback::Pressed } else { Feedback::Hover };
+            button::draw_feedback(gfx, pal, row, state, None);
+        }
+        if focused {
+            button::draw_feedback(gfx, pal, row, Feedback::Focus, None);
+        }
+        let hint_fg = if selected { fg } else { pal.muted };
+        if selected {
+            draw_vector_icon(gfx, Icon::Check, 11.5,
+                D2D_RECT_F { left: row.left + 6.0, right: row.left + 20.0, ..row }, hex_color(fg));
+        }
+        let hint_text = &row_hints[idx];
+        let hint_w = (measure_ui_text(
+            gfx,
+            family,
+            hint_text,
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            row.bottom - row.top,
+        ) + 4.0)
+            .min((row.right - row.left) * 0.44);
+        let hint_left = (row.right - 8.0 - hint_w).max(row.left + 24.0);
+        draw_label(
+            gfx,
+            family,
+            period.pill_label,
+            12.0,
+            if selected {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            D2D_RECT_F {
+                left: row.left + 24.0,
+                right: (hint_left - 6.0).max(row.left + 24.0),
+                ..row
+            },
+            hex_color(fg),
+        );
+        draw_label(
+            gfx,
+            family,
+            hint_text,
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            D2D_RECT_F {
+                left: hint_left,
+                right: row.right - 8.0,
+                ..row
+            },
+            hex_color(hint_fg),
+        );
+        menu_hits.push(PopupHit {
+            rect: row,
+            action: PopupAction::SelectHistoryPeriod(key.to_owned(), period.secs as i32),
+        });
+        y += row_h + gap;
+    }
+
+    if footer_h == 0.0 { return menu_rect; }
+    let div_y = menu_rect.bottom - footer_h - HISTORY_MENU_PAD + 4.0;
+    if let Ok(line) = gfx.brush(hex_color(pal.line)) {
+        unsafe {
+            gfx.dc_target.DrawLine(
+                D2D_POINT_2F { x: inner_l + 4.0, y: div_y },
+                D2D_POINT_2F { x: inner_r - 4.0, y: div_y },
+                &line,
+                1.0,
+                None,
+            );
+        }
+    }
+    draw_label(
+        gfx,
+        family,
+        &footer_text,
+        11.0,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        D2D_RECT_F {
+            left: inner_l + 6.0,
+            top: div_y + 4.0,
+            right: inner_r - 6.0,
+            bottom: menu_rect.bottom - HISTORY_MENU_PAD,
+        },
+        hex_color(pal.muted),
+    );
+
+    menu_rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2020,7 +2997,10 @@ fn draw_popup_contents(
 fn footer_layout(key: &str, power: &PowerModule, prefs: &Prefs, page: usize) -> (f32, usize) {
     if key == "power:@all" {
         devices::footer_layout(power, prefs, page)
-    } else if key == "weather" || key.starts_with("power:") || key.starts_with("ai:") {
+    } else if key == "weather"
+        || key.starts_with("power:")
+        || key.starts_with("ai:")
+    {
         (layout::FOOTER, 0)
     } else {
         (0.0, 0)
@@ -2095,28 +3075,87 @@ fn round_rect(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
 }
 
-fn draw_control_outline(g: &Graphics, color: D2D1_COLOR_F, rect: D2D_RECT_F, clip: Option<D2D_RECT_F>, width: f32) {
-    if let Ok(b) = g.brush(color) {
+fn draw_vertical_fade(g: &Graphics, rect: D2D_RECT_F, color_hex: &str, top_to_bottom: bool) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let stops = if top_to_bottom {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: hex_with_alpha(color_hex, 1.0) },
+            D2D1_GRADIENT_STOP { position: 0.42, color: hex_with_alpha(color_hex, 0.78) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: hex_with_alpha(color_hex, 0.0) },
+        ]
+    } else {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: hex_with_alpha(color_hex, 0.0) },
+            D2D1_GRADIENT_STOP { position: 0.58, color: hex_with_alpha(color_hex, 0.78) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: hex_with_alpha(color_hex, 1.0) },
+        ]
+    };
+    let Ok(collection) = (unsafe {
+        g.dc_target
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+    }) else {
+        return;
+    };
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: rect.left, y: rect.top },
+        endPoint: D2D_POINT_2F { x: rect.left, y: rect.bottom },
+    };
+    if let Ok(brush) = unsafe { g.dc_target.CreateLinearGradientBrush(&props, None, &collection) } {
         unsafe {
-            if let Some(clip) = clip { g.dc_target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED); }
-            let inset = width / 2.0;
-            let r = D2D_RECT_F { left: rect.left + inset, right: rect.right - inset, top: rect.top + inset, bottom: rect.bottom - inset };
-            if r.right > r.left && r.bottom > r.top {
-                g.dc_target.DrawRoundedRectangle(&round_rect(r, 6.0), &b, width, None);
-            }
-            if clip.is_some() { g.dc_target.PopAxisAlignedClip(); }
+            g.dc_target.FillRectangle(&rect, &brush);
         }
+    }
+}
+
+fn draw_scroll_fades(
+    g: &Graphics,
+    pal: &Palette,
+    viewport: D2D_RECT_F,
+    scroll: f32,
+    max_scroll: f32,
+    has_footer: bool,
+) {
+    if max_scroll <= 0.5 || crate::theme::system_high_contrast() {
+        return;
+    }
+    let view_h = viewport.bottom - viewport.top;
+    let left = viewport.left + 1.0;
+    let right = viewport.right - 1.0;
+    if right <= left || view_h <= 0.0 { return; }
+
+    // Fade only the edge with hidden content. The fixed footer needs no separator.
+    if scroll > 1.0 {
+        let top = viewport.top;
+        let bottom = top + 26.0f32.min(view_h * 0.25);
+        draw_vertical_fade(g, D2D_RECT_F { left, top, right, bottom }, pal.canvas, true);
+    }
+    if max_scroll - scroll > 1.0 {
+        let bottom = if has_footer { viewport.bottom } else { (viewport.bottom - 4.0).max(viewport.top) };
+        let top = (bottom - 30.0f32.min(view_h * 0.28)).max(viewport.top);
+        draw_vertical_fade(g, D2D_RECT_F { left, top, right, bottom }, pal.canvas, false);
     }
 }
 
 fn draw_feedback(g: &Graphics, prefs: &Prefs, pal: &Palette, text: &str, viewport: D2D_RECT_F, top: f32) {
     let (bg, fg) = selected_colors(pal);
     let family = prefs.typeface.as_deref();
-    let width = measure_ui_text(g, family, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0) + 22.0;
+    let width = measure_ui_text(g, family, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0) + 20.0;
     let right = viewport.right - CARD_PAD;
     let rect = D2D_RECT_F { left: (right - width).max(viewport.left), top, right, bottom: top + 24.0 };
+    if !crate::theme::system_high_contrast() {
+        let shadow = D2D_RECT_F { top: rect.top + 1.5, bottom: rect.bottom + 1.5, ..rect };
+        if let Ok(sh) = g.brush(hex_with_alpha("#000000", 0.12)) {
+            unsafe { g.dc_target.FillRoundedRectangle(&round_rect(shadow, 6.0), &sh); }
+        }
+    }
+    let shape = round_rect(rect, 6.0);
     if let Ok(b) = g.brush(hex_color(bg)) {
-        unsafe { g.dc_target.FillRoundedRectangle(&round_rect(rect, 6.0), &b); }
+        unsafe { g.dc_target.FillRoundedRectangle(&shape, &b); }
+    }
+    if let Ok(bd) = g.brush(hex_with_alpha(pal.accent, if crate::theme::system_high_contrast() { 1.0 } else { 0.45 })) {
+        unsafe { g.dc_target.DrawRoundedRectangle(&shape, &bd, 1.0, None); }
     }
     draw_label(g, family, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rect, hex_color(fg));
 }
@@ -2244,6 +3283,7 @@ fn draw_weather_detail(
         );
 
         let start = hour_idx.map(|i| i + 1).unwrap_or(0);
+        let compact = cw < 288.0;
         if let Some(y) = layout.top("hourly", y) {
             let hourly_h = 124.0;
             draw_card(
@@ -2261,7 +3301,7 @@ fn draw_weather_detail(
                 family,
                 pal,
                 "逐小时预报",
-                "蓝字为降水概率",
+                if compact { "降水概率 (%)" } else { "百分比为降水概率" },
                 x + CARD_PAD,
                 y + 8.0,
                 cw - CARD_PAD * 2.0,
@@ -2269,14 +3309,15 @@ fn draw_weather_detail(
             let count = (f.hourly.time.len() - start).min(7);
             let slot_w = (cw - 16.0) / count.max(1) as f32;
             let row_top = y + 26.0;
+            let time_end = if compact { 13 } else { 16 };
             for k in 0..count {
                 let idx = start + k;
                 let sx = x + 8.0 + k as f32 * slot_w;
-                let hhmm = f.hourly.time[idx].get(11..16).unwrap_or("");
+                let hour = f.hourly.time[idx].get(11..time_end).unwrap_or("");
                 draw_label(
                     gfx,
                     family,
-                    hhmm,
+                    hour,
                     11.5,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2294,7 +3335,7 @@ fn draw_weather_detail(
                     .get(idx)
                     .copied()
                     .flatten()
-                    .map(|p| format!("{p}%"))
+                    .map(|p| if compact { p.to_string() } else { format!("{p}%") })
                     .unwrap_or_else(|| "—".into());
                 draw_label_tabular(
                     gfx,
@@ -2326,7 +3367,7 @@ fn draw_weather_detail(
                     gfx,
                     family,
                     &format!("{:.0}°", f.hourly.temperature_2m[idx]),
-                    12.5,
+                    if compact { 11.0 } else { 12.5 },
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     D2D_RECT_F {
@@ -2353,8 +3394,9 @@ fn draw_weather_detail(
                     bottom: y + daily_h,
                 },
             );
-            let rain_left = x + cw * 0.52;
+            let rain_left = x + cw * if compact { 0.50 } else { 0.52 };
             let range_left = x + cw * 0.67;
+            let condition_left = x + if compact { 54.0 } else { 88.0 };
             draw_label(
                 gfx,
                 family,
@@ -2388,7 +3430,7 @@ fn draw_weather_detail(
             draw_label(
                 gfx,
                 family,
-                "最低 / 最高",
+                if compact { "低 / 高" } else { "最低 / 最高" },
                 11.5,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -2407,7 +3449,7 @@ fn draw_weather_detail(
                     gfx,
                     family,
                     &lbl,
-                    12.5,
+                    if compact { 11.0 } else { 12.5 },
                     if i == 0 {
                         DWRITE_FONT_WEIGHT_SEMI_BOLD
                     } else {
@@ -2417,31 +3459,24 @@ fn draw_weather_detail(
                     D2D_RECT_F {
                         left: x + CARD_PAD,
                         top: dy,
-                        right: x + 64.0,
+                        right: if compact { condition_left - 4.0 } else { x + 64.0 },
                         bottom: dy + 24.0,
                     },
                     hex_color(pal.ink),
                 );
-                draw_weather_icon(
-                    gfx,
-                    f.daily.weather_code[i],
-                    1,
-                    x + 64.0,
-                    dy + 3.0,
-                    18.0,
-                    light,
-                    prefs.color_scheme,
-                    None,
-                );
+                if !compact {
+                    draw_weather_icon(gfx, f.daily.weather_code[i], 1, x + 64.0, dy + 3.0, 18.0,
+                        light, prefs.color_scheme, None);
+                }
                 draw_label(
                     gfx,
                     family,
                     describe_code(f.daily.weather_code[i]),
-                    12.0,
+                    if compact { 10.5 } else { 12.0 },
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     D2D_RECT_F {
-                        left: x + 88.0,
+                        left: condition_left,
                         top: dy,
                         right: rain_left - 4.0,
                         bottom: dy + 24.0,
@@ -2460,7 +3495,7 @@ fn draw_weather_detail(
                     gfx,
                     family,
                     &rain,
-                    12.0,
+                    if compact { 10.5 } else { 12.0 },
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     D2D_RECT_F {
@@ -2475,10 +3510,10 @@ fn draw_weather_detail(
                     gfx,
                     family,
                     &format!(
-                        "{:.0}° / {:.0}°",
-                        f.daily.temperature_2m_min[i], f.daily.temperature_2m_max[i]
+                        "{:.0}°{}{:.0}°",
+                        f.daily.temperature_2m_min[i], if compact { "/" } else { " / " }, f.daily.temperature_2m_max[i]
                     ),
-                    12.5,
+                    if compact { 11.0 } else { 12.5 },
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     D2D_RECT_F {
@@ -2523,12 +3558,12 @@ fn draw_weather_detail(
         );
     }
 
-    let y = y + layout.height - if weather.failed { 48.0 } else { 28.0 };
     if weather.failed && weather.data.is_some() {
+        let y = y + layout.height - 20.0;
         draw_label(
             gfx,
             family,
-            "当前离线，显示上次获取的预报。",
+            "当前无网络，显示上次保存的天气。",
             11.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2540,13 +3575,6 @@ fn draw_weather_detail(
             },
             hex_color(pal.warning),
         );
-    }
-
-    if let Some(data) = &weather.data {
-        let status = data.updated_hhmm();
-        let y = y + if weather.failed { 20.0 } else { 0.0 };
-        draw_label(gfx, family, &status, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left:x+4.0, top:y, right:x+cw-4.0, bottom:y+20.0 }, hex_color(pal.muted));
     }
 }
 
@@ -3225,27 +4253,23 @@ fn draw_monitor_detail(
         }
     };
     let period = prefs.period_seconds(key);
-    let series = monitor.series_within(period);
+    let query = monitor.series_for_window(period, prefs.interval.max(1) as u64);
+    let timed = build_timed_slots(&query.points, query.now_ms, query.effective_window_secs, query.gap_ms);
+    let axis_start_text = format_axis_start(&query);
+    let axis_start = Some(axis_start_text.as_str());
     let fixed_scale = prefs.fixed_scale.iter().any(|k| k == key);
-    let age_of = |s: &Snapshot| -> String {
-        let secs = snap.at.saturating_duration_since(s.at).as_secs();
-        if secs == 0 {
-            "现在".into()
-        } else {
-            format!("{secs}秒前")
-        }
-    };
+    let time_of = |pt: &HistoryPoint| format_sample_time(query.now_ms, pt.ts, query.effective_window_secs);
 
     match key {
         "system:CPU" => {
-            let peak = observed_peak(series.iter().filter_map(|s| s.cpu));
+            let peak = observed_peak(query.points.iter().filter_map(|p| p.cpu_peak()));
             let max_y = if fixed_scale {
                 100.0
             } else {
                 ((peak.unwrap_or(0.0) / 10.0).ceil() * 10.0).clamp(10.0, 100.0)
             };
 
-            // Card 1: Hero KPI + Temp pill + Trend Chart
+            // Card 1: load, temperature and trend
             draw_card(
                 gfx,
                 pal,
@@ -3256,12 +4280,18 @@ fn draw_monitor_detail(
                     bottom: y + CPU_TREND_CARD_HEIGHT,
                 },
             );
-            let meta_left = draw_load_reading(gfx, family, pal, x + CARD_PAD, y, snap.cpu, snap.cpu_temp_c, "热区 ");
+            let meta_left = draw_load_reading(gfx, family, pal, x + CARD_PAD, y, snap.cpu, snap.cpu_temp_c, "系统 ");
             if let Some(f) = snap.frequency_mhz.filter(|&f| f > 0.0) {
+                let ghz = f / 1000.0;
+                let label = if x + cw - CARD_PAD - meta_left < 90.0 * gfx.ui_font_scale {
+                    format!("{ghz:.2}GHz")
+                } else {
+                    format!("频率 {ghz:.2} GHz")
+                };
                 draw_label_tabular(
                     gfx,
                     family,
-                    &format!("主频 {:.2} GHz", f / 1000.0),
+                    &label,
                     11.5,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -3274,21 +4304,38 @@ fn draw_monitor_detail(
                     hex_color(pal.muted),
                 );
             }
-            let user_vals: Vec<f64> = series.iter().map(|s| s.cpu.map_or(f64::NAN, |_| s.user)).collect();
-            let kern_vals: Vec<f64> = series.iter().map(|s| s.cpu.map_or(f64::NAN, |_| s.kernel)).collect();
+            let mut user_vals = Vec::with_capacity(timed.slots.len());
+            let mut kern_vals = Vec::with_capacity(timed.slots.len());
+            let mut cpu_peaks = Vec::with_capacity(timed.slots.len());
+            let mut labels = Vec::with_capacity(timed.slots.len());
+            for slot in &timed.slots {
+                if let Some(p) = slot {
+                    let u = p.user_avg();
+                    let k = p.kernel_avg();
+                    let pk = p.cpu_peak();
+                    user_vals.push(u.unwrap_or(f64::NAN));
+                    kern_vals.push(k.unwrap_or(f64::NAN));
+                    cpu_peaks.push(pk.unwrap_or(f64::NAN));
+                    let avg_total = u.unwrap_or(0.0) + k.unwrap_or(0.0);
+                    let pk_note = match (query.is_aggregated, pk) {
+                        (true, Some(mx)) if mx > avg_total + 2.0 => format!(" · 峰 {}", format_percent_precise(Some(mx))),
+                        _ => String::new(),
+                    };
+                    labels.push(format!(
+                        "{} · 程序 {} · 系统 {}{pk_note}",
+                        time_of(p),
+                        format_percent_precise(u),
+                        format_percent_precise(k)
+                    ));
+                } else {
+                    user_vals.push(f64::NAN);
+                    kern_vals.push(f64::NAN);
+                    cpu_peaks.push(f64::NAN);
+                    labels.push(String::new());
+                }
+            }
             let user_color = data_color(pal.chart_blue);
             let kern_color = hex_color(pal.chart_pink);
-            let labels: Vec<String> = series
-                .iter()
-                .map(|s| {
-                    format!(
-                        "{} · 用户 {} · 系统 {}",
-                        age_of(s),
-                        format_percent_precise(s.cpu.map(|_| s.user)),
-                        format_percent_precise(s.cpu.map(|_| s.kernel))
-                    )
-                })
-                .collect();
             draw_percent_trend(
                 gfx,
                 family,
@@ -3297,7 +4344,7 @@ fn draw_monitor_detail(
                     left: x + CARD_PAD,
                     top: y + 42.0,
                     right: x + cw - CARD_PAD,
-                    bottom: y + 110.0,
+                    bottom: y + 134.0,
                 },
                 &user_vals,
                 Some(&kern_vals),
@@ -3307,15 +4354,23 @@ fn draw_monitor_detail(
                 kern_color,
                 &labels,
                 charts,
+                TrendStyle {
+                    times: &timed.times,
+                    gaps: &timed.gaps,
+                    peak_upper: query.is_aggregated.then_some(cpu_peaks.as_slice()),
+                    fill_area: true,
+                    mid_guide: true,
+                },
+                axis_start,
             );
             let half = (cw - CARD_PAD * 2.0 - 12.0) * 0.5;
             draw_stat_dot(
                 gfx,
                 family,
-                "用户",
+                "程序",
                 &format_percent_precise(snap.cpu.map(|_| snap.user)),
                 x + CARD_PAD,
-                y + 118.0,
+                y + 142.0,
                 half,
                 user_color,
                 pal,
@@ -3326,7 +4381,7 @@ fn draw_monitor_detail(
                 "系统",
                 &format_percent_precise(snap.cpu.map(|_| snap.kernel)),
                 x + CARD_PAD + half + 12.0,
-                y + 118.0,
+                y + 142.0,
                 half,
                 kern_color,
                 pal,
@@ -3356,7 +4411,7 @@ fn draw_monitor_detail(
                     gfx,
                     family,
                     pal,
-                    "核心负载",
+                    "核心占用",
                     &format!("{} 核心", cores.len()),
                     x + CARD_PAD,
                     y + 10.0,
@@ -3464,7 +4519,6 @@ fn draw_monitor_detail(
             }
             if let Some(y) = layout.top("hardware", y) {
                 // Card 4: Hardware Info Footer
-                let foot_h = 104.0;
                 draw_card(
                     gfx,
                     pal,
@@ -3472,33 +4526,16 @@ fn draw_monitor_detail(
                         left: x,
                         top: y,
                         right: x + cw,
-                        bottom: y + foot_h,
+                        bottom: y + CPU_HARDWARE_HEIGHT,
                     },
                 );
-                draw_label(
-                    gfx,
-                    family,
-                    monitor.processor_name(),
-                    12.5,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    D2D_RECT_F {
-                        left: x + CARD_PAD,
-                        top: y + 10.0,
-                        right: x + cw - CARD_PAD,
-                        bottom: y + 30.0,
-                    },
-                    hex_color(pal.ink),
-                );
-            hits.push(PopupHit {
-                rect: D2D_RECT_F { left: x + 6.0, top: y + 6.0, right: x + cw - 6.0, bottom: y + 32.0 },
-                action: PopupAction::Copy(monitor.processor_name().to_owned()),
-            });
+                let rect = D2D_RECT_F { left: x + 6.0, top: y + 5.0, right: x + cw - 6.0, bottom: y + 5.0 + button::HEIGHT };
+                draw_model_name(gfx, family, pal, monitor.processor_name(), rect, hits);
                 let (sensor_lbl, sensor_val) = match (snap.cpu_temp_c, snap.cpu_power_w) {
-                    (Some(_), Some(w)) => ("封装功耗", format!("{w:.1} W")),
-                    (Some(t), None) => ("ACPI 热区温度", format!("{t:.0}°C")),
-                    (None, Some(w)) => ("封装功耗", format!("{w:.1} W")),
-                    (None, None) => ("传感器", "系统未开放传感器".into()),
+                    (Some(_), Some(w)) => ("CPU 功耗", format!("{w:.1} W")),
+                    (Some(t), None) => ("系统温度", format!("{t:.0}°C")),
+                    (None, Some(w)) => ("CPU 功耗", format!("{w:.1} W")),
+                    (None, None) => ("传感器", "系统未提供数据".into()),
                 };
                 draw_pair_row(
                     gfx,
@@ -3506,7 +4543,7 @@ fn draw_monitor_detail(
                     sensor_lbl,
                     &sensor_val,
                     x + CARD_PAD,
-                    y + 34.0,
+                    rect.bottom + 3.0,
                     cw - CARD_PAD * 2.0,
                     hex_color(pal.muted),
                     hex_color(pal.ink),
@@ -3516,10 +4553,10 @@ fn draw_monitor_detail(
                 draw_pair_row(
                     gfx,
                     family,
-                    "周期峰值",
+                    "近期最高",
                     &format_percent_precise(peak),
                     x + CARD_PAD,
-                    y + 56.0,
+                    rect.bottom + 25.0,
                     cw - CARD_PAD * 2.0,
                     hex_color(pal.muted),
                     hex_color(pal.ink),
@@ -3528,10 +4565,10 @@ fn draw_monitor_detail(
                 draw_pair_row(
                     gfx,
                     family,
-                    "系统运行时间",
+                    "已开机时间",
                     &format_uptime(up),
                     x + CARD_PAD,
-                    y + 78.0,
+                    rect.bottom + 47.0,
                     cw - CARD_PAD * 2.0,
                     hex_color(pal.muted),
                     hex_color(pal.ink),
@@ -3562,12 +4599,14 @@ fn draw_monitor_detail(
             let right = x + cw - CARD_PAD;
             let half = (right - left - 12.0) * 0.5;
             let second = left + half + 12.0;
-            let bytes = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format_bytes(v, false));
+            let compact = cw < 256.0 * gfx.ui_font_scale;
+            let bytes = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format_bytes(v, compact));
             let total = bytes(mem_pct.map(|_| snap.total_memory));
             draw_label_tabular(gfx, family, &format_percent(mem_pct), 20.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
                 D2D_RECT_F { left, top: y + 6.0, right: left + 78.0, bottom: y + 38.0 }, hex_color(pal.ink));
-            draw_label_tabular(gfx, family, &format!("物理内存 · 共 {total}"), 13.0,
+            let total_label = if compact { format!("共 {total}") } else { format!("内存 · 共 {total}") };
+            draw_label_tabular(gfx, family, &total_label, 13.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
                 D2D_RECT_F { left: left + 82.0, top: y + 10.0, right, bottom: y + 34.0 }, hex_color(pal.ink));
 
@@ -3585,7 +4624,10 @@ fn draw_monitor_detail(
                 unsafe { gfx.dc_target.DrawLine(D2D_POINT_2F { x: left, y: y + 94.0 },
                     D2D_POINT_2F { x: right, y: y + 94.0 }, &line, 1.0, None); }
             }
-            for (xx, label, value) in [(left, "系统缓存", snap.cache), (second, "非分页池", snap.nonpaged)] {
+            for (xx, label, value) in [
+                (left, if compact { "缓存" } else { "系统缓存" }, snap.cache),
+                (second, if compact { "非分页" } else { "内核常驻" }, snap.nonpaged),
+            ] {
                 draw_pair_row(gfx, family, label, &bytes(value), xx, y + 104.0, half,
                     hex_color(pal.muted), hex_color(pal.ink), true);
             }
@@ -3607,8 +4649,8 @@ fn draw_monitor_detail(
                     (Some(c), Some(l)) => format!(
                         "{} · {} / {}",
                         format_percent(commit_pct),
-                        format_bytes(c, false),
-                        format_bytes(l, false)
+                        format_bytes(c, compact),
+                        format_bytes(l, compact)
                     ),
                     _ => "—".into(),
                 };
@@ -3616,7 +4658,7 @@ fn draw_monitor_detail(
                     gfx,
                     family,
                     pal,
-                    "系统提交",
+                    if compact { "已提交" } else { "已提交内存" },
                     &comm_right,
                     x + CARD_PAD,
                     y + 10.0,
@@ -3627,13 +4669,14 @@ fn draw_monitor_detail(
                         track, &[(pct as f32 / 100.0, hex_color(pal.chart_pink))]);
                 }
                 let comm_avail = match (snap.committed, snap.commit_limit) {
-                    (Some(c), Some(l)) => format!("剩余可提交 {}", format_bytes((l - c).max(0.0), false)),
+                    (Some(c), Some(l)) if compact => format!("可用 {}", format_bytes((l - c).max(0.0), true)),
+                    (Some(c), Some(l)) => format!("剩余可用 {}", format_bytes((l - c).max(0.0), false)),
                     _ => "—".into(),
                 };
                 draw_pair_row(
                     gfx,
                     family,
-                    "已提交 / 提交上限",
+                    "已分配 / 上限",
                     &comm_avail,
                     x + CARD_PAD,
                     y + 48.0,
@@ -3645,7 +4688,7 @@ fn draw_monitor_detail(
             }
             if let Some(y) = layout.top("trend", y) {
                 // Card 4: Dynamic Memory Trend
-                let trend_h = 112.0;
+                let trend_h = 136.0;
                 draw_card(
                     gfx,
                     pal,
@@ -3656,13 +4699,42 @@ fn draw_monitor_detail(
                         bottom: y + trend_h,
                     },
                 );
-                let mem_vals: Vec<f64> = series.iter().map(|s| s.memory_percent().unwrap_or(f64::NAN)).collect();
-                let mem_peak = observed_peak(mem_vals.iter().copied());
+                let mut mem_vals = Vec::with_capacity(timed.slots.len());
+                let mut mem_peaks = Vec::with_capacity(timed.slots.len());
+                let mut labels = Vec::with_capacity(timed.slots.len());
+                for slot in &timed.slots {
+                    if let Some(p) = slot {
+                        let pct = p.mem_pct_avg();
+                        let pk = p.mem_pct_peak();
+                        mem_vals.push(pct.unwrap_or(f64::NAN));
+                        mem_peaks.push(pk.unwrap_or(f64::NAN));
+                        let reading = match (pct, p.mem_bytes) {
+                            (Some(pct), Some(bytes)) => format!(
+                                "{} ({})",
+                                format_bytes(bytes, false),
+                                format_percent_precise(Some(pct))
+                            ),
+                            (Some(pct), None) => format_percent_precise(Some(pct)),
+                            _ => "暂无数据".into(),
+                        };
+                        let pk_note = match (query.is_aggregated, pct, pk) {
+                            (true, Some(avg), Some(mx)) if mx > avg + 1.0 => format!(" · 峰 {}", format_percent_precise(Some(mx))),
+                            _ => String::new(),
+                        };
+                        labels.push(format!("{} · 内存 {reading}{pk_note}", time_of(p)));
+                    } else {
+                        mem_vals.push(f64::NAN);
+                        mem_peaks.push(f64::NAN);
+                        labels.push(String::new());
+                    }
+                }
+                let mem_peak = observed_peak(query.points.iter().filter_map(|p| p.mem_pct_peak()));
                 let (y_min, y_max) = if fixed_scale || mem_peak.is_none() {
                     (0.0, 100.0)
                 } else {
-                    let raw_min = mem_vals.iter().copied().fold(100.0f64, f64::min);
-                    let raw_max = mem_vals.iter().copied().fold(0.0f64, f64::max);
+                    let raw_min = mem_vals.iter().copied().filter(|v| v.is_finite()).fold(100.0f64, f64::min);
+                    let raw_max = mem_vals.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max)
+                        .max(mem_peak.unwrap_or(0.0));
                     let span = (raw_max - raw_min).max(2.0);
                     let pad = (span * 0.35).max(0.8);
                     let mut lo = (raw_min - pad).floor().max(0.0);
@@ -3685,12 +4757,6 @@ fn draw_monitor_detail(
                     y + 10.0,
                     cw - CARD_PAD * 2.0,
                 );
-                let labels: Vec<_> = series.iter().map(|s| {
-                    let reading = s.memory_percent().map_or_else(|| "无读数".into(), |p| {
-                        format!("{} ({})", format_bytes(s.memory, false), format_percent_precise(Some(p)))
-                    });
-                    format!("{} · 内存 {reading}", age_of(s))
-                }).collect();
                 draw_percent_trend(
                     gfx,
                     family,
@@ -3699,7 +4765,7 @@ fn draw_monitor_detail(
                         left: x + CARD_PAD,
                         top: y + 36.0,
                         right: x + cw - CARD_PAD,
-                        bottom: y + trend_h - 10.0,
+                        bottom: y + trend_h - 8.0,
                     },
                     &mem_vals,
                     None,
@@ -3709,6 +4775,14 @@ fn draw_monitor_detail(
                     hex_color(pal.chart_pink),
                     &labels,
                     charts,
+                    TrendStyle {
+                        times: &timed.times,
+                        gaps: &timed.gaps,
+                        peak_upper: query.is_aggregated.then_some(mem_peaks.as_slice()),
+                        fill_area: true,
+                        mid_guide: true,
+                    },
+                    axis_start,
                 );
             }
         }
@@ -3727,18 +4801,33 @@ fn draw_monitor_detail(
             let gpu_model = active_gpu
                 .map(|g| g.name.as_str())
                 .or_else(|| monitor.gpu_name())
-                .unwrap_or("图形处理器");
+                .unwrap_or("显卡");
 
             let luid = active_gpu.map(|g| g.luid.as_str());
-            let mut gpu_vals = Vec::with_capacity(series.len());
-            let mut labels = Vec::with_capacity(series.len());
-            for sample in &series {
-                let (load, temp) = gpu_readings(sample, luid);
-                gpu_vals.push(load.unwrap_or(f64::NAN));
-                let t_part = temp.map(|t| format!(" · {t:.0}°C")).unwrap_or_default();
-                labels.push(format!("{} · GPU {}{}", age_of(sample), format_percent_precise(load), t_part));
+            let mut gpu_vals = Vec::with_capacity(timed.slots.len());
+            let mut gpu_peaks = Vec::with_capacity(timed.slots.len());
+            let mut labels = Vec::with_capacity(timed.slots.len());
+            let mut peak: Option<f64> = None;
+            for slot in &timed.slots {
+                if let Some(sample) = slot {
+                    let (load, load_max, temp) = sample.gpu_readings(luid);
+                    gpu_vals.push(load.unwrap_or(f64::NAN));
+                    gpu_peaks.push(load_max.unwrap_or(f64::NAN));
+                    if let Some(v) = load_max.filter(|v| v.is_finite() && *v >= 0.0) {
+                        peak = Some(peak.map_or(v, |m| m.max(v)));
+                    }
+                    let t_part = temp.map(|t| format!(" · {t:.0}°C")).unwrap_or_default();
+                    let pk_note = match (query.is_aggregated, load, load_max) {
+                        (true, Some(avg), Some(mx)) if mx > avg + 2.0 => format!(" · 峰 {}", format_percent_precise(Some(mx))),
+                        _ => String::new(),
+                    };
+                    labels.push(format!("{} · GPU {}{t_part}{pk_note}", time_of(sample), format_percent_precise(load)));
+                } else {
+                    gpu_vals.push(f64::NAN);
+                    gpu_peaks.push(f64::NAN);
+                    labels.push(String::new());
+                }
             }
-            let peak = observed_peak(gpu_vals.iter().copied());
             let max_y = if fixed_scale {
                 100.0
             } else {
@@ -3748,7 +4837,7 @@ fn draw_monitor_detail(
             // Card 1: Optional multi-GPU switcher + GPU Utilization + Temp + Power + Model Name
             let multi_gpu = snap.gpus.len() > 1;
             let switcher_h = gpu_switcher_height(snap);
-            let card1_h = 150.0 + switcher_h;
+            let card1_h = GPU_TREND_CARD_HEIGHT + switcher_h;
             draw_card(
                 gfx,
                 pal,
@@ -3761,27 +4850,19 @@ fn draw_monitor_detail(
             );
             if multi_gpu {
                 let count = snap.gpus.len().min(3);
-                let seg_gap = 6.0;
-                let seg_w = (cw - CARD_PAD * 2.0 - seg_gap * (count - 1) as f32) / count as f32;
-                for (i, adapter) in snap.gpus.iter().enumerate() {
-                    let sx = x + CARD_PAD + (i % count) as f32 * (seg_w + seg_gap);
-                    let y = y + (i / count) as f32 * 34.0;
-                    let r = D2D_RECT_F {
-                        left: sx,
-                        top: y + 8.0,
-                        right: sx + seg_w,
-                        bottom: y + 34.0,
-                    };
-                    popup_button(
-                        gfx,
-                        family,
-                        pal,
-                        &short_gpu_name(&adapter.name),
-                        r,
-                        PopupAction::SelectGpu(i),
-                        i == gpu_idx,
-                        hits,
-                    );
+                let width = (cw - CARD_PAD * 2.0) / count as f32;
+                for (row, adapters) in snap.gpus.chunks(count).enumerate() {
+                    let top = y + 8.0 + row as f32 * tabs::ROW_H;
+                    let left = x + CARD_PAD;
+                    let r = D2D_RECT_F { left, top, right: left + adapters.len() as f32 * width,
+                        bottom: top + tabs::HEIGHT };
+                    let mut group = button::Segments::new(gfx, family, pal, r);
+                    for (col, adapter) in adapters.iter().enumerate() {
+                        let i = row * count + col;
+                        let rect = group.item(left + (col + 1) as f32 * width,
+                            &short_gpu_name(&adapter.name), i == gpu_idx);
+                        hits.push(PopupHit { rect, action: PopupAction::SelectGpu(i) });
+                    }
                 }
             }
             let body_y = y + switcher_h;
@@ -3809,7 +4890,7 @@ fn draw_monitor_detail(
                     left: x + CARD_PAD,
                     top: body_y + 42.0,
                     right: x + cw - CARD_PAD,
-                    bottom: body_y + 116.0,
+                    bottom: body_y + 140.0,
                 },
                 &gpu_vals,
                 None,
@@ -3819,16 +4900,29 @@ fn draw_monitor_detail(
                 hex_color(pal.chart_pink),
                 &labels,
                 charts,
+                TrendStyle {
+                    times: &timed.times,
+                    gaps: &timed.gaps,
+                    peak_upper: query.is_aggregated.then_some(gpu_peaks.as_slice()),
+                    fill_area: true,
+                    mid_guide: true,
+                },
+                axis_start,
             );
-            let power = gpu_power.map(|w| format!("{w:.1} W")).unwrap_or_default();
-            draw_pair_row(gfx, family, gpu_model, &power, x + CARD_PAD, body_y + 122.0,
-                cw - CARD_PAD * 2.0, hex_color(pal.muted), hex_color(pal.ink), true);
-            if gpu_model != "图形处理器" {
-                hits.push(PopupHit {
-                    rect: D2D_RECT_F { left: x + 6.0, top: body_y + 120.0, right: x + cw - 6.0, bottom: body_y + 146.0 },
-                    action: PopupAction::Copy(gpu_model.to_owned()),
-                });
+            let mut model_rect = D2D_RECT_F {
+                left: x + 6.0, top: body_y + 144.0, right: x + cw - 6.0,
+                bottom: body_y + 144.0 + button::HEIGHT,
+            };
+            if let Some(watts) = gpu_power {
+                let power = format!("{watts:.1} W");
+                let width = measure_ui_text(gfx, family, &power, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, button::HEIGHT);
+                let right = x + cw - CARD_PAD;
+                let power_rect = D2D_RECT_F { left: right - width - 4.0, right, ..model_rect };
+                draw_label_tabular(gfx, family, &power, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING, power_rect, hex_color(pal.ink));
+                model_rect.right = power_rect.left - 4.0;
             }
+            draw_model_name(gfx, family, pal, gpu_model, model_rect, hits);
 
             if let Some(y) = layout.top("vram", y) {
                 // Card 2: Dedicated / Shared VRAM Card
@@ -3846,20 +4940,21 @@ fn draw_monitor_detail(
                 let dedicated = data_color(pal.chart_amber);
                 let shared = hex_color(pal.chart_purple);
                 let total = gpu_vram_total.filter(|&t| t > 0.0);
+                let compact = cw < 256.0 * gfx.ui_font_scale;
                 let (title, summary, segments) = match (gpu_vram, total, gpu_shared) {
                     (Some(used), Some(limit), _) => (
                         "专用显存",
                         format!("{} · {} / {}", format_percent(Some(used * 100.0 / limit)),
-                            format_bytes(used, false), format_bytes(limit, false)),
+                            format_bytes(used, compact), format_bytes(limit, compact)),
                         vec![((used / limit) as f32, dedicated)],
                     ),
                     (Some(d), None, Some(s)) if d + s > 0.0 => (
-                        "显存构成", format!("共 {}", format_bytes(d + s, false)),
+                        "显存分布", format!("共 {}", format_bytes(d + s, false)),
                         vec![((d / (d + s)) as f32, dedicated), ((s / (d + s)) as f32, shared)],
                     ),
                     (Some(_), None, Some(_)) => ("显存使用", "共 0 B".into(), vec![]),
-                    (None, _, None) => ("显存使用", "暂无读数".into(), vec![]),
-                    _ => ("显存使用", "部分读数不可用".into(), vec![]),
+                    (None, _, None) => ("显存使用", "暂无数据".into(), vec![]),
+                    _ => ("显存使用", "部分数据不可用".into(), vec![]),
                 };
                 draw_card_header(gfx, family, pal, title, &summary, x + CARD_PAD, y + 10.0, cw - CARD_PAD * 2.0);
                 if !segments.is_empty() {
@@ -3871,8 +4966,8 @@ fn draw_monitor_detail(
                 draw_stat_dot(
                     gfx,
                     family,
-                    "专用显存",
-                    &gpu_vram.map_or("—".into(), |v| format_bytes(v, false)),
+                    if compact { "专用" } else { "专用显存" },
+                    &gpu_vram.map_or("—".into(), |v| format_bytes(v, compact)),
                     x + CARD_PAD,
                     y + 56.0,
                     half,
@@ -3882,8 +4977,8 @@ fn draw_monitor_detail(
                 draw_stat_dot(
                     gfx,
                     family,
-                    "共享显存",
-                    &gpu_shared.map_or("—".into(), |v| format_bytes(v, false)),
+                    if compact { "共享" } else { "共享显存" },
+                    &gpu_shared.map_or("—".into(), |v| format_bytes(v, compact)),
                     x + CARD_PAD + half + 12.0,
                     y + 56.0,
                     half,
@@ -3931,7 +5026,7 @@ fn draw_monitor_detail(
                     draw_label(
                         gfx,
                         family,
-                        "暂无引擎读数",
+                        "暂无数据",
                         12.0,
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -4032,36 +5127,52 @@ fn draw_monitor_detail(
         _ => {
             // Network Popup: Upload top / Download bottom (matching taskbar), hardware-priority totals
             let include_virtual = prefs.network_all_interfaces;
-            let up_vals: Vec<f64> = series
-                .iter()
-                .map(|s| s.effective_net_up(include_virtual))
-                .collect();
-            let down_vals: Vec<f64> = series
-                .iter()
-                .map(|s| s.effective_net_down(include_virtual))
-                .collect();
-            let up_labels: Vec<String> = series
-                .iter()
-                .map(|s| {
-                    format!(
-                        "{} · 上传 {}",
-                        age_of(s),
-                        format_speed(Some(s.effective_net_up(include_virtual)))
-                    )
-                })
-                .collect();
-            let down_labels: Vec<String> = series
-                .iter()
-                .map(|s| {
-                    format!(
-                        "{} · 下载 {}",
-                        age_of(s),
-                        format_speed(Some(s.effective_net_down(include_virtual)))
-                    )
-                })
-                .collect();
+            let mut up_vals = Vec::with_capacity(timed.slots.len());
+            let mut down_vals = Vec::with_capacity(timed.slots.len());
+            let mut up_peaks = Vec::with_capacity(timed.slots.len());
+            let mut down_peaks = Vec::with_capacity(timed.slots.len());
+            let mut up_labels = Vec::with_capacity(timed.slots.len());
+            let mut down_labels = Vec::with_capacity(timed.slots.len());
+            let mut up_peak: Option<f64> = None;
+            let mut down_peak: Option<f64> = None;
+            for slot in &timed.slots {
+                if let Some(p) = slot {
+                    let (u_avg, u_max) = p.net_up(include_virtual);
+                    let (d_avg, d_max) = p.net_down(include_virtual);
+                    up_vals.push(u_avg);
+                    down_vals.push(d_avg);
+                    up_peaks.push(u_max);
+                    down_peaks.push(d_max);
+                    if u_max.is_finite() && u_max >= 0.0 {
+                        up_peak = Some(up_peak.map_or(u_max, |m| m.max(u_max)));
+                    }
+                    if d_max.is_finite() && d_max >= 0.0 {
+                        down_peak = Some(down_peak.map_or(d_max, |m| m.max(d_max)));
+                    }
+                    let ts_lbl = time_of(p);
+                    let u_pk_note = if query.is_aggregated && u_max > u_avg * 1.2 + 1024.0 {
+                        format!(" (峰 {})", format_speed(Some(u_max)))
+                    } else {
+                        String::new()
+                    };
+                    let d_pk_note = if query.is_aggregated && d_max > d_avg * 1.2 + 1024.0 {
+                        format!(" (峰 {})", format_speed(Some(d_max)))
+                    } else {
+                        String::new()
+                    };
+                    up_labels.push(format!("{ts_lbl} · 上传 {}{u_pk_note}", format_speed(Some(u_avg))));
+                    down_labels.push(format!("{ts_lbl} · 下载 {}{d_pk_note}", format_speed(Some(d_avg))));
+                } else {
+                    up_vals.push(f64::NAN);
+                    down_vals.push(f64::NAN);
+                    up_peaks.push(f64::NAN);
+                    down_peaks.push(f64::NAN);
+                    up_labels.push(String::new());
+                    down_labels.push(String::new());
+                }
+            }
 
-            let card1_h = 180.0;
+            let card1_h = network::TREND_HEIGHT;
             draw_dual_lane_card(
                 gfx,
                 family,
@@ -4073,15 +5184,22 @@ fn draw_monitor_detail(
                     bottom: y + card1_h,
                 },
                 "上传",
-                &format_speed(Some(snap.effective_net_up(include_virtual))),
+                snap.effective_net_up(include_virtual),
                 &up_vals,
+                up_peak,
+                query.is_aggregated.then_some(up_peaks.as_slice()),
                 &up_labels,
                 hex_color(pal.chart_pink),
                 "下载",
-                &format_speed(Some(snap.effective_net_down(include_virtual))),
+                snap.effective_net_down(include_virtual),
                 &down_vals,
+                down_peak,
+                query.is_aggregated.then_some(down_peaks.as_slice()),
                 &down_labels,
                 hex_color(pal.chart_blue),
+                &timed.times,
+                &timed.gaps,
+                &axis_start_text,
                 charts,
             );
             for id in ["interfaces", "quality"] {
@@ -4090,10 +5208,11 @@ fn draw_monitor_detail(
                 }
             }
             if let Some(y) = layout.top("totals", y) {
-                // Card 3: Session Totals (uses same hardware-priority rule as live rates)
+                // Match the upload/download order and colors of the two trend lanes.
                 let (recv, sent) = snap.effective_net_totals(include_virtual);
                 let half = (cw - CARD_PAD * 2.0 - 12.0) * 0.5;
-                let tot_h = 44.0;
+                let compact = half < 124.0 * gfx.ui_font_scale;
+                let tot_h = network::TOTALS_HEIGHT;
                 draw_card(
                     gfx,
                     pal,
@@ -4107,23 +5226,23 @@ fn draw_monitor_detail(
                 draw_stat_dot(
                     gfx,
                     family,
-                    "已接收",
-                    &format_bytes(recv, false),
+                    if compact { "上传" } else { "累计上传" },
+                    &format_bytes(sent, compact),
                     x + CARD_PAD,
-                    y + 12.0,
+                    y + (tot_h - 20.0) * 0.5,
                     half,
-                    hex_color(pal.chart_blue),
+                    hex_color(pal.chart_pink),
                     pal,
                 );
                 draw_stat_dot(
                     gfx,
                     family,
-                    "已发送",
-                    &format_bytes(sent, false),
+                    if compact { "下载" } else { "累计下载" },
+                    &format_bytes(recv, compact),
                     x + CARD_PAD + half + 12.0,
-                    y + 12.0,
+                    y + (tot_h - 20.0) * 0.5,
                     half,
-                    hex_color(pal.chart_pink),
+                    hex_color(pal.chart_blue),
                     pal,
                 );
             }
@@ -4157,8 +5276,8 @@ fn draw_process_table_card(
         },
     );
     let (head, col_lbl) = match mode {
-        1 => ("内存占用排行", "工作集"),
-        2 => ("进程 I/O 排行", "读 / 写"),
+        1 => ("内存占用排行", "内存"),
+        2 => ("磁盘读写排行", "读 / 写"),
         _ => ("CPU 占用排行", "CPU"),
     };
     draw_card_header(
@@ -4175,7 +5294,7 @@ fn draw_process_table_card(
         draw_label(
             gfx,
             family,
-            "正在统计进程占用…",
+            "正在统计程序占用…",
             12.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -4190,17 +5309,12 @@ fn draw_process_table_card(
         return;
     }
     for (i, app) in monitor.ranked_apps.iter().take(count).enumerate() {
-        let ry = y + 34.0 + i as f32 * 24.0;
-        hits.push(PopupHit {
-            rect: D2D_RECT_F { left: x + 6.0, top: ry - 2.0, right: x + cw - 6.0, bottom: ry + 22.0 },
-            action: PopupAction::Process(app.pid, app.created, app.name.clone()),
-        });
-        let icon_rect = D2D_RECT_F {
-            left: x + CARD_PAD,
-            top: ry + 3.0,
-            right: x + CARD_PAD + 14.0,
-            bottom: ry + 17.0,
-        };
+        let top = y + 34.0 + i as f32 * PROCESS_ROW_H;
+        let rect = D2D_RECT_F { left: x + 6.0, top, right: x + cw - 6.0, bottom: top + 30.0 };
+        let inner = popup_action_row(gfx, pal, rect, Icon::ChevronRight,
+            PopupAction::Process(app.pid, app.created, app.name.clone()), hits);
+        let ry = top + 5.0;
+        let icon_rect = D2D_RECT_F { top: ry + 3.0, bottom: ry + 17.0, right: inner.left + 14.0, ..inner };
         if let Some(ref bgra) = app.icon_bgra {
             gfx.draw_bgra_icon(bgra, 16, 16, icon_rect);
         } else {
@@ -4211,6 +5325,7 @@ fn draw_process_table_card(
             1 => format_bytes(app.memory_bytes as f64, false),
             2 => {
                 let fmt_io = |bps: Option<f64>| match bps {
+                    Some(v) if v >= 512.0 && cw < 245.0 * gfx.ui_font_scale => format!("{}/s", format_bytes(v, true)),
                     Some(v) if v >= 512.0 => format_speed(Some(v)),
                     _ => "—".into(),
                 };
@@ -4223,9 +5338,9 @@ fn draw_process_table_card(
             family,
             &app.name,
             &val,
-            x + CARD_PAD + 20.0,
+            inner.left + 20.0,
             ry,
-            cw - CARD_PAD * 2.0 - 32.0,
+            inner.right - inner.left - 20.0,
             hex_color(pal.ink),
             hex_color(pal.ink),
             true,
@@ -4346,11 +5461,11 @@ fn draw_load_reading(gfx: &Graphics, family: Option<&str>, pal: &Palette, left: 
     draw_label_tabular(gfx, family, &format_percent(load), 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING, D2D_RECT_F { left, right, top: y + 6.0, bottom: y + 38.0 },
         hex_color(pal.ink));
-    let end = temperature.map_or(right, |t| right + 4.0 + draw_temp_pill(gfx, family, pal, right + 4.0, y + 12.0, t, prefix));
+    let end = temperature.map_or(right, |t| right + 4.0 + draw_temperature(gfx, family, pal, right + 4.0, y + 12.0, t, prefix));
     end + 8.0
 }
 
-fn draw_temp_pill(
+fn draw_temperature(
     gfx: &Graphics,
     family: Option<&str>,
     pal: &Palette,
@@ -4367,7 +5482,7 @@ fn draw_temp_pill(
         pal.muted
     };
     let label = format!("{prefix}{temp_c:.0}°C");
-    let w = (measure_ui_text(gfx, family, &label, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 12.0)
+    let w = (measure_ui_text(gfx, family, &label, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 4.0)
         .clamp(42.0, 104.0);
     let rect = D2D_RECT_F {
         left: x,
@@ -4375,13 +5490,6 @@ fn draw_temp_pill(
         right: x + w,
         bottom: y + 20.0,
     };
-    let shape = round_rect(rect, 6.0);
-    if let Ok(bg) = gfx.brush(hex_color(pal.tile)) {
-        unsafe { gfx.dc_target.FillRoundedRectangle(&shape, &bg); }
-    }
-    if let Ok(bd) = gfx.brush(hex_color(pal.card_border)) {
-        unsafe { gfx.dc_target.DrawRoundedRectangle(&shape, &bd, 1.0, None); }
-    }
     draw_label_tabular(
         gfx,
         family,
@@ -4411,8 +5519,14 @@ fn draw_card_header(
     }
     let mut left_w = w;
     if !meta.is_empty() {
-        let rw = (measure_ui_text(gfx, family, meta, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 4.0)
-            .min(w * 0.65);
+        // Tabular digits can be wider than the measured text. Use the space after short titles.
+        let title_w = measure_ui_text(gfx, family, title, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 4.0;
+        let rw = if title_w + 8.0 <= w * 0.35 {
+            w * 0.65
+        } else {
+            (measure_ui_text(gfx, family, meta, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 4.0)
+                .min(w * 0.65)
+        };
         let right_rect = D2D_RECT_F {
             left: (x + w - rw).max(x),
             top: y,
@@ -4448,93 +5562,22 @@ fn draw_card_header(
     );
 }
 
-fn popup_button_face(gfx: &Graphics, rect: D2D_RECT_F, bg: &str, edge: &str) {
-    let shape = round_rect(rect, if crate::theme::system_high_contrast() { 0.0 } else { 6.0 });
-    if let Ok(brush) = gfx.brush(hex_color(bg)) {
-        unsafe { gfx.dc_target.FillRoundedRectangle(&shape, &brush); }
-    }
-    if let Ok(outline) = gfx.brush(hex_color(edge)) {
-        unsafe { gfx.dc_target.DrawRoundedRectangle(&shape, &outline, 1.0, None); }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn popup_button(gfx: &Graphics, family: Option<&str>, pal: &Palette, text: &str,
     rect: D2D_RECT_F, action: PopupAction, selected: bool, hits: &mut Vec<PopupHit>) {
     if rect.right <= rect.left || rect.bottom <= rect.top { return; }
-    let danger = matches!(action, PopupAction::RemoveBattery(_));
-    let (bg, fg) = if selected { selected_colors(pal) }
-        else { (pal.card, if danger { pal.danger } else { pal.ink }) };
-    let border = if selected || danger || crate::theme::system_high_contrast() { fg } else { pal.input_border };
-    popup_button_face(gfx, rect, bg, border);
-    draw_label(
-        gfx,
-        family,
-        text,
-        12.0,
-        if selected { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        D2D_RECT_F { left: rect.left + 4.0, right: rect.right - 4.0, ..rect },
-        hex_color(fg),
-    );
-    hits.push(PopupHit { rect, action });
-}
-
-fn popup_icon_button(
-    gfx: &Graphics,
-    pal: &Palette,
-    icon: Icon,
-    rect: D2D_RECT_F,
-    action: PopupAction,
-    hits: &mut Vec<PopupHit>,
-) {
-    if rect.right <= rect.left || rect.bottom <= rect.top {
-        return;
-    }
-    let edge = if crate::theme::system_high_contrast() { pal.ink } else { pal.input_border };
-    popup_button_face(gfx, rect, pal.card, edge);
-    draw_vector_icon(gfx, icon, 12.5, rect, hex_color(pal.ink));
-    hits.push(PopupHit { rect, action });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn popup_link_button(
-    gfx: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    text: &str,
-    icon: Icon,
-    rect: D2D_RECT_F,
-    action: PopupAction,
-    hits: &mut Vec<PopupHit>,
-) {
-    if rect.right <= rect.left || rect.bottom <= rect.top {
-        return;
-    }
-    let edge = if crate::theme::system_high_contrast() { pal.ink } else { pal.input_border };
-    popup_button_face(gfx, rect, pal.card, edge);
-    let label_w = measure_ui_text(gfx, family, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, rect.bottom - rect.top);
-    let icon_sz = 11.5;
-    let gap = 5.0;
-    let group_w = (label_w + gap + icon_sz).min((rect.right - rect.left - 10.0).max(12.0));
-    let start_x = ((rect.left + rect.right - group_w) * 0.5).max(rect.left + 6.0);
-    let text_right = (start_x + label_w + 1.0).min(rect.right - icon_sz - 6.0);
-    draw_label(
-        gfx,
-        family,
-        text,
-        12.0,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: start_x, right: text_right, ..rect },
-        hex_color(pal.accent),
-    );
-    let icon_rect = D2D_RECT_F {
-        left: text_right + gap - 1.0,
-        right: (text_right + gap - 1.0 + icon_sz).min(rect.right - 4.0),
-        ..rect
+    let style = match action {
+        PopupAction::RemoveBattery(_) => ButtonStyle::Danger,
+        PopupAction::OpenUrl(_) | PopupAction::OpenVolume(_) => ButtonStyle::Link,
+        _ => ButtonStyle::choice(selected),
     };
-    draw_vector_icon(gfx, icon, icon_sz, icon_rect, hex_color(pal.accent));
+    button::text(gfx, family, pal, rect, text, style);
+    hits.push(PopupHit { rect, action });
+}
+
+fn popup_icon_button(gfx: &Graphics, pal: &Palette, icon: Icon, rect: D2D_RECT_F,
+    action: PopupAction, hits: &mut Vec<PopupHit>) {
+    button::icon(gfx, pal, rect, icon, ButtonStyle::Normal);
     hits.push(PopupHit { rect, action });
 }
 
@@ -4544,6 +5587,19 @@ fn popup_action_row(gfx: &Graphics, pal: &Palette, rect: D2D_RECT_F, icon: Icon,
     draw_vector_icon(gfx, icon, 13.0, glyph, hex_color(pal.muted));
     hits.push(PopupHit { rect, action });
     D2D_RECT_F { left: rect.left + 6.0, right: rect.right - 24.0, ..rect }
+}
+
+fn draw_model_name(gfx: &Graphics, family: Option<&str>, pal: &Palette, model: &str,
+    rect: D2D_RECT_F, hits: &mut Vec<PopupHit>) {
+    let label = if matches!(model, "" | "CPU" | "显卡") {
+        D2D_RECT_F { left: rect.left + 6.0, ..rect }
+    } else {
+        let width = measure_ui_text(gfx, family, model, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, button::HEIGHT);
+        let hit = D2D_RECT_F { right: rect.right.min(rect.left + width + 30.0), ..rect };
+        popup_action_row(gfx, pal, hit, Icon::Copy, PopupAction::Copy(model.to_owned()), hits)
+    };
+    draw_label(gfx, family, model, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING, label, hex_color(pal.ink));
 }
 
 fn draw_card(gfx: &Graphics, pal: &Palette, rect: D2D_RECT_F) {
@@ -4579,6 +5635,7 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
+#[cfg(test)]
 fn gpu_readings(snap: &Snapshot, luid: Option<&str>) -> (Option<f64>, Option<f64>) {
     match luid {
         Some(id) => snap.gpus.iter().find(|g| g.luid == id)
@@ -4881,7 +5938,7 @@ fn draw_stat_swatch(
     );
 }
 
-/// Two independently focusable trends use their own ranges and show the measured peaks.
+/// Two independently focusable trends use their own sqrt-scaled ranges and show the measured peaks.
 #[allow(clippy::too_many_arguments)]
 fn draw_dual_lane_card(
     gfx: &Graphics,
@@ -4889,23 +5946,30 @@ fn draw_dual_lane_card(
     pal: &Palette,
     rect: D2D_RECT_F,
     top_name: &str,
-    top_cur: &str,
+    top_cur: f64,
     top_vals: &[f64],
+    top_peak: Option<f64>,
+    top_peak_line: Option<&[f64]>,
     top_labels: &[String],
     top_color: D2D1_COLOR_F,
     bot_name: &str,
-    bot_cur: &str,
+    bot_cur: f64,
     bot_vals: &[f64],
+    bot_peak: Option<f64>,
+    bot_peak_line: Option<&[f64]>,
     bot_labels: &[String],
     bot_color: D2D1_COLOR_F,
+    times: &[f32],
+    gaps: &[(f32, f32)],
+    axis_start: &str,
     charts: &mut ChartInput<'_>,
 ) {
     draw_card(gfx, pal, rect);
     let x = rect.left + CARD_PAD;
     let w = rect.right - rect.left - CARD_PAD * 2.0;
 
-    // Lane 1 (Top: Download / Read)
-    let top_peak = observed_peak(top_vals.iter().copied());
+    // Lane 1 (Top: Upload)
+    let top_peak = top_peak.or_else(|| observed_peak(top_vals.iter().copied()));
     draw_lane_header(
         gfx,
         family,
@@ -4914,17 +5978,17 @@ fn draw_dual_lane_card(
         rect.top + 10.0,
         w,
         top_name,
-        top_cur,
-        &format!("峰值 {}", format_speed(top_peak)),
+        Some(top_cur),
+        top_peak,
         top_color,
     );
     let top_chart = D2D_RECT_F {
         left: x,
         top: rect.top + 34.0,
         right: x + w,
-        bottom: rect.top + 82.0,
+        bottom: (rect.top + rect.bottom) * 0.5 - 14.0,
     };
-    draw_trend(
+    draw_timed_trend_styled(
         gfx,
         family,
         pal,
@@ -4937,31 +6001,36 @@ fn draw_dual_lane_card(
         top_color,
         top_labels,
         charts,
+        TrendStyle {
+            times,
+            gaps,
+            peak_upper: top_peak_line,
+            fill_area: true,
+            mid_guide: true,
+        },
     );
 
-    // The upper chart baseline already separates the two lanes.
-
-    // Lane 2 (Bottom: Upload / Write)
-    let bot_peak = observed_peak(bot_vals.iter().copied());
+    // Lane 2 (Bottom: Download)
+    let bot_peak = bot_peak.or_else(|| observed_peak(bot_vals.iter().copied()));
     draw_lane_header(
         gfx,
         family,
         pal,
         x,
-        rect.top + 96.0,
+        top_chart.bottom + 14.0,
         w,
         bot_name,
-        bot_cur,
-        &format!("峰值 {}", format_speed(bot_peak)),
+        Some(bot_cur),
+        bot_peak,
         bot_color,
     );
     let bot_chart = D2D_RECT_F {
         left: x,
-        top: rect.top + 120.0,
+        top: top_chart.bottom + 38.0,
         right: x + w,
-        bottom: rect.bottom - 12.0,
+        bottom: rect.bottom - 24.0,
     };
-    draw_trend(
+    draw_timed_trend_styled(
         gfx,
         family,
         pal,
@@ -4974,7 +6043,15 @@ fn draw_dual_lane_card(
         bot_color,
         bot_labels,
         charts,
+        TrendStyle {
+            times,
+            gaps,
+            peak_upper: bot_peak_line,
+            fill_area: true,
+            mid_guide: true,
+        },
     );
+    draw_time_axis_pair(gfx, family, pal, x, x + w, bot_chart.bottom + 2.0, axis_start);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4986,8 +6063,8 @@ fn draw_lane_header(
     y: f32,
     w: f32,
     name: &str,
-    live_val: &str,
-    peak_txt: &str,
+    current: Option<f64>,
+    peak: Option<f64>,
     color: D2D1_COLOR_F,
 ) {
     let rad = 3.5;
@@ -5010,10 +6087,16 @@ fn draw_lane_header(
     let name_left = x + 12.0;
     let name_w = (measure_ui_text(gfx, family, name, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 2.0)
         .min(w * 0.25);
-    let peak_w = (measure_ui_text(gfx, family, peak_txt, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 4.0)
+    // Reserve the live value and its unit before allocating the peak column.
+    let compact = w < 205.0 * gfx.ui_font_scale;
+    let speed = if compact { format_speed_compact } else { format_speed };
+    let live_val = speed(current);
+    let peak_txt = if compact { format!("峰 {}", speed(peak)) } else { format!("峰值 {}", speed(peak)) };
+    let peak_w = (measure_ui_text(gfx, family, &peak_txt, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 4.0)
         .min(w * 0.44);
-    let val_left = name_left + name_w + 8.0;
-    let peak_left = (x + w - peak_w).max(val_left + 44.0);
+    let val_left = name_left + name_w + if compact { 4.0 } else { 8.0 };
+    let live_w = measure_ui_text(gfx, family, &live_val, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0);
+    let peak_left = (x + w - peak_w).max(val_left + live_w + 9.0).min(x + w);
     draw_label(
         gfx,
         family,
@@ -5032,7 +6115,7 @@ fn draw_lane_header(
     draw_label_tabular(
         gfx,
         family,
-        live_val,
+        &live_val,
         13.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -5047,7 +6130,7 @@ fn draw_lane_header(
     draw_label_tabular(
         gfx,
         family,
-        peak_txt,
+        &peak_txt,
         11.5,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -5133,6 +6216,138 @@ pub(super) fn draw_trend_polyline(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrendStyle<'a> {
+    pub times: &'a [f32],
+    pub gaps: &'a [(f32, f32)],
+    pub peak_upper: Option<&'a [f64]>,
+    pub fill_area: bool,
+    pub mid_guide: bool,
+}
+
+pub(super) struct TimedSlots<'a> {
+    pub slots: Vec<Option<&'a HistoryPoint>>,
+    pub times: Vec<f32>,
+    pub gaps: Vec<(f32, f32)>,
+}
+
+pub(super) fn build_timed_slots<'a>(
+    points: &'a [HistoryPoint],
+    now_ms: i64,
+    window_secs: u64,
+    gap_ms: i64,
+) -> TimedSlots<'a> {
+    let window_ms = (window_secs.max(1) as f32) * 1000.0;
+    let mut slots = Vec::with_capacity(points.len());
+    let mut times = Vec::with_capacity(points.len());
+    let mut gaps = Vec::new();
+    let mut prev: Option<(i64, f32)> = None;
+    for pt in points {
+        let t = (1.0 - (now_ms - pt.ts) as f32 / window_ms).clamp(0.0, 1.0);
+        if let Some((prev_ts, prev_t)) = prev {
+            if pt.ts - prev_ts > gap_ms {
+                slots.push(None);
+                times.push(((prev_t + t) * 0.5).clamp(0.0, 1.0));
+                if t > prev_t {
+                    gaps.push((prev_t, t));
+                }
+            }
+        }
+        slots.push(Some(pt));
+        times.push(t);
+        prev = Some((pt.ts, t));
+    }
+    TimedSlots { slots, times, gaps }
+}
+
+pub(super) fn format_axis_start(query: &SeriesQuery) -> String {
+    if !query.is_partial {
+        return history_period_spec(query.target_window_secs)
+            .axis_start
+            .to_string();
+    }
+    let secs = query.effective_window_secs;
+    if secs <= 45 {
+        "-30 秒 · 积累中".into()
+    } else if secs < 90 {
+        "-1 分钟 · 积累中".into()
+    } else {
+        format!("-{} 分钟 · 积累中", (secs + 30) / 60)
+    }
+}
+
+pub(super) fn format_sample_time(now_ms: i64, ts_ms: i64, window_secs: u64) -> String {
+    use chrono::{Local, TimeZone};
+    let age_secs = ((now_ms - ts_ms).max(0)) / 1000;
+    if age_secs < 2 {
+        return "现在".into();
+    }
+    if age_secs < 60 {
+        return format!("{age_secs}秒前");
+    }
+    if let (Some(dt), Some(now_dt)) = (
+        Local.timestamp_millis_opt(ts_ms).single(),
+        Local.timestamp_millis_opt(now_ms).single(),
+    ) {
+        if dt.date_naive() == now_dt.date_naive() {
+            if window_secs <= 300 {
+                return dt.format("%H:%M:%S").to_string();
+            }
+            return dt.format("%H:%M").to_string();
+        }
+        if now_dt.date_naive().pred_opt() == Some(dt.date_naive()) {
+            return format!("昨天 {}", dt.format("%H:%M"));
+        }
+        return dt.format("%m-%d %H:%M").to_string();
+    }
+    let mins = age_secs / 60;
+    if mins < 60 {
+        format!("{mins}分钟前")
+    } else {
+        format!("{}小时前", mins / 60)
+    }
+}
+
+pub(super) fn draw_time_axis_pair(
+    gfx: &Graphics,
+    family: Option<&str>,
+    pal: &Palette,
+    left: f32,
+    right: f32,
+    top: f32,
+    start_label: &str,
+) {
+    if right - left < 60.0 {
+        return;
+    }
+    let rect = D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom: top + 14.0,
+    };
+    draw_label_tabular(
+        gfx,
+        family,
+        start_label,
+        10.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        rect,
+        hex_color(pal.muted),
+    );
+    draw_label_tabular(
+        gfx,
+        family,
+        "现在",
+        10.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        rect,
+        hex_color(pal.muted),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_percent_trend(
     gfx: &Graphics,
@@ -5147,15 +6362,22 @@ fn draw_percent_trend(
     second_color: D2D1_COLOR_F,
     hover_labels: &[String],
     charts: &mut ChartInput<'_>,
+    style: TrendStyle<'_>,
+    axis_start: Option<&str>,
 ) {
+    let x_axis_h = if axis_start.is_some() { 15.0 } else { 0.0 };
+    let plot_outer = D2D_RECT_F {
+        bottom: (rect.bottom - x_axis_h).max(rect.top + 8.0),
+        ..rect
+    };
     let has_data = observed_peak(first.iter().copied()).is_some()
         || second.is_some_and(|s| observed_peak(s.iter().copied()).is_some());
     if !has_data {
-        draw_trend(
+        draw_timed_trend_styled(
             gfx,
             family,
             pal,
-            rect,
+            plot_outer,
             first,
             second,
             min_val,
@@ -5164,7 +6386,19 @@ fn draw_percent_trend(
             second_color,
             hover_labels,
             charts,
+            style,
         );
+        if let Some(start_label) = axis_start {
+            draw_time_axis_pair(
+                gfx,
+                family,
+                pal,
+                plot_outer.left,
+                plot_outer.right,
+                plot_outer.bottom + 1.0,
+                start_label,
+            );
+        }
         return;
     }
 
@@ -5178,14 +6412,14 @@ fn draw_percent_trend(
         .ceil()
         + 2.0;
     let axis_gap = 6.0;
-    let show_axis = rect.right - rect.left >= axis_w + axis_gap + 40.0;
+    let show_axis = plot_outer.right - plot_outer.left >= axis_w + axis_gap + 40.0;
     let chart_rect = if show_axis {
         D2D_RECT_F {
-            right: rect.right - axis_w - axis_gap,
-            ..rect
+            right: plot_outer.right - axis_w - axis_gap,
+            ..plot_outer
         }
     } else {
-        rect
+        plot_outer
     };
 
     if show_axis {
@@ -5203,7 +6437,7 @@ fn draw_percent_trend(
         }
     }
 
-    draw_trend(
+    draw_timed_trend_styled(
         gfx,
         family,
         pal,
@@ -5216,12 +6450,25 @@ fn draw_percent_trend(
         second_color,
         hover_labels,
         charts,
+        style,
     );
+
+    if let Some(start_label) = axis_start {
+        draw_time_axis_pair(
+            gfx,
+            family,
+            pal,
+            chart_rect.left,
+            chart_rect.right,
+            chart_rect.bottom + 1.0,
+            start_label,
+        );
+    }
 
     if show_axis {
         let (plot_top, plot_bottom) = (chart_rect.top + 1.0, chart_rect.bottom - 1.0);
         let axis_left = chart_rect.right + axis_gap;
-        let axis_right = rect.right;
+        let axis_right = plot_outer.right;
         let top_rect = D2D_RECT_F {
             left: axis_left,
             top: plot_top - 2.0,
@@ -5272,18 +6519,211 @@ fn draw_trend(
     second: Option<&[f64]>, min_val: f64, max_val: f64, first_color: D2D1_COLOR_F,
     second_color: D2D1_COLOR_F, hover_labels: &[String], charts: &mut ChartInput<'_>,
 ) {
-    draw_timed_trend(gfx, family, pal, rect, first, second, min_val, max_val, first_color,
-        second_color, hover_labels, charts, &[]);
+    draw_timed_trend_styled(
+        gfx,
+        family,
+        pal,
+        rect,
+        first,
+        second,
+        min_val,
+        max_val,
+        first_color,
+        second_color,
+        hover_labels,
+        charts,
+        TrendStyle::default(),
+    );
+}
+
+fn draw_area_fill(
+    gfx: &Graphics,
+    points: &[Option<D2D_POINT_2F>],
+    top: f32,
+    bottom: f32,
+    color: D2D1_COLOR_F,
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: D2D1_COLOR_F { a: 0.16, ..color },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F { a: 0.01, ..color },
+        },
+    ];
+    let Ok(collection) = (unsafe {
+        gfx.dc_target
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+    }) else {
+        return;
+    };
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: 0.0, y: top },
+        endPoint: D2D_POINT_2F { x: 0.0, y: bottom },
+    };
+    let Ok(brush) = (unsafe { gfx.dc_target.CreateLinearGradientBrush(&props, None, &collection) }) else {
+        return;
+    };
+
+    let mut i = 0;
+    while i < points.len() {
+        let Some(first) = points[i] else {
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while end < points.len() && points[end].is_some() {
+            end += 1;
+        }
+        if end - i >= 2 {
+            let last = points[end - 1].unwrap();
+            if let Ok(geo) = unsafe { gfx.d2d.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(D2D_POINT_2F { x: first.x, y: bottom }, D2D1_FIGURE_BEGIN_FILLED);
+                        for p in points[i..end].iter().flatten() {
+                            sink.AddLine(*p);
+                        }
+                        sink.AddLine(D2D_POINT_2F { x: last.x, y: bottom });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            gfx.dc_target.FillGeometry(&geo, &brush, None);
+                        }
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+}
+
+fn draw_peak_envelope(
+    gfx: &Graphics,
+    lower_pts: &[Option<D2D_POINT_2F>],
+    upper_pts: &[Option<D2D_POINT_2F>],
+    color: D2D1_COLOR_F,
+) {
+    let Ok(fill) = gfx.brush(D2D1_COLOR_F { a: 0.14, ..color }) else { return };
+    let Ok(ridge) = gfx.brush(D2D1_COLOR_F { a: 0.36, ..color }) else { return };
+    let n = lower_pts.len().min(upper_pts.len());
+    let mut i = 0;
+    while i < n {
+        let (Some(lo0), Some(hi0)) = (lower_pts[i], upper_pts[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while end < n && lower_pts[end].is_some() && upper_pts[end].is_some() {
+            end += 1;
+        }
+        if end - i == 1 {
+            if hi0.y < lo0.y - 0.5 {
+                unsafe {
+                    gfx.dc_target.DrawLine(lo0, hi0, &ridge, 1.5, Some(&gfx.round_stroke));
+                }
+            }
+        } else {
+            if let Ok(geo) = unsafe { gfx.d2d.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(hi0, D2D1_FIGURE_BEGIN_FILLED);
+                        for k in (i + 1)..end {
+                            sink.AddLine(upper_pts[k].unwrap());
+                        }
+                        for k in (i..end).rev() {
+                            sink.AddLine(lower_pts[k].unwrap());
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            gfx.dc_target.FillGeometry(&geo, &fill, None);
+                        }
+                    }
+                }
+            }
+            let slice = &upper_pts[i..end];
+            draw_trend_polyline(gfx, slice, D2D1_COLOR_F { a: 0.36, ..color }, 0.9, false);
+        }
+        i = end;
+    }
+}
+
+fn draw_gap_bands(
+    gfx: &Graphics,
+    pal: &Palette,
+    rect: D2D_RECT_F,
+    bottom: f32,
+    gaps: &[(f32, f32)],
+    high_contrast: bool,
+) {
+    let plot_w = (rect.right - rect.left).max(1.0);
+    for &(t0, t1) in gaps {
+        let x0 = rect.left + plot_w * t0.clamp(0.0, 1.0);
+        let x1 = rect.left + plot_w * t1.clamp(0.0, 1.0);
+        if x1 - x0 < 4.0 {
+            continue;
+        }
+        if high_contrast {
+            if let Ok(b) = gfx.brush(hex_color(pal.muted)) {
+                unsafe {
+                    gfx.dc_target.DrawLine(
+                        D2D_POINT_2F { x: x0, y: bottom },
+                        D2D_POINT_2F { x: x1, y: bottom },
+                        &b,
+                        1.5,
+                        Some(&gfx.dashed_stroke),
+                    );
+                }
+            }
+        } else {
+            if let Ok(b) = gfx.brush(hex_with_alpha(pal.track, 0.36)) {
+                unsafe {
+                    gfx.dc_target.FillRectangle(
+                        &D2D_RECT_F {
+                            left: x0,
+                            top: rect.top + 1.0,
+                            right: x1,
+                            bottom,
+                        },
+                        &b,
+                    );
+                }
+            }
+            if let Ok(edge) = gfx.brush(hex_with_alpha(pal.line, 0.7)) {
+                for &ex in &[x0, x1] {
+                    unsafe {
+                        gfx.dc_target.DrawLine(
+                            D2D_POINT_2F { x: ex, y: rect.top + 2.0 },
+                            D2D_POINT_2F { x: ex, y: bottom },
+                            &edge,
+                            0.75,
+                            Some(&gfx.dashed_stroke),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_timed_trend(
-    gfx: &Graphics, family: Option<&str>, pal: &Palette, rect: D2D_RECT_F, first: &[f64],
-    second: Option<&[f64]>, min_val: f64, max_val: f64, first_color: D2D1_COLOR_F,
-    second_color: D2D1_COLOR_F, hover_labels: &[String], charts: &mut ChartInput<'_>,
-    times: &[f32],
+fn draw_timed_trend_styled(
+    gfx: &Graphics,
+    family: Option<&str>,
+    pal: &Palette,
+    rect: D2D_RECT_F,
+    first: &[f64],
+    second: Option<&[f64]>,
+    min_val: f64,
+    max_val: f64,
+    first_color: D2D1_COLOR_F,
+    second_color: D2D1_COLOR_F,
+    hover_labels: &[String],
+    charts: &mut ChartInput<'_>,
+    style: TrendStyle<'_>,
 ) {
-    debug_assert!(times.is_empty() || times.len() == first.len());
+    debug_assert!(style.times.is_empty() || style.times.len() == first.len());
     if rect.right <= rect.left || rect.bottom <= rect.top { return; }
     if observed_peak(first.iter().copied()).is_none()
         && !second.is_some_and(|s| observed_peak(s.iter().copied()).is_some())
@@ -5293,7 +6733,7 @@ fn draw_timed_trend(
         return;
     }
     let positions: Vec<_> = (0..first.len()).map(|i| {
-        let t = if !times.is_empty() { times[i].clamp(0.0, 1.0) }
+        let t = if !style.times.is_empty() { style.times[i].clamp(0.0, 1.0) }
             else if first.len() > 1 { i as f32 / (first.len() - 1) as f32 }
             else { 0.5 };
         rect.left + (rect.right - rect.left) * t
@@ -5301,21 +6741,97 @@ fn draw_timed_trend(
     let first_color = checked_mark(first_color, pal.card, pal.ink);
     let second_color = checked_mark(second_color, pal.card, pal.muted);
     let (hover_x, keyboard) = charts.select(rect, positions.len());
-    let selected = keyboard.or_else(|| hover_x.and_then(|x| nearest_sample(&positions, x)));
+    let has_value = |i: usize| {
+        first.get(i).is_some_and(|v| v.is_finite())
+            || second.and_then(|s| s.get(i)).is_some_and(|v| v.is_finite())
+    };
+    let selected = keyboard.or_else(|| {
+        hover_x.and_then(|x| {
+            positions
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| has_value(i))
+                .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
+                .map(|(i, _)| i)
+        })
+    });
     let bottom = rect.bottom - 1.0;
+    let high_contrast = crate::theme::system_high_contrast();
+
+    if !style.gaps.is_empty() {
+        draw_gap_bands(gfx, pal, rect, bottom, style.gaps, high_contrast);
+    }
+    if style.mid_guide && !high_contrast && bottom - rect.top >= 32.0 {
+        let mid_y = (rect.top + 1.0 + bottom) * 0.5;
+        if let Ok(guide) = gfx.brush(hex_with_alpha(pal.line, 0.55)) {
+            unsafe {
+                gfx.dc_target.DrawLine(
+                    D2D_POINT_2F { x: rect.left, y: mid_y },
+                    D2D_POINT_2F { x: rect.right, y: mid_y },
+                    &guide,
+                    0.85,
+                    Some(&gfx.dashed_stroke),
+                );
+            }
+        }
+    }
     if let Ok(axis) = gfx.brush(hex_color(pal.line)) {
         unsafe {
             gfx.dc_target.DrawLine(D2D_POINT_2F { x: rect.left, y: bottom },
                 D2D_POINT_2F { x: rect.right, y: bottom }, &axis, 1.0, None);
         }
     }
-    let to_y = |v: f64| bottom - (bottom - rect.top - 1.0) * ((v - min_val) / (max_val - min_val).max(0.001)).clamp(0.0, 1.0) as f32;
-    let high_contrast = crate::theme::system_high_contrast();
+
+    let to_y = |v: f64| {
+        let norm = ((v - min_val) / (max_val - min_val).max(0.001)).clamp(0.0, 1.0);
+        bottom - (bottom - rect.top - 1.0) * norm as f32
+    };
+
+    let first_pts: Vec<Option<D2D_POINT_2F>> = first
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            (v.is_finite() && i < positions.len()).then(|| D2D_POINT_2F {
+                x: positions[i],
+                y: to_y(v),
+            })
+        })
+        .collect();
+
+    // Subtle gradient fill beneath the primary average series
+    if style.fill_area && !high_contrast {
+        draw_area_fill(gfx, &first_pts, rect.top + 1.0, bottom, first_color);
+    }
+
+    // Translucent peak envelope above the average series on aggregated long windows
+    if let Some(upper_vals) = style.peak_upper.filter(|_| !high_contrast) {
+        let lower_pts: Vec<Option<D2D_POINT_2F>> = (0..positions.len())
+            .map(|i| {
+                let a = first.get(i).copied().filter(|v| v.is_finite());
+                let b = second.and_then(|s| s.get(i).copied()).filter(|v| v.is_finite());
+                let base = match (a, b) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                };
+                base.map(|v| D2D_POINT_2F { x: positions[i], y: to_y(v) })
+            })
+            .collect();
+        let upper_pts: Vec<Option<D2D_POINT_2F>> = (0..positions.len())
+            .map(|i| {
+                let u = upper_vals.get(i).copied().filter(|v| v.is_finite())?;
+                let lo = first.get(i).copied().filter(|v| v.is_finite()).unwrap_or(u);
+                Some(D2D_POINT_2F { x: positions[i], y: to_y(u.max(lo)) })
+            })
+            .collect();
+        draw_peak_envelope(gfx, &lower_pts, &upper_pts, first_color);
+    }
+
     // Draw secondary series first (continuous solid PathGeometry in color schemes; continuous
     // dashed PathGeometry only in High Contrast where all series share one foreground ink),
     // then draw the primary series cleanly on top.
-    for (values, color, dashed) in [(second, second_color, high_contrast), (Some(first), first_color, false)] {
-        let Some(values) = values else { continue };
+    if let Some(values) = second {
         let pts: Vec<Option<D2D_POINT_2F>> = values
             .iter()
             .enumerate()
@@ -5326,8 +6842,10 @@ fn draw_timed_trend(
                 })
             })
             .collect();
-        draw_trend_polyline(gfx, &pts, color, 2.0, dashed);
+        draw_trend_polyline(gfx, &pts, second_color, 2.0, high_contrast);
     }
+    draw_trend_polyline(gfx, &first_pts, first_color, 2.0, false);
+
     if let Some(i) = selected {
         let y = first[i].is_finite().then(|| to_y(first[i]));
         draw_hover_crosshair(gfx, family, pal, rect, positions[i], y, first_color,
@@ -5335,11 +6853,17 @@ fn draw_timed_trend(
         if let Some(v) = second.and_then(|values| values.get(i)).filter(|v| v.is_finite()) {
             chart_dot(gfx, D2D_POINT_2F { x: positions[i], y: to_y(*v) }, 2.8, second_color);
         }
+        if let Some(pk) = style.peak_upper.and_then(|u| u.get(i)).copied().filter(|v| v.is_finite()) {
+            if !first[i].is_finite() || pk > first[i] + 0.5 {
+                chart_dot(
+                    gfx,
+                    D2D_POINT_2F { x: positions[i], y: to_y(pk) },
+                    2.4,
+                    D2D1_COLOR_F { a: 0.65, ..first_color },
+                );
+            }
+        }
     }
-}
-
-fn nearest_sample(xs: &[f32], x: f32) -> Option<usize> {
-    xs.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map(|(i, _)| i)
 }
 
 fn checked_mark(color: D2D1_COLOR_F, bg: &str, fallback: &str) -> D2D1_COLOR_F {

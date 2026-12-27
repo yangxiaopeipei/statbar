@@ -26,6 +26,70 @@ pub const MONITOR_KEYS: [&str; 5] = [
 pub const MONITOR_TABS: [&str; 5] = ["CPU", "内存", "GPU", "磁盘", "网络"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryPeriod {
+    pub secs: u64,
+    pub pill_label: &'static str,
+    pub short_label: &'static str,
+    pub axis_start: &'static str,
+    pub resolution_hint: &'static str,
+}
+
+pub const DEFAULT_HISTORY_SECS: u64 = 300;
+
+pub const HISTORY_PERIODS: [HistoryPeriod; 6] = [
+    HistoryPeriod {
+        secs: 30,
+        pill_label: "近 30 秒",
+        short_label: "30 秒",
+        axis_start: "-30 秒",
+        resolution_hint: "实时",
+    },
+    HistoryPeriod {
+        secs: 60,
+        pill_label: "近 1 分钟",
+        short_label: "1 分",
+        axis_start: "-1 分钟",
+        resolution_hint: "实时",
+    },
+    HistoryPeriod {
+        secs: 300,
+        pill_label: "近 5 分钟",
+        short_label: "5 分",
+        axis_start: "-5 分钟",
+        resolution_hint: "实时",
+    },
+    HistoryPeriod {
+        secs: 900,
+        pill_label: "近 15 分钟",
+        short_label: "15 分",
+        axis_start: "-15 分钟",
+        resolution_hint: "10秒均值",
+    },
+    HistoryPeriod {
+        secs: 1800,
+        pill_label: "近 30 分钟",
+        short_label: "30 分",
+        axis_start: "-30 分钟",
+        resolution_hint: "10秒均值",
+    },
+    HistoryPeriod {
+        secs: 3600,
+        pill_label: "近 1 小时",
+        short_label: "1 时",
+        axis_start: "-1 小时",
+        resolution_hint: "10秒均值",
+    },
+];
+
+pub fn history_period_spec(secs: u64) -> HistoryPeriod {
+    HISTORY_PERIODS
+        .iter()
+        .copied()
+        .find(|p| p.secs == secs)
+        .unwrap_or(HISTORY_PERIODS[2])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeterKind {
     Ring = 0,
     Column = 1,
@@ -912,10 +976,24 @@ impl Prefs {
     }
 
     pub fn period_seconds(&self, key: &str) -> u64 {
-        match self.history_seconds.get(key).copied() {
-            Some(30) => 30,
-            Some(300) => 300,
-            _ => 120,
+        let Some(raw) = self.history_seconds.get(key).copied() else {
+            return DEFAULT_HISTORY_SECS;
+        };
+        if raw <= 0 {
+            return DEFAULT_HISTORY_SECS;
+        }
+        let val = raw as u64;
+        if let Some(exact) = HISTORY_PERIODS.iter().find(|p| p.secs == val) {
+            return exact.secs;
+        }
+        // Smoothly migrate legacy presets (120 -> 300, 6h/24h -> 1h) or custom values.
+        match val {
+            1..=30 => 30,
+            31..=60 => 60,
+            61..=300 => 300,
+            301..=900 => 900,
+            901..=1800 => 1800,
+            _ => 3600,
         }
     }
 
@@ -1831,5 +1909,23 @@ mod tests {
         assert_eq!(prefs.style_for("system:CPU").text_mode, 0);
         prefs.set_meter_kind("system:CPU", MeterKind::Pie);
         assert_eq!(prefs.style_for("system:CPU").text_mode, 0);
+    }
+
+    #[test]
+    fn history_period_supports_short_to_1h_presets_and_migrates_legacy_values() {
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.period_seconds("system:CPU"), DEFAULT_HISTORY_SECS);
+        for spec in HISTORY_PERIODS {
+            prefs.history_seconds.insert("system:CPU".into(), spec.secs as i32);
+            assert_eq!(prefs.period_seconds("system:CPU"), spec.secs);
+        }
+        // Legacy 120s -> 300s, removed 6h/24h -> 3600s
+        prefs.history_seconds.insert("system:CPU".into(), 120);
+        assert_eq!(prefs.period_seconds("system:CPU"), 300);
+        prefs.history_seconds.insert("system:CPU".into(), 86400);
+        assert_eq!(prefs.period_seconds("system:CPU"), 3600);
+        // Invalid non-positive -> default
+        prefs.history_seconds.insert("system:CPU".into(), 0);
+        assert_eq!(prefs.period_seconds("system:CPU"), DEFAULT_HISTORY_SECS);
     }
 }

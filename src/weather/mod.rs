@@ -349,7 +349,7 @@ impl WeatherModule {
             self.search_seq = self.search_seq.wrapping_add(1);
             self.searching = false;
             self.search_results.clear();
-            self.search_status = Some("请输入至少两个字符。".into());
+            self.search_status = Some("请至少输入 2 个字。".into());
             return;
         }
         self.search_seq = self.search_seq.wrapping_add(1);
@@ -388,7 +388,7 @@ impl WeatherModule {
         match outcome {
             Ok(cities) => {
                 if cities.is_empty() {
-                    self.search_status = Some("没有匹配的城市，试试拼音或英文名。".into());
+                    self.search_status = Some("没找到对应城市，试试拼音或英文名。".into());
                 } else {
                     self.search_status = None;
                 }
@@ -396,7 +396,7 @@ impl WeatherModule {
             }
             Err(_) => {
                 self.search_results.clear();
-                self.search_status = Some("城市查询失败，请检查连接后重试。".into());
+                self.search_status = Some("搜索城市失败，请检查网络后重试。".into());
             }
         }
     }

@@ -117,8 +117,8 @@ pub fn run_shortcut(hwnd: HWND, action: PopupAction, point: POINT) -> Option<&'s
             };
             for (id, label) in [
                 (1, "打开文件位置"),
-                (2, "复制进程名称"),
-                (3, "复制 PID"),
+                (2, "复制程序名称"),
+                (3, "复制进程 ID"),
                 (4, "打开任务管理器"),
             ] {
                 let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(to_wide(label).as_ptr()));
@@ -134,7 +134,7 @@ pub fn run_shortcut(hwnd: HWND, action: PopupAction, point: POINT) -> Option<&'s
             );
             let _ = DestroyMenu(menu);
             match choice.0 {
-                1 => return (!reveal_process(pid, created)).then_some("进程已退出或无法访问"),
+                1 => return (!reveal_process(pid, created)).then_some("程序已关闭或无法访问"),
                 2 => return Some(copy(hwnd, &name)),
                 3 => return Some(copy(hwnd, &pid.to_string())),
                 4 => open_task_manager(),

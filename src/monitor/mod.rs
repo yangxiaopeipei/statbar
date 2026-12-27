@@ -1,13 +1,14 @@
 pub mod apps;
 pub mod disks;
+pub mod history;
 pub mod network;
 pub mod stats;
 
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
 
 use crate::theme::{BLUE, CORAL, GOLD, MINT, PURPLE};
 use apps::{AppEntry, AppSampler, RankMode};
+use history::{HistoryStore, SeriesQuery};
 use stats::{Snapshot, WindowsStats};
 
 pub const MONITOR_LABELS: [&str; 5] = ["CPU", "MEM", "GPU", "DISK", "NET"];
@@ -22,7 +23,8 @@ pub struct MonitorModule {
     pub active_disk: Option<String>,
     pub network: network::NetworkInfo,
     pub latest: Option<Snapshot>,
-    pub history: VecDeque<Snapshot>,
+    pub latest_ts_ms: Option<i64>,
+    pub history: HistoryStore,
 }
 
 impl MonitorModule {
@@ -36,8 +38,28 @@ impl MonitorModule {
             active_disk: None,
             network: Default::default(),
             latest: None,
-            history: VecDeque::with_capacity(320),
+            latest_ts_ms: None,
+            history: HistoryStore::new(),
         }
+    }
+
+    pub fn load_history_from(&mut self, dir: &Path) {
+        self.history.load_from(dir, history::now_unix_ms());
+    }
+
+    pub fn save_history_to(&mut self, dir: &Path) {
+        let _ = self.history.save_to(dir);
+    }
+
+    pub fn save_history_if_due(&mut self, dir: PathBuf) {
+        self.history.save_if_due_async(dir);
+    }
+
+    #[cfg(test)]
+    pub fn push_test_snapshot(&mut self, snap: Snapshot, ts_ms: i64) {
+        self.history.push_snapshot(&snap, ts_ms);
+        self.latest_ts_ms = Some(ts_ms);
+        self.latest = Some(snap);
     }
 
     /// Returns `true` when a delta-based process list (`CPU` / `DiskIo`) just took its
@@ -93,9 +115,6 @@ impl MonitorModule {
     pub fn sample(&mut self) {
         let next = self.reader.read();
         if let Some(prev) = &self.latest {
-            if next.at.saturating_duration_since(prev.at) > Duration::from_secs(15) {
-                self.history.clear();
-            }
             if let Some(selected) = prev.gpus.get(self.active_gpu) {
                 self.active_gpu = next.gpus.iter().position(|g| g.luid == selected.luid).unwrap_or(0);
             }
@@ -103,24 +122,18 @@ impl MonitorModule {
         if self.active_disk.as_ref().is_some_and(|id| !next.disks.iter().any(|d| &d.id == id)) {
             self.active_disk = None;
         }
-        let now = next.at;
+        let ts_ms = history::now_unix_ms();
         // A missing CPU baseline must not discard valid readings from independent collectors.
-        self.history.push_back(next.clone());
-        while let Some(front) = self.history.front() {
-            if now.saturating_duration_since(front.at) > Duration::from_secs(300) {
-                self.history.pop_front();
-            } else {
-                break;
-            }
-        }
+        self.history.push_snapshot(&next, ts_ms);
+        self.latest_ts_ms = Some(ts_ms);
         self.latest = Some(next);
     }
 
     pub fn clear_when_paused(&mut self) {
         if self.latest.is_some() { self.reader.pause_disks(); }
         self.active_disk = None;
-        self.history.clear();
         self.latest = None;
+        self.latest_ts_ms = None;
     }
 
     pub fn percent_for(&self, key: &str) -> Option<f64> {
@@ -149,15 +162,14 @@ impl MonitorModule {
         }
     }
 
-    pub fn series_within(&self, window_secs: u64) -> Vec<&Snapshot> {
-        let Some(latest) = &self.latest else {
-            return Vec::new();
-        };
-        let window = Duration::from_secs(window_secs);
-        self.history
-            .iter()
-            .filter(|s| latest.at.saturating_duration_since(s.at) <= window)
-            .collect()
+    pub fn series_for_window(&self, window_secs: u64, sample_interval_secs: u64) -> SeriesQuery {
+        let now_ms = self.latest_ts_ms.unwrap_or_else(history::now_unix_ms);
+        self.history.query(window_secs, now_ms, sample_interval_secs)
+    }
+
+    pub fn recorded_span_ms(&self) -> Option<i64> {
+        let now_ms = self.latest_ts_ms.unwrap_or_else(history::now_unix_ms);
+        self.history.recorded_span_ms(now_ms)
     }
 }
 
@@ -225,6 +237,7 @@ pub fn format_speed_compact(v: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn formats_percentages_and_bytes() {

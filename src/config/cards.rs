@@ -71,30 +71,30 @@ fn layout_key(key: &str) -> &str {
 pub fn popup_cards(key: &str) -> &'static [(&'static str, &'static str)] {
     match layout_key(key) {
         "system:CPU" => &[
-            ("trend", "实时负载与趋势"),
-            ("cores", "核心负载"),
+            ("trend", "实时占用与趋势"),
+            ("cores", "核心占用"),
             ("processes", "CPU 占用排行"),
             ("hardware", "处理器信息"),
         ],
         "system:MEM" => &[
-            ("memory", "物理内存"),
-            ("commit", "系统提交"),
+            ("memory", "内存使用"),
+            ("commit", "已提交内存"),
             ("processes", "内存占用排行"),
             ("trend", "内存趋势"),
         ],
         "system:GPU" => &[
-            ("trend", "实时负载与趋势"),
+            ("trend", "实时占用与趋势"),
             ("vram", "显存使用"),
             ("engines", "图形引擎"),
         ],
         "system:DISK" => &[
-            ("trend", "读写速率与趋势"),
-            ("disks", "物理磁盘"),
-            ("volumes", "本地卷"),
-            ("processes", "进程 I/O 排行"),
+            ("trend", "读写速度与趋势"),
+            ("disks", "物理硬盘"),
+            ("volumes", "磁盘分区"),
+            ("processes", "磁盘读写排行"),
         ],
         "system:NET" => &[
-            ("trend", "收发速率与趋势"),
+            ("trend", "网速与趋势"),
             ("totals", "累计流量"),
             ("quality", "网络诊断"),
             ("interfaces", "网卡与地址"),
