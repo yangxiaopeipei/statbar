@@ -85,7 +85,7 @@
 
 ### 配置与数据目录
 
-- 默认配置目录为 `%LOCALAPPDATA%\DockP\`，保存设置 `settings.json`、天气缓存 `weather.json`、性能趋势 `history.json` 和更新检查状态 `update.json`。可通过环境变量 `STATBAR_CONFIG_DIR` 指定独立配置目录。
+- 默认配置目录为 `%LOCALAPPDATA%\StatBar\`，保存设置 `settings.json`、天气缓存 `weather.json`、性能趋势 `history.json` 和更新检查状态 `update.json`。可通过环境变量 `STATBAR_CONFIG_DIR` 指定独立配置目录。自 v0.1.1 起，程序不再读取旧版的默认目录。
 - 若检测到告警参数、服务地址或弹窗卡片布局异常，StatBar 会保留可用设置并暂停不安全告警；首次保存修复值前会自动将原配置备份为 `settings.json.bak`（重名自动递增编号）。
 - 如需启用 **AI 用量** 模块，请在本地启动 Magpie 网关（`127.0.0.1:3425`）并登录所需订阅后，在 StatBar「AI 服务」中点击刷新。
 - 在「设置 → 网络 → 服务状态」中可分别开启 Google、GitHub、ChatGPT、Claude、Gemini、哔哩哔哩、百度、淘宝和京东。打开含「网络诊断」卡片的网络详情时检测一次，点击「刷新」可重测。

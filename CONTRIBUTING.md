@@ -34,7 +34,7 @@ cargo check --locked --all-targets
 ## 项目结构速览
 
 - `src/main.rs`：程序入口、消息循环、托盘与窗口生命周期协调。
-- `src/config.rs`、`src/config/`：配置模型、持久化、向后兼容迁移与安全备份。
+- `src/config.rs`、`src/config/`：配置模型、校验、持久化与安全备份。
 - `src/monitor/` 负责 CPU、内存、GPU、进程排行、物理磁盘和卷、网卡信息、服务响应时间及公网 IP 查询。
 - `src/weather/`：Open-Meteo 天气拉取、城市搜索与 Direct2D 矢量天气图标绘制。
 - `src/power/`：本机电池（WinRT）、蓝牙 BLE 外设与 2.4G/USB HID 接收器电量采集。

@@ -165,7 +165,7 @@ impl SettingsWindow {
             match sl.id {
                 SliderId::DefaultFont => prefs.font_size = old.font_size,
                 SliderId::UiFont => prefs.ui_font_size = old.ui_font_size,
-                SliderId::DefaultGap => (prefs.gap, prefs.spacing) = (old.gap, old.spacing),
+                SliderId::DefaultGap => prefs.gap = old.gap,
                 SliderId::WeatherIconSize => prefs.weather_icon_size = old.weather_icon_size,
                 SliderId::WeatherIconGap => prefs.weather_icon_gap = old.weather_icon_gap,
                 SliderId::ItemGap(_) => prefs.right_gaps = old.right_gaps,

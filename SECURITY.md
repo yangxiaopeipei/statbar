@@ -5,7 +5,7 @@
 **StatBar** 是一款本地优先（Local-First）的纯原生 Windows 任务栏监控工具，不包含广告、统计埋点或云同步：
 
 - **运行权限**：清单声明 `asInvoker`（`uiAccess="false"`），默认以普通用户权限运行，不申请管理员提权。
-- **本地存储**使用 `%LOCALAPPDATA%\DockP\`，可通过环境变量 `STATBAR_CONFIG_DIR` 指定独立目录。该目录保存设置 `settings.json`、天气缓存 `weather.json` 和更新检查状态 `update.json`。性能历史 `history.json` 包含带时间戳的 CPU、内存、GPU、磁盘和网速采样，以及 GPU 和磁盘标识。异常配置在首次写入修复值前会自动备份为 `settings.json.bak`。若原文件不可读或备份失败，不会覆盖原件。
+- **本地存储**使用 `%LOCALAPPDATA%\StatBar\`，可通过环境变量 `STATBAR_CONFIG_DIR` 指定独立目录。该目录保存设置 `settings.json`、天气缓存 `weather.json` 和更新检查状态 `update.json`。性能历史 `history.json` 包含带时间戳的 CPU、内存、GPU、磁盘和网速采样，以及 GPU 和磁盘标识。异常配置在首次写入修复值前会自动备份为 `settings.json.bak`。若原文件不可读或备份失败，不会覆盖原件。
 - **网络访问边界**：
   - **天气**：向 Open-Meteo（`api.open-meteo.com`、`geocoding-api.open-meteo.com`）请求城市地理编码与天气预报数据。
   - **公网 IP 查询**在打开网络详情且「网络诊断」卡片可见时执行一次，也可手动重新查询。直连出口绕过系统代理请求 `myip.ipip.net/json`，双栈或失败时回退至 `ddns.oray.com/checkip`。代理或 TUN 出口通过 `api-ipv4.ip.sb/geoip`、`api.ipify.org`、`api6.ipify.org` 查询。关闭详情或隐藏卡片后清除结果。

@@ -2180,13 +2180,13 @@ fn draw_taskbar_preview(
     hits: &mut Vec<HitRegion>,
 ) -> (f32, D2D_RECT_F, f32, f32) {
     let pad_y = 4.0;
-    let dock = D2D_RECT_F { left: x + 12.0, top: y + 36.0, right: x + w - 12.0, bottom: y + 36.0 + bar_h + pad_y * 2.0 };
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: dock.bottom + 12.0 });
-    let title_rect = D2D_RECT_F { top: y + 8.0, bottom: dock.top - 4.0, ..dock };
+    let preview_rect = D2D_RECT_F { left: x + 12.0, top: y + 36.0, right: x + w - 12.0, bottom: y + 36.0 + bar_h + pad_y * 2.0 };
+    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: preview_rect.bottom + 12.0 });
+    let title_rect = D2D_RECT_F { top: y + 8.0, bottom: preview_rect.top - 4.0, ..preview_rect };
     let bar_pal = crate::theme::palette(if light { 1 } else { 2 });
-    fill_round(g, dock, 6.0, hex_color(bar_pal.preview_bg));
-    stroke_round(g, dock, 6.0, hex_color(bar_pal.card_border));
-    let clip = D2D_RECT_F { left: dock.left + 4.0, right: dock.right - 4.0, ..dock };
+    fill_round(g, preview_rect, 6.0, hex_color(bar_pal.preview_bg));
+    stroke_round(g, preview_rect, 6.0, hex_color(bar_pal.card_border));
+    let clip = D2D_RECT_F { left: preview_rect.left + 4.0, right: preview_rect.right - 4.0, ..preview_rect };
     let mut pos = 0.0;
     let mut selected_cell = None;
     let mut cells = Vec::new();
@@ -2211,10 +2211,10 @@ fn draw_taskbar_preview(
         preview_scroll_x.clamp(0.0, max_scroll)
     };
 
-    let mut header_right = dock.right;
+    let mut header_right = preview_rect.right;
     if max_scroll > 0.5 {
         let btn_w = 24.0;
-        let next_btn = D2D_RECT_F { left: dock.right - btn_w, top: y + 7.0, right: dock.right, bottom: dock.top - 5.0 };
+        let next_btn = D2D_RECT_F { left: preview_rect.right - btn_w, top: y + 7.0, right: preview_rect.right, bottom: preview_rect.top - 5.0 };
         let prev_btn = D2D_RECT_F { left: next_btn.left - 4.0 - btn_w, top: next_btn.top, right: next_btn.left - 4.0, bottom: next_btn.bottom };
         for (rect, icon, dir, enabled) in [
             (prev_btn, Icon::ChevronLeft, -1, eff_offset > 0.5),
@@ -2244,7 +2244,7 @@ fn draw_taskbar_preview(
     unsafe {
         g.dc_target.PushAxisAlignedClip(&clip, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
-    let cell_top = dock.top + pad_y;
+    let cell_top = preview_rect.top + pad_y;
     let mut left_pad = 2.0;
     for (item, pos, width, chosen) in cells {
         let px = start + pos;
@@ -2258,7 +2258,7 @@ fn draw_taskbar_preview(
         }
     }
     unsafe { g.dc_target.PopAxisAlignedClip(); }
-    (dock.bottom + 24.0, dock, max_scroll, eff_offset)
+    (preview_rect.bottom + 24.0, preview_rect, max_scroll, eff_offset)
 }
 
 fn matching_fonts<'a>(fonts: &'a [FontChoice], query: &str) -> Vec<&'a FontChoice> {
@@ -3685,10 +3685,7 @@ fn apply_slider_value(sl: &SliderHit, dip_x: f32, prefs: &mut Prefs) {
     match &sl.id {
         SliderId::DefaultFont => prefs.font_size = val,
         SliderId::UiFont => prefs.ui_font_size = val,
-        SliderId::DefaultGap => {
-            prefs.gap = Some(val);
-            prefs.spacing = 1;
-        }
+        SliderId::DefaultGap => prefs.gap = Some(val),
         SliderId::GlobalDiameter => prefs.set_global_diameter(Some(val)),
         SliderId::GlobalColW => prefs.set_global_col_w(Some(val)),
         SliderId::GlobalColH => prefs.set_global_col_h(Some(val)),
@@ -3712,10 +3709,7 @@ fn reset_slider_value(id: &SliderId, prefs: &mut Prefs) {
     match id {
         SliderId::DefaultFont => prefs.font_size = 12,
         SliderId::UiFont => prefs.ui_font_size = 12,
-        SliderId::DefaultGap => {
-            prefs.gap = None;
-            prefs.spacing = 1;
-        }
+        SliderId::DefaultGap => prefs.gap = None,
         SliderId::GlobalDiameter => prefs.set_global_diameter(None),
         SliderId::GlobalColW => prefs.set_global_col_w(None),
         SliderId::GlobalColH => prefs.set_global_col_h(None),
@@ -3851,7 +3845,7 @@ fn slider_is_modified(id: &SliderId, prefs: &Prefs) -> bool {
     match id {
         SliderId::DefaultFont => prefs.font_size != 12,
         SliderId::UiFont => prefs.ui_font_size != 12,
-        SliderId::DefaultGap => prefs.gap.is_some() || prefs.spacing != 1,
+        SliderId::DefaultGap => prefs.gap.is_some(),
         SliderId::GlobalDiameter => prefs.effective_global_gauges().diameter.is_some(),
         SliderId::GlobalColW => prefs.effective_global_gauges().column_width.is_some(),
         SliderId::GlobalColH => prefs.effective_global_gauges().column_height.is_some(),

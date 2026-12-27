@@ -78,7 +78,7 @@ Download the latest release from [GitHub Releases](https://github.com/yangxiaope
 
 ### Configuration & Data
 
-- StatBar stores settings, weather data, performance history, and update status in `%LOCALAPPDATA%\DockP\` (`settings.json`, `weather.json`, `history.json`, and `update.json`). Set `STATBAR_CONFIG_DIR` to use a different directory.
+- StatBar stores settings, weather data, performance history, and update status in `%LOCALAPPDATA%\StatBar\` (`settings.json`, `weather.json`, `history.json`, and `update.json`). Set `STATBAR_CONFIG_DIR` to use a different directory. Starting with v0.1.1, StatBar does not import data from the previous default directory.
 - Choose a separate time range for each CPU, memory, GPU, disk, and network chart. Options are 30 seconds, 1 minute, 5 minutes (default), 15 minutes, 30 minutes, and 1 hour. Recent data is restored on restart.
 - Invalid alert rules, service URLs, or popup layouts are handled safely without discarding valid settings, and the original `settings.json` is automatically backed up to `settings.json.bak` before saving repairs.
 - For the **AI Usage** module, run the local Magpie gateway on `127.0.0.1:3425` and click refresh in StatBar.

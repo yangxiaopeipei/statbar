@@ -103,25 +103,6 @@ pub enum MeterKind {
     Text = 4,
 }
 
-impl MeterKind {
-    pub fn from_shape(shape: i32, bar: bool) -> Self {
-        match shape {
-            0 => Self::Ring,
-            1 => Self::Column,
-            2 => Self::Horizontal,
-            3 => Self::Pie,
-            4 => Self::Text,
-            _ => {
-                if bar {
-                    Self::Column
-                } else {
-                    Self::Ring
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct GaugeDefaults {
@@ -132,23 +113,9 @@ pub struct GaugeDefaults {
     pub horizontal_height: Option<i32>,
 }
 
-impl GaugeDefaults {
-    fn migrate_legacy(&mut self, style: &mut StyleOverrides) {
-        fn fill(dst: &mut Option<i32>, src: &mut Option<i32>) {
-            *dst = dst.or(src.take());
-        }
-        fill(&mut self.diameter, &mut style.diameter);
-        fill(&mut self.column_width, &mut style.column_width);
-        fill(&mut self.column_height, &mut style.column_height);
-        fill(&mut self.horizontal_width, &mut style.horizontal_width);
-        fill(&mut self.horizontal_height, &mut style.horizontal_height);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MeterStyle {
-    pub bar: bool,
     pub shape: i32,
     pub weight: i32,
     pub text_mode: i32,
@@ -164,8 +131,7 @@ pub struct MeterStyle {
 impl Default for MeterStyle {
     fn default() -> Self {
         Self {
-            bar: false,
-            shape: -1,
+            shape: MeterKind::Ring as i32,
             weight: 1,
             text_mode: 0,
             palette: 0,
@@ -191,12 +157,17 @@ pub const PALETTE_COLORS: [Option<&str>; 7] = [
 
 impl MeterStyle {
     pub fn kind(&self) -> MeterKind {
-        MeterKind::from_shape(self.shape, self.bar)
+        match self.shape {
+            1 => MeterKind::Column,
+            2 => MeterKind::Horizontal,
+            3 => MeterKind::Pie,
+            4 => MeterKind::Text,
+            _ => MeterKind::Ring,
+        }
     }
 
     pub fn preset(&mut self, kind: MeterKind) {
         self.shape = kind as i32;
-        self.bar = matches!(kind, MeterKind::Column | MeterKind::Horizontal);
         self.text_mode = 0;
     }
 
@@ -282,8 +253,6 @@ impl MeterStyle {
 #[serde(rename_all = "PascalCase", default)]
 pub struct StyleOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
-    bar: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     shape: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<i32>,
@@ -312,14 +281,13 @@ impl StyleOverrides {
         macro_rules! overlay {
             ($($field:ident),+) => { $(self.$field = layer.$field.or(self.$field);)+ };
         }
-        overlay!(bar, shape, weight, text_mode, palette, font_size, diameter, pie_diameter,
+        overlay!(shape, weight, text_mode, palette, font_size, diameter, pie_diameter,
             column_width, column_height, horizontal_width, horizontal_height);
     }
 
-    fn resolve(&self, bar: bool) -> MeterStyle {
+    fn resolve(&self) -> MeterStyle {
         let defaults = MeterStyle::default();
         let mut style = MeterStyle {
-            bar: self.bar.unwrap_or(bar),
             shape: self.shape.unwrap_or(defaults.shape),
             weight: self.weight.unwrap_or(defaults.weight),
             text_mode: self.text_mode.unwrap_or(defaults.text_mode),
@@ -335,12 +303,6 @@ impl StyleOverrides {
             style.diameter = self.pie_diameter;
         }
         style
-    }
-
-    fn migrate_pie_diameter(&mut self) {
-        if self.resolve(false).kind() == MeterKind::Pie {
-            self.pie_diameter = self.pie_diameter.or(self.diameter.take());
-        }
     }
 }
 
@@ -533,8 +495,7 @@ fn repair_alerts(root: &mut Map<String, Value>, invalid: &mut InvalidFields) {
     });
 }
 
-/// Application preferences stored in `%LOCALAPPDATA%\DockP\settings.json`.
-/// Legacy plugin fields (`Disabled` and module-level `Order`) are intentionally removed.
+/// Application preferences stored in `%LOCALAPPDATA%\StatBar\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Prefs {
@@ -572,12 +533,8 @@ pub struct Prefs {
     pub hidden_items: Vec<String>,
     styles: HashMap<String, StyleOverrides>,
     all_style: Option<StyleOverrides>,
-    #[serde(default)]
-    style_version: u32,
     pub gauges: GaugeDefaults,
     pub hidden_ai: Vec<String>,
-    pub spacing: i32,
-    pub battery_style: i32,
     pub gap: Option<i32>,
     pub font_size: i32,
     pub ui_font_size: i32,
@@ -637,11 +594,8 @@ impl Default for Prefs {
             hidden_items: Vec::new(),
             styles: HashMap::new(),
             all_style: None,
-            style_version: 1,
             gauges: GaugeDefaults::default(),
             hidden_ai: Vec::new(),
-            spacing: 1,
-            battery_style: Self::DEFAULT_BATTERY_STYLE,
             gap: None,
             font_size: 12,
             ui_font_size: 12,
@@ -670,7 +624,7 @@ impl Default for Prefs {
 pub struct StyleSnapshot {
     styles: HashMap<String, StyleOverrides>,
     all_style: Option<StyleOverrides>,
-    reset_fields: Option<(HashMap<String, i32>, GaugeDefaults, i32)>,
+    reset_fields: Option<(HashMap<String, i32>, GaugeDefaults)>,
 }
 
 impl StyleSnapshot {
@@ -683,7 +637,6 @@ impl StyleSnapshot {
                 prefs.right_gaps.iter().filter(|(key, _)| !Prefs::is_readout(key))
                     .map(|(key, gap)| (key.clone(), *gap)).collect(),
                 prefs.gauges.clone(),
-                prefs.battery_style,
             )),
         }
     }
@@ -696,11 +649,10 @@ impl StyleSnapshot {
         prefs.styles.retain(|key, _| Prefs::is_readout(key));
         prefs.styles.extend(self.styles.clone());
         prefs.all_style = self.all_style.clone();
-        if let Some((gaps, gauges, battery_style)) = &self.reset_fields {
+        if let Some((gaps, gauges)) = &self.reset_fields {
             prefs.right_gaps.retain(|key, _| Prefs::is_readout(key));
             prefs.right_gaps.extend(gaps.clone());
             prefs.gauges = gauges.clone();
-            prefs.battery_style = *battery_style;
         }
     }
 }
@@ -715,7 +667,7 @@ impl Prefs {
         let base = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        base.join("DockP")
+        base.join("StatBar")
     }
 
     pub fn load_from(dir: &Path) -> Self {
@@ -854,16 +806,6 @@ impl Prefs {
         }
         self.item_order = seen;
 
-        if self.style_version == 0 {
-            if let Some(all) = &mut self.all_style {
-                all.migrate_pie_diameter();
-                self.gauges.migrate_legacy(all);
-            }
-            for style in self.styles.values_mut() {
-                style.migrate_pie_diameter();
-            }
-            self.style_version = 1;
-        }
         self.font_size = self.font_size.clamp(8, 14);
         self.ui_font_size = self.ui_font_size.clamp(10, 14);
         self.low_battery_threshold = self.low_battery_threshold.clamp(10, 30);
@@ -898,12 +840,6 @@ impl Prefs {
         }
         if !(0..=max_palette).contains(&self.network_down_palette) {
             self.network_down_palette = 0;
-        }
-        if !(0..=2).contains(&self.spacing) {
-            self.spacing = 1;
-        }
-        if !(0..=2).contains(&self.battery_style) {
-            self.battery_style = 2;
         }
         if !matches!(self.interval, 1 | 2 | 5) {
             self.interval = 2;
@@ -971,13 +907,7 @@ impl Prefs {
     }
 
     pub fn default_gap(&self) -> i32 {
-        self.gap
-            .unwrap_or(match self.spacing {
-                0 => 2,
-                2 => 12,
-                _ => 6,
-            })
-            .clamp(0, 32)
+        self.gap.unwrap_or(6).clamp(0, 32)
     }
 
     pub fn gap_after(&self, key: &str) -> i32 {
@@ -1000,7 +930,7 @@ impl Prefs {
     }
 
     fn finish_style(&self, key: &str, layers: &StyleOverrides) -> MeterStyle {
-        let mut style = layers.resolve(key.starts_with("power:") && self.battery_style == 1);
+        let mut style = layers.resolve();
         if Self::is_token_count(key) {
             let text_mode = style.text_mode;
             style.preset(MeterKind::Text);
@@ -1019,7 +949,6 @@ impl Prefs {
     pub fn preview_style_for(&self, key: &str, kind: MeterKind) -> MeterStyle {
         let mut layers = self.resolve_layers(key);
         layers.shape = Some(kind as i32);
-        layers.bar = Some(matches!(kind, MeterKind::Column | MeterKind::Horizontal));
         self.finish_style(key, &layers)
     }
 
@@ -1040,25 +969,9 @@ impl Prefs {
     }
 
     pub fn period_seconds(&self, key: &str) -> u64 {
-        let Some(raw) = self.history_seconds.get(key).copied() else {
-            return DEFAULT_HISTORY_SECS;
-        };
-        if raw <= 0 {
-            return DEFAULT_HISTORY_SECS;
-        }
-        let val = raw as u64;
-        if let Some(exact) = HISTORY_PERIODS.iter().find(|p| p.secs == val) {
-            return exact.secs;
-        }
-        // Smoothly migrate legacy presets (120 -> 300, 6h/24h -> 1h) or custom values.
-        match val {
-            1..=30 => 30,
-            31..=60 => 60,
-            61..=300 => 300,
-            301..=900 => 900,
-            901..=1800 => 1800,
-            _ => 3600,
-        }
+        self.history_seconds.get(key)
+            .and_then(|&secs| u64::try_from(secs).ok())
+            .map_or(DEFAULT_HISTORY_SECS, |secs| history_period_spec(secs).secs)
     }
 
     pub fn position(&self, key: &str) -> usize {
@@ -1155,7 +1068,6 @@ impl Prefs {
         let previous = self.style_for(key);
         self.edit_style(key, |style| {
             style.shape = Some(kind as i32);
-            style.bar = Some(matches!(kind, MeterKind::Column | MeterKind::Horizontal));
             if kind == MeterKind::Text && previous.text_mode > 1 {
                 style.text_mode = Some(0);
             }
@@ -1262,7 +1174,6 @@ impl Prefs {
         let editable_font = !self.uniform_strip_font && selected.text_mode != 2;
         let all = self.all_style.get_or_insert_with(StyleOverrides::default);
         all.shape = Some(kind as i32);
-        all.bar = Some(matches!(kind, MeterKind::Column | MeterKind::Horizontal));
         all.weight = Some(selected.weight);
         all.text_mode = Some(selected.text_mode);
         all.palette = Some(selected.palette);
@@ -1288,7 +1199,6 @@ impl Prefs {
                 return true;
             }
             local.shape = None;
-            local.bar = None;
             local.weight = None;
             local.text_mode = None;
             local.palette = None;
@@ -1312,12 +1222,9 @@ impl Prefs {
         });
     }
 
-    const DEFAULT_BATTERY_STYLE: i32 = 2;
-
     pub fn can_reset_all_styles(&self) -> bool {
         self.all_style.is_some()
             || self.gauges != GaugeDefaults::default()
-            || self.battery_style != Self::DEFAULT_BATTERY_STYLE
             || self.styles.keys().chain(self.right_gaps.keys()).any(|key| !Self::is_readout(key))
     }
 
@@ -1326,7 +1233,6 @@ impl Prefs {
         self.right_gaps.retain(|key, _| Self::is_readout(key));
         self.all_style = None;
         self.gauges = GaugeDefaults::default();
-        self.battery_style = Self::DEFAULT_BATTERY_STYLE;
     }
 
     /// Count distinct, currently known ordinary instruments with a changed effective
@@ -1344,7 +1250,6 @@ impl Prefs {
         let mut style = self.style_for(key);
         let kind = style.kind();
         style.shape = kind as i32;
-        style.bar = matches!(kind, MeterKind::Column | MeterKind::Horizontal);
         style.font_size = (style.text_mode != 2).then(|| {
             let max = if style.text_mode == 0 && kind != MeterKind::Horizontal { 14 } else { 20 };
             self.strip_size(&style).min(max)
@@ -1637,10 +1542,8 @@ mod tests {
     }
 
     #[test]
-    fn ignores_legacy_disabled_and_order_fields() {
+    fn item_order_and_visible_metrics_round_trip_independently() {
         let raw = r#"{
-            "Disabled": ["weather"],
-            "Order": ["system", "weather"],
             "ItemOrder": ["system:NET", "system:CPU"],
             "Metrics": ["CPU", "内存", "GPU"],
             "Interval": 1,
@@ -1654,18 +1557,23 @@ mod tests {
         assert!(prefs.shown("system:GPU"));
         assert!(!prefs.shown("system:NET"));
 
-        let out = serde_json::to_string(&prefs).unwrap();
-        assert!(!out.contains("\"Disabled\""));
-        assert!(!out.contains("\"Order\""));
+        let saved: Prefs = serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(saved.item_order, ["system:NET", "system:CPU"]);
+        assert_eq!(saved.metrics, prefs.metrics);
     }
 
     #[test]
-    fn old_ai_source_flags_are_ignored_without_losing_display_preferences() {
-        let old: Prefs = serde_json::from_str(r#"{"MagpieEnabled":false,"LocalAiEnabled":true,"CodexEnabled":true,"ClaudeEnabled":true,"ShowUsedQuota":true}"#).unwrap();
-        assert!(old.show_used_quota);
-        let saved = serde_json::to_string(&old).unwrap();
-        for key in ["MagpieEnabled", "LocalAiEnabled", "ClaudeEnabled", "CodexEnabled"] {
-            assert!(!saved.contains(key));
+    fn config_dir_uses_statbar_unless_overridden() {
+        let actual = Prefs::config_dir();
+        if let Ok(custom) = std::env::var("STATBAR_CONFIG_DIR") {
+            if !custom.trim().is_empty() {
+                assert_eq!(actual, PathBuf::from(custom));
+                return;
+            }
+        }
+        assert_eq!(actual.file_name().unwrap(), "StatBar");
+        if let Ok(root) = std::env::var("LOCALAPPDATA") {
+            assert_eq!(actual.parent(), Some(Path::new(&root)));
         }
     }
 
@@ -1760,11 +1668,11 @@ mod tests {
     }
 
     #[test]
-    fn resolves_fields_independently_and_migrates_legacy_dimensions_once() {
+    fn resolves_global_and_per_item_dimensions_independently() {
         let mut p: Prefs = serde_json::from_str(r#"{
-            "AllStyle":{"Shape":0,"Palette":3,"FontSize":16,"Diameter":25,"ColumnHeight":24},
-            "Gauges":{"Diameter":20},
-            "Styles":{"system:CPU":{"Palette":0},"system:MEM":{"Shape":3,"Diameter":27}},
+            "AllStyle":{"Shape":0,"Palette":3,"FontSize":16},
+            "Gauges":{"Diameter":20,"ColumnHeight":24},
+            "Styles":{"system:CPU":{"Palette":0},"system:MEM":{"Shape":3,"PieDiameter":27}},
             "UniformStripFont":false,"RightGaps":{"system:CPU":0},"Gap":12
         }"#).unwrap();
         p.normalize();
@@ -1866,7 +1774,6 @@ mod tests {
         let mut p = Prefs::default();
         let cpu = "system:CPU";
         p.gauges.column_width = Some(16);
-        p.battery_style = 1;
         p.gap = Some(9);
         p.set_item_diameter(cpu, Some(28));
         p.right_gaps.insert(cpu.into(), 0);
@@ -1875,17 +1782,19 @@ mod tests {
         p.fixed_scale.push(cpu.into());
         p.item_order.push(cpu.into());
         p.apply_all_style(cpu);
+        p.set_meter_kind("power:pc", MeterKind::Column);
         let before = StyleSnapshot::capture(&p, true);
         p.reset_all_styles();
         assert!(p.all_style.is_none());
         assert_eq!(p.gauges, GaugeDefaults::default());
-        assert_eq!(p.battery_style, 2);
+        assert_eq!(p.style_for("power:pc").kind(), MeterKind::Ring);
         assert_eq!(p.gap_after(cpu), 9);
         assert_eq!(p.gap_after("weather"), 3);
         p.right_gaps.insert("weather".into(), 5);
         p.color_scheme = 3;
         before.restore(&mut p);
         assert!(StyleSnapshot::capture(&p, true) == before);
+        assert_eq!(p.style_for("power:pc").kind(), MeterKind::Column);
         assert_eq!(p.gap_after("weather"), 5);
         assert_eq!(p.color_scheme, 3);
         p.edit_style(cpu, |s| s.palette = Some(4));
@@ -1903,7 +1812,8 @@ mod tests {
         let path = dir.0.join("settings.json");
         let original = br#"{
             "ThemeMode":2,"City":"Oslo","ItemOrder":["system:CPU"],
-            "AllStyle":{"Diameter":24},
+            "Gauges":{"Diameter":24},
+            "AllStyle":{"Diameter":22},
             "PopupLayouts":{"system:CPU":{"Order":["hardware"],"ProcessCount":-1}},
             "Alerts":{
                 "CpuLoad":{"Enabled":true,"Threshold":81,"DurationSecs":-1,"CooldownSecs":45},
@@ -1921,6 +1831,7 @@ mod tests {
         assert_eq!(prefs.city, "Oslo");
         assert_eq!(prefs.item_order, ["system:CPU"]);
         assert_eq!(prefs.gauges.diameter, Some(24));
+        assert_eq!(prefs.style_for("system:CPU").circle_size(&prefs.gauges), 22);
         use crate::alerts::AlertKind::*;
         let cpu = prefs.alerts.rule(CpuLoad);
         assert!(!cpu.enabled);
@@ -1943,6 +1854,7 @@ mod tests {
         assert_eq!(saved.city, "Oslo");
         assert_eq!(saved.item_order, ["system:CPU"]);
         assert_eq!(saved.gauges.diameter, Some(24));
+        assert_eq!(saved.style_for("system:CPU").circle_size(&saved.gauges), 22);
         assert_eq!(saved.card_order("system:CPU"), ["trend", "hardware", "cores", "processes"]);
         assert_eq!(saved.process_count("system:CPU"), 6);
         assert_eq!(saved.alerts, prefs.alerts);
@@ -2242,20 +2154,16 @@ mod tests {
     }
 
     #[test]
-    fn history_period_supports_short_to_1h_presets_and_migrates_legacy_values() {
+    fn history_period_accepts_only_supported_presets() {
         let mut prefs = Prefs::default();
         assert_eq!(prefs.period_seconds("system:CPU"), DEFAULT_HISTORY_SECS);
         for spec in HISTORY_PERIODS {
             prefs.history_seconds.insert("system:CPU".into(), spec.secs as i32);
             assert_eq!(prefs.period_seconds("system:CPU"), spec.secs);
         }
-        // Legacy 120s -> 300s, removed 6h/24h -> 3600s
-        prefs.history_seconds.insert("system:CPU".into(), 120);
-        assert_eq!(prefs.period_seconds("system:CPU"), 300);
-        prefs.history_seconds.insert("system:CPU".into(), 86400);
-        assert_eq!(prefs.period_seconds("system:CPU"), 3600);
-        // Invalid non-positive -> default
-        prefs.history_seconds.insert("system:CPU".into(), 0);
-        assert_eq!(prefs.period_seconds("system:CPU"), DEFAULT_HISTORY_SECS);
+        for invalid in [-1, 0, 123, 86400] {
+            prefs.history_seconds.insert("system:CPU".into(), invalid);
+            assert_eq!(prefs.period_seconds("system:CPU"), DEFAULT_HISTORY_SECS);
+        }
     }
 }

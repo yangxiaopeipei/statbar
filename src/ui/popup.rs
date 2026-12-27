@@ -1832,23 +1832,23 @@ mod navigation_tests {
         // Also verify long-window visualizations (sleep gap + peak envelope + sqrt network scale)
         if let Some(ref dir) = dump_dir {
             let mut long_mon = MonitorModule::new();
-            let base = now_ms - 6 * 3600 * 1000;
-            for min in 0..=360 {
-                // Simulate a 1.2h sleep gap between min 140 and min 215
-                if (140..=215).contains(&min) {
+            let base = now_ms - 3600 * 1000;
+            for sample in 0..=360 {
+                // Simulate a sleep gap in the middle of an hour of 10-second samples.
+                if (140..=215).contains(&sample) {
                     continue;
                 }
-                let ts = base + min * 60_000;
-                let wave = ((min as f64) * 0.12).sin().abs();
-                let spike = if min == 70 || min == 290 { 82.0 } else { 0.0 };
+                let ts = base + sample * 10_000;
+                let wave = ((sample as f64) * 0.12).sin().abs();
+                let spike = if sample == 70 || sample == 290 { 82.0 } else { 0.0 };
                 let user = (8.0 + wave * 14.0 + spike * 0.8).min(80.0);
                 let kernel = (3.0 + wave * 4.0 + spike * 0.2).min(18.0);
-                let down = if min == 95 {
+                let down = if sample == 95 {
                     82.0 * 1024.0 * 1024.0
                 } else {
                     (400.0 + wave * 1800.0) * 1024.0
                 };
-                let up = if min == 260 {
+                let up = if sample == 260 {
                     16.0 * 1024.0 * 1024.0
                 } else {
                     (80.0 + wave * 320.0) * 1024.0
@@ -1888,9 +1888,9 @@ mod navigation_tests {
                 };
                 long_mon.push_test_snapshot(snap, ts);
             }
-            prefs.history_seconds.insert("system:CPU".into(), 21600);
-            prefs.history_seconds.insert("system:NET".into(), 21600);
-            for (key, tag) in [("system:CPU", "cpu_6h"), ("system:NET", "net_6h")] {
+            prefs.history_seconds.insert("system:CPU".into(), 3600);
+            prefs.history_seconds.insert("system:NET".into(), 3600);
+            for (key, tag) in [("system:CPU", "cpu_1h"), ("system:NET", "net_1h")] {
                 prefs.theme_mode = 1;
                 let pal = palette_with_scheme(1, 0);
                 let ly = body_layout(key, &long_mon, &weather, &power, &ai, &prefs, 0);
