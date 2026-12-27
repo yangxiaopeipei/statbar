@@ -5,6 +5,7 @@ const MAX_VALID_TIMESTAMP: i64 = 253_402_300_799;
 #[derive(Debug, Clone, Default)]
 pub struct Quota {
     pub used_percent: Option<f64>,
+    pub used_over_100: Option<f64>,
     pub window_minutes: i32,
     pub resets_at: i64,
     pub label: Option<String>,
@@ -16,6 +17,14 @@ impl Quota {
     pub fn valid(&self, now: i64) -> bool {
         self.used_percent.is_some_and(|u| (0.0..=100.0).contains(&u))
             && (self.no_expiry || (self.resets_at > now && self.resets_at <= MAX_VALID_TIMESTAMP))
+    }
+
+    pub fn remaining_percent(&self) -> Option<f64> {
+        self.used_percent.map(|u| (100.0 - u).clamp(0.0, 100.0))
+    }
+
+    pub fn display_used_percent(&self) -> Option<f64> {
+        self.used_over_100.or(self.used_percent)
     }
 
     pub fn window_name(&self) -> String {
@@ -38,7 +47,9 @@ impl Quota {
 
 #[derive(Debug, Clone, Default)]
 pub struct Service {
+    pub provider: String,
     pub name: String,
+    pub alias: Option<String>,
     pub plan: Option<String>,
     pub balance: Option<String>,
     pub limits: Vec<Quota>,
@@ -47,6 +58,7 @@ pub struct Service {
     pub ambiguous_alert_group: Option<String>,
     pub account: usize,
     pub user: Option<String>,
+    pub until: i64,
     pub reset_count: Option<i32>,
     pub reset_until: i64,
 }
@@ -56,8 +68,28 @@ impl Service {
         let key = self.key_name.as_deref().unwrap_or(&self.name);
         format!("ai:{}", key.to_ascii_uppercase())
     }
+
+    pub fn provider_name(&self) -> &str {
+        if !self.provider.is_empty() {
+            &self.provider
+        } else if self.account > 0 {
+            self.name.split_once(" #").map_or(self.name.as_str(), |(p, _)| p)
+        } else {
+            &self.name
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
 }
 
 pub fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }

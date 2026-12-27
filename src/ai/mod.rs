@@ -6,16 +6,38 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::config::Prefs;
 use crate::theme::{BLUE, CORAL, GOLD, MINT, PURPLE};
-use magpie::{GatewayUsage, Snapshot};
+use magpie::{GatewayUsage, MagpiePeriod, Snapshot};
 use model::{now_unix, Quota, Service};
 
 pub const WM_AI_DONE: u32 = WM_APP + 14;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AiActivityMetric {
+    #[default]
+    Tokens,
+    Cost,
+    Calls,
+    Speed,
+}
+
+impl AiActivityMetric {
+    pub const ALL: [Self; 4] = [Self::Tokens, Self::Cost, Self::Calls, Self::Speed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tokens => "Token",
+            Self::Cost => "费用",
+            Self::Calls => "请求",
+            Self::Speed => "速度",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AiIndicator {
@@ -39,14 +61,26 @@ pub fn quota_windows(service: &Service) -> Vec<QuotaWindow<'_>> {
     let route = service.route();
     let mut seen = HashMap::<i32, usize>::new();
     let now = now_unix();
-    service.limits.iter().filter(|q| q.valid(now)).map(|quota| {
-        let minutes = quota.window_minutes;
-        let ordinal = seen.entry(minutes).or_default();
-        *ordinal += 1;
-        let mut name = quota.window_name();
-        if *ordinal > 1 { name.push_str(&format!(" #{ordinal}")); }
-        QuotaWindow { quota, key: format!("{route}:{minutes}:{ordinal}"), name, ordinal: *ordinal }
-    }).collect()
+    service
+        .limits
+        .iter()
+        .filter(|q| q.valid(now))
+        .map(|quota| {
+            let minutes = quota.window_minutes;
+            let ordinal = seen.entry(minutes).or_default();
+            *ordinal += 1;
+            let mut name = quota.window_name();
+            if *ordinal > 1 {
+                name.push_str(&format!(" #{ordinal}"));
+            }
+            QuotaWindow {
+                quota,
+                key: format!("{route}:{minutes}:{ordinal}"),
+                name,
+                ordinal: *ordinal,
+            }
+        })
+        .collect()
 }
 
 pub fn format_count(n: i64) -> String {
@@ -58,6 +92,24 @@ pub fn format_count(n: i64) -> String {
         format_1dec(n as f64 / 1_000_000.0, "M")
     } else {
         format_1dec(n as f64 / 1_000_000_000.0, "B")
+    }
+}
+
+pub fn format_usd(amount: f64) -> String {
+    if !amount.is_finite() || amount < 0.0 {
+        return "—".into();
+    }
+    let raw = format!("{amount:.4}");
+    let trimmed = raw
+        .trim_end_matches('0')
+        .trim_end_matches('.');
+    if let Some((_, frac)) = trimmed.split_once('.') {
+        if frac.len() < 2 {
+            return format!("US${amount:.2}");
+        }
+        format!("US${trimmed}")
+    } else {
+        format!("US${amount:.2}")
     }
 }
 
@@ -107,12 +159,33 @@ pub fn format_local_date(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+pub fn format_local_date_smart(ts: i64) -> String {
+    let now_year = Local::now().year();
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| {
+            if dt.year() == now_year {
+                dt.format("%m/%d %H:%M").to_string()
+            } else {
+                dt.format("%Y/%m/%d %H:%M").to_string()
+            }
+        })
+        .unwrap_or_default()
+}
+
 pub fn format_reset(q: &Quota) -> String {
-    if q.no_expiry { "未提供重置时间".into() } else { format!("{} 重置", format_local_date(q.resets_at)) }
+    if q.no_expiry {
+        "未提供重置时间".into()
+    } else {
+        format!("{} 重置", format_local_date(q.resets_at))
+    }
 }
 
 pub fn format_remaining_time(q: &Quota) -> String {
-    if q.no_expiry { return String::new(); }
+    if q.no_expiry {
+        return String::new();
+    }
     let diff = q.resets_at - now_unix();
     if diff < 60 {
         return "即将重置".into();
@@ -163,11 +236,7 @@ pub fn format_plan(plan: Option<&str>) -> String {
 
 fn indicators_for_service(s: &Service, prefs: &Prefs) -> Vec<AiIndicator> {
     let mut out = Vec::new();
-    let provider = if s.account > 0 {
-        s.name.split_once(" #").map_or(s.name.as_str(), |(name, _)| name)
-    } else {
-        s.name.as_str()
-    };
+    let provider = s.provider_name();
     let label = if provider == "Claude Code" {
         "Claude"
     } else {
@@ -185,26 +254,38 @@ fn indicators_for_service(s: &Service, prefs: &Prefs) -> Vec<AiIndicator> {
         "Claude" => "CL".to_string(),
         _ => label.chars().take(2).collect::<String>(),
     };
-    if s.account > 0 { short_name.push_str(&s.account.to_string()); }
+    if s.account > 0 {
+        short_name.push_str(&s.account.to_string());
+    }
     let single = windows.len() == 1 && s.account == 0;
     for window in windows {
         let q = window.quota;
         let minutes = q.window_minutes;
         let idx = window.ordinal;
         let used = q.used_percent.unwrap_or(0.0);
+        let display_used = q.display_used_percent().unwrap_or(used);
         let left = (100.0 - used).clamp(0.0, 100.0);
-        let display = if prefs.show_used_quota { used } else { left };
+        let display_text = if prefs.show_used_quota { display_used } else { left };
+        let level = if prefs.show_used_quota { used } else { left };
         let cell_label = if single {
             label.to_string()
         } else {
             format!(
                 "{short_name} {}{}",
                 short_window(minutes),
-                if idx > 1 { format!("·{idx}") } else { String::new() }
+                if idx > 1 {
+                    format!("·{idx}")
+                } else {
+                    String::new()
+                }
             )
         };
         let accent = if minutes >= 10080 {
-            if color == CORAL { GOLD } else { BLUE }
+            if color == CORAL {
+                GOLD
+            } else {
+                BLUE
+            }
         } else {
             color
         };
@@ -212,21 +293,26 @@ fn indicators_for_service(s: &Service, prefs: &Prefs) -> Vec<AiIndicator> {
             key: window.key,
             name: format!("{} · {}", s.name, window.name),
             label: cell_label,
-            reading: format_1dec(display, "%"),
+            reading: format_1dec(display_text, "%"),
             accent,
             hint: format!(
                 "已用 {}  ·  剩余 {}\n{}  ·  Magpie",
-                format_1dec(used, "%"),
+                format_1dec(display_used, "%"),
                 format_1dec(left, "%"),
                 format_reset(q)
             ),
-            level: Some(display),
+            level: Some(level),
         });
     }
     out
 }
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+enum PollResult {
+    Full(Instant, Snapshot),
+    Period(MagpiePeriod, Result<GatewayUsage, String>),
+}
 
 #[derive(Default)]
 pub struct AiModule {
@@ -235,10 +321,18 @@ pub struct AiModule {
     pub connected: bool,
     pub today: Option<GatewayUsage>,
     pub week: Option<GatewayUsage>,
+    pub month: Option<GatewayUsage>,
+    pub all: Option<GatewayUsage>,
+    pub active_provider: Option<String>,
+    pub active_period: Option<MagpiePeriod>,
+    pub active_metric: AiActivityMetric,
+    period_errors: HashMap<MagpiePeriod, String>,
     polling: bool,
+    loading_period: Option<MagpiePeriod>,
+    queued_period: Option<MagpiePeriod>,
     next_poll: Option<Instant>,
     alert_polled_at: Option<Instant>,
-    pending: Arc<Mutex<Option<(Instant, Snapshot)>>>,
+    pending: Arc<Mutex<Option<PollResult>>>,
 }
 
 impl AiModule {
@@ -251,11 +345,129 @@ impl AiModule {
     }
 
     pub fn today_on(&self, day: NaiveDate) -> Option<&GatewayUsage> {
-        self.today.as_ref().filter(|report| report.requested_day == Some(day))
+        self.today
+            .as_ref()
+            .filter(|report| report.requested_day == Some(day))
+    }
+
+    pub fn resolved_period(&self) -> MagpiePeriod {
+        if let Some(period) = self.active_period {
+            return period;
+        }
+        if self.today().is_some() {
+            MagpiePeriod::Today
+        } else if self.week.is_some() {
+            MagpiePeriod::Week
+        } else {
+            MagpiePeriod::Today
+        }
+    }
+
+    pub fn usage_for(&self, period: MagpiePeriod) -> Option<&GatewayUsage> {
+        match period {
+            MagpiePeriod::Today => self.today(),
+            MagpiePeriod::Week => self.week.as_ref(),
+            MagpiePeriod::Month => self.month.as_ref(),
+            MagpiePeriod::All => self.all.as_ref(),
+        }
+    }
+
+    fn set_usage(&mut self, period: MagpiePeriod, usage: Option<GatewayUsage>) {
+        match period {
+            MagpiePeriod::Today => self.today = usage,
+            MagpiePeriod::Week => self.week = usage,
+            MagpiePeriod::Month => self.month = usage,
+            MagpiePeriod::All => self.all = usage,
+        }
+    }
+
+    pub fn period_error(&self, period: MagpiePeriod) -> Option<&str> {
+        self.period_errors.get(&period).map(String::as_str)
+    }
+
+    pub fn is_loading_period(&self, period: MagpiePeriod) -> bool {
+        self.loading_period == Some(period)
+            || (self.polling && self.loading_period.is_none() && self.usage_for(period).is_none())
     }
 
     pub fn gateway_reachable(&self) -> bool {
-        self.connected || self.today.is_some() || self.week.is_some()
+        self.connected
+            || self.today.is_some()
+            || self.week.is_some()
+            || self.month.is_some()
+            || self.all.is_some()
+    }
+
+    pub fn providers(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for service in &self.services {
+            if quota_windows(service).is_empty() && service.balance.is_none() {
+                continue;
+            }
+            let p = service.provider_name();
+            if !p.is_empty() && !out.iter().any(|existing: &&str| existing.eq_ignore_ascii_case(p)) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    pub fn resolve_provider(&self, section: &str) -> Option<&str> {
+        let providers = self.providers();
+        if let Some(ref active) = self.active_provider {
+            if let Some(&found) = providers.iter().find(|p| p.eq_ignore_ascii_case(active)) {
+                return Some(found);
+            }
+        }
+        if let Some(route) = section.rsplitn(3, ':').nth(2) {
+            if let Some(svc) = self.services.iter().find(|s| s.route() == route) {
+                let p = svc.provider_name();
+                if let Some(&found) = providers.iter().find(|cand| cand.eq_ignore_ascii_case(p)) {
+                    return Some(found);
+                }
+            }
+        }
+        providers.first().copied()
+    }
+
+    pub fn sync_provider_for_section(&mut self, section: &str) {
+        if let Some(route) = section.rsplitn(3, ':').nth(2) {
+            if let Some(svc) = self.services.iter().find(|s| s.route() == route) {
+                self.active_provider = Some(svc.provider_name().to_string());
+            }
+        }
+    }
+
+    pub fn select_period(&mut self, period: MagpiePeriod, host_hwnd: HWND) {
+        self.active_period = Some(period);
+        if self.usage_for(period).is_some() {
+            return;
+        }
+        if self.polling {
+            self.queued_period = Some(period);
+            return;
+        }
+        self.spawn_period_fetch(period, host_hwnd);
+    }
+
+    fn spawn_period_fetch(&mut self, period: MagpiePeriod, host_hwnd: HWND) {
+        self.polling = true;
+        self.loading_period = Some(period);
+        let pending = Arc::clone(&self.pending);
+        let raw_hwnd = host_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = magpie::read_period(period);
+            *pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(PollResult::Period(period, res));
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw_hwnd as *mut c_void),
+                    WM_AI_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     pub fn indicators(&self, prefs: &Prefs) -> Vec<AiIndicator> {
@@ -267,7 +479,10 @@ impl AiModule {
         if let Some(ref pin) = prefs.ai_pin {
             ordered.sort_by_key(|s| !s.name.eq_ignore_ascii_case(pin));
         }
-        let mut items: Vec<_> = ordered.into_iter().flat_map(|s| indicators_for_service(s, prefs)).collect();
+        let mut items: Vec<_> = ordered
+            .into_iter()
+            .flat_map(|s| indicators_for_service(s, prefs))
+            .collect();
         if items.is_empty() && prefs.token_fallback != 2 {
             let (report, period) = if prefs.token_fallback == 1 {
                 (self.week.as_ref(), "近 7 天")
@@ -281,7 +496,7 @@ impl AiModule {
                     label: "AI".into(),
                     reading: format_count(tokens),
                     accent: PURPLE,
-                    hint: format!("Magpie {period}输入与输出 Token，暂无有效订阅额度。"),
+                    hint: format!("Magpie {period} Token 用量，当前暂无可用订阅额度。"),
                     level: None,
                 });
             }
@@ -294,7 +509,7 @@ impl AiModule {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.polling
+        self.polling && self.loading_period.is_none()
     }
 
     pub fn poll_if_due(&mut self, host_hwnd: HWND, force: bool) {
@@ -302,28 +517,71 @@ impl AiModule {
             return;
         }
         self.polling = true;
+        self.loading_period = None;
+        let mut periods = vec![MagpiePeriod::Today, MagpiePeriod::Week];
+        if let Some(active) = self.active_period {
+            if !periods.contains(&active) {
+                periods.push(active);
+            }
+        }
         let pending = Arc::clone(&self.pending);
         let raw_hwnd = host_hwnd.0 as isize;
         std::thread::spawn(move || {
             let started_at = Instant::now();
-            let snapshot = magpie::read();
-            *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((started_at, snapshot));
+            let snapshot = magpie::read_periods(&periods);
+            *pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(PollResult::Full(started_at, snapshot));
             unsafe {
-                let _ = PostMessageW(HWND(raw_hwnd as *mut c_void), WM_AI_DONE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(raw_hwnd as *mut c_void),
+                    WM_AI_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         });
     }
 
     pub fn on_poll_done(&mut self) {
         self.polling = false;
-        if let Some((at, snapshot)) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.services = snapshot.services;
-            self.warnings = snapshot.warnings;
-            self.connected = snapshot.connected;
-            self.today = snapshot.today;
-            self.week = snapshot.week;
-            self.alert_polled_at = Some(at);
-            self.next_poll = Some(Instant::now() + POLL_INTERVAL);
+        self.loading_period = None;
+        let result = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(result) = result {
+            match result {
+                PollResult::Full(at, snapshot) => {
+                    self.services = snapshot.services;
+                    self.warnings = snapshot.warnings;
+                    self.connected = snapshot.connected;
+                    self.today = snapshot.today;
+                    self.week = snapshot.week;
+                    self.month = snapshot.month;
+                    self.all = snapshot.all;
+                    self.period_errors.clear();
+                    self.alert_polled_at = Some(at);
+                    self.next_poll = Some(Instant::now() + POLL_INTERVAL);
+                }
+                PollResult::Period(period, res) => match res {
+                    Ok(report) => {
+                        self.set_usage(period, Some(report));
+                        self.period_errors.remove(&period);
+                    }
+                    Err(err) => {
+                        self.set_usage(period, None);
+                        self.period_errors.insert(period, err);
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn flush_queued_period(&mut self, host_hwnd: HWND) {
+        if self.polling {
+            return;
+        }
+        if let Some(period) = self.queued_period.take() {
+            if self.usage_for(period).is_none() {
+                self.spawn_period_fetch(period, host_hwnd);
+            }
         }
     }
 }
@@ -337,20 +595,26 @@ mod tests {
         let mut ai = AiModule::new();
         let mut prefs = Prefs::default();
         let day = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
-        ai.today = Some(GatewayUsage { requested_day: Some(day), input: Some(5), output: Some(2), ..Default::default() });
+        ai.today = Some(GatewayUsage {
+            requested_day: Some(day),
+            input: Some(5),
+            output: Some(2),
+            ..Default::default()
+        });
         assert_eq!(ai.indicators_on(&prefs, day)[0].reading, "7");
         assert!(ai.indicators_on(&prefs, day.succ_opt().unwrap()).is_empty());
         prefs.token_fallback = 1;
         assert!(ai.indicators_on(&prefs, day).is_empty());
-        *ai.pending.lock().unwrap() = Some((Instant::now(), Snapshot::default()));
+        *ai.pending.lock().unwrap() = Some(PollResult::Full(Instant::now(), Snapshot::default()));
         ai.on_poll_done();
         assert!(ai.today.is_none() && !ai.connected);
         assert!(ai.indicators(&Prefs::default()).is_empty());
     }
 
     #[test]
-    fn builds_short_labels_and_respects_show_used_quota() {
+    fn builds_short_labels_and_respects_show_used_quota_including_over_100() {
         let svc = Service {
+            provider: "Codex".into(),
             name: "Codex".into(),
             limits: vec![
                 Quota {
@@ -360,7 +624,8 @@ mod tests {
                     ..Default::default()
                 },
                 Quota {
-                    used_percent: Some(60.0),
+                    used_percent: Some(100.0),
+                    used_over_100: Some(125.0),
                     window_minutes: 10080,
                     resets_at: now_unix() + 86400,
                     ..Default::default()
@@ -374,10 +639,21 @@ mod tests {
         assert_eq!(inds[0].label, "CX 5h");
         assert_eq!(inds[0].reading, "70%");
         assert_eq!(inds[1].label, "CX 7d");
-        assert_eq!(inds[1].reading, "40%");
+        assert_eq!(inds[1].reading, "0%");
 
         prefs.show_used_quota = true;
         let used_inds = indicators_for_service(&svc, &prefs);
         assert_eq!(used_inds[0].reading, "30%");
+        assert_eq!(used_inds[1].reading, "125%");
+        assert_eq!(used_inds[1].level, Some(100.0));
+    }
+
+    #[test]
+    fn formats_usd_cleanly() {
+        assert_eq!(format_usd(0.0), "US$0.00");
+        assert_eq!(format_usd(1.2), "US$1.20");
+        assert_eq!(format_usd(0.1234), "US$0.1234");
+        assert_eq!(format_usd(6.43), "US$6.43");
+        assert_eq!(format_usd(f64::NAN), "—");
     }
 }

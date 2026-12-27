@@ -119,10 +119,10 @@ pub fn popup_cards(key: &str) -> &'static [(&'static str, &'static str)] {
             ("others", "其他外设"),
         ],
         "ai:@overview" => &[
-            ("account", "账号与额度"),
-            ("summary", "网关用量摘要"),
-            ("trend", "近 7 天 Token 趋势"),
-            ("models", "近 7 天模型排行"),
+            ("account", "订阅账号"),
+            ("summary", "Token 用量"),
+            ("trend", "活动走势"),
+            ("models", "模型用量"),
         ],
         _ => &[],
     }

@@ -510,6 +510,7 @@ impl AppState {
         if key.starts_with("power:") {
             self.power.poll_if_due(self.host_hwnd, true);
         } else if key.starts_with("ai:") {
+            self.ai.sync_provider_for_section(&key);
             self.ai.poll_if_due(self.host_hwnd, false);
         }
         self.popup.open(
@@ -926,6 +927,7 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == WM_AI_DONE {
         with_app(|app| {
             app.ai.on_poll_done();
+            app.ai.flush_queued_period(app.host_hwnd);
             app.check_alerts();
             app.sync_ui();
         });
@@ -1468,6 +1470,18 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     PopupAction::SelectDisk(id) => {
                         app.monitor.active_disk = id;
+                        app.redraw_popup();
+                    }
+                    PopupAction::SelectAiProvider(provider) => {
+                        app.ai.active_provider = Some(provider);
+                        app.redraw_popup();
+                    }
+                    PopupAction::SelectAiPeriod(period) => {
+                        app.ai.select_period(period, app.host_hwnd);
+                        app.redraw_popup();
+                    }
+                    PopupAction::SelectAiMetric(metric) => {
+                        app.ai.active_metric = metric;
                         app.redraw_popup();
                     }
                     PopupAction::RefreshNetwork(public_ip) => {

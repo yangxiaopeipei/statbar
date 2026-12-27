@@ -32,6 +32,7 @@ mod cards;
 mod devices;
 mod disks;
 mod network;
+mod tabs;
 use cards::{body_layout, BodyLayout};
 mod layout;
 use crate::ai::AiModule;
@@ -47,6 +48,7 @@ use crate::theme::rgb_contrast;
 use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, palette_with_scheme, Palette};
 use crate::ui::icons::{device_icon, draw_vector_icon, item_icon, Icon};
 use crate::ui::meter::draw_meter;
+use crate::ui::button::{self, ButtonStyle, Feedback};
 use crate::ui::{to_wide, Graphics};
 use crate::weather::icon::draw_weather_icon;
 use crate::weather::{describe_code, weekday_zh, WeatherModule};
@@ -76,6 +78,9 @@ pub enum PopupAction {
     OpenVolume(String),
     RefreshNetwork(bool),
     SelectDisk(Option<String>),
+    SelectAiProvider(String),
+    SelectAiPeriod(crate::ai::magpie::MagpiePeriod),
+    SelectAiMetric(crate::ai::AiActivityMetric),
 }
 
 #[derive(Debug, Clone)]
@@ -878,6 +883,7 @@ mod navigation_tests {
                     340.0, &mut hits, &mut input);
             }).unwrap();
             assert_eq!(charts.iter().map(|chart| chart.samples).collect::<Vec<_>>(), [9, 9, 7]);
+            assert!(!hits.iter().any(|hit| matches!(hit.action, PopupAction::Copy(_))));
             let filled = at(25.0, 218.0);
             assert_eq!(filled, at(27.5, 218.0));
             assert_eq!(filled, at(29.0, 218.0));
@@ -1365,34 +1371,98 @@ mod navigation_tests {
         use crate::ai::magpie::{GatewayUsage, UsagePoint};
         ai.connected = true;
         ai.services.push(Service {
-            name: "Codex".into(), plan: Some("Plus".into()), reset_count: Some(1),
+            provider: "Codex".into(),
+            name: "Codex".into(),
+            plan: Some("Plus".into()),
+            until: crate::ai::model::now_unix() + 86400 * 18,
+            reset_count: Some(1),
             limits: vec![Quota {
-                window_minutes: 10080, used_percent: Some(36.0),
-                resets_at: crate::ai::model::now_unix() + 7200,
+                window_minutes: 10080,
+                used_percent: Some(36.0),
+                resets_at: crate::ai::model::now_unix() + 86_390,
                 ..Default::default()
             }],
             ..Default::default()
         });
         ai.services.push(Service {
+            provider: "Antigravity".into(),
             name: "Antigravity".into(),
             limits: vec![Quota {
-                label: Some("Gemini Pro".into()), used_percent: Some(54.0),
+                label: Some("Gemini Pro".into()),
+                used_percent: Some(54.0),
                 resets_at: crate::ai::model::now_unix() + 10800,
                 ..Default::default()
             }],
             ..Default::default()
         });
+        let local_now = chrono::Local::now();
         ai.today = Some(GatewayUsage {
-            requested_day: Some(chrono::Local::now().date_naive()),
-            input: Some(420_000), output: Some(8_500), cost: Some(1.02), calls: Some(17),
+            requested_day: Some(local_now.date_naive()),
+            period: Some("today".into()),
+            bucket: Some("hour".into()),
+            input: Some(420_000),
+            output: Some(8_500),
+            cache_read: Some(185_000),
+            cache_write: Some(12_400),
+            cost: Some(1.02),
+            calls: Some(17),
+            decode_ms: Some(12_000.0),
+            decode_out: Some(1_020),
+            decode_n: Some(10),
+            series: (0..8)
+                .map(|h| UsagePoint {
+                    time: Some((local_now - chrono::Duration::hours(7 - h)).to_rfc3339()),
+                    input: Some([28_000, 62_000, 14_000, 95_000, 48_000, 74_000, 39_000, 60_000][h as usize]),
+                    output: Some([600, 1_200, 300, 1_900, 900, 1_500, 800, 1_300][h as usize]),
+                    calls: Some([1, 3, 1, 4, 2, 3, 1, 2][h as usize]),
+                    cost: Some([0.07, 0.16, 0.04, 0.24, 0.12, 0.18, 0.09, 0.12][h as usize]),
+                    decode_ms: Some(1500.0),
+                    decode_out: Some(128),
+                    decode_n: Some(1),
+                    ..Default::default()
+                })
+                .collect(),
+            models: vec![
+                UsagePoint {
+                    provider: Some("openai".into()),
+                    model: Some("gpt-5.3-codex".into()),
+                    input: Some(320_000),
+                    output: Some(6_200),
+                    ..Default::default()
+                },
+                UsagePoint {
+                    provider: Some("anthropic".into()),
+                    model: Some("claude-sonnet-4".into()),
+                    input: Some(100_000),
+                    output: Some(2_300),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         });
         ai.week = Some(GatewayUsage {
-            input: Some(2_728_500), output: Some(110_000), cost: Some(6.43), calls: Some(420),
-            series: [220_000, 380_000, 510_000, 310_000, 620_000, 370_000, 428_500].map(|n| UsagePoint {
-                input: Some(n), output: Some(0), ..Default::default()
-            }).to_vec(),
-            models: vec![UsagePoint { model: Some("Example".into()), input: Some(2_728_500), output: Some(110_000), ..Default::default() }],
+            period: Some("7d".into()),
+            bucket: Some("day".into()),
+            input: Some(2_728_500),
+            output: Some(110_000),
+            cache_read: Some(920_000),
+            cache_write: Some(84_000),
+            cost: Some(6.43),
+            calls: Some(420),
+            series: [220_000, 380_000, 510_000, 310_000, 620_000, 370_000, 428_500]
+                .map(|n| UsagePoint {
+                    input: Some(n),
+                    output: Some(0),
+                    ..Default::default()
+                })
+                .to_vec(),
+            models: vec![UsagePoint {
+                provider: Some("openai".into()),
+                model: Some("Example".into()),
+                input: Some(2_728_500),
+                output: Some(110_000),
+                ..Default::default()
+            }],
             ..Default::default()
         });
 
@@ -1465,8 +1535,15 @@ mod navigation_tests {
                 if matches!(tag, "cpu" | "mem" | "disk" | "power_pc") {
                     assert!(has(|a| matches!(a, PopupAction::Process(..))), "{tag}");
                 }
-                if matches!(tag, "net" | "cpu" | "ai") {
+                if matches!(tag, "net" | "cpu") {
                     assert!(has(|a| matches!(a, PopupAction::Copy(_))), "{tag}");
+                }
+                if tag == "ai" {
+                    assert!(!has(|a| matches!(a, PopupAction::Copy(_))));
+                    assert!(has(|a| matches!(a, PopupAction::SelectAiProvider(p) if p == "Codex")));
+                    assert!(has(|a| matches!(a, PopupAction::SelectAiProvider(p) if p == "Antigravity")));
+                    assert!(has(|a| matches!(a, PopupAction::SelectAiPeriod(crate::ai::magpie::MagpiePeriod::Month))));
+                    assert!(has(|a| matches!(a, PopupAction::SelectAiMetric(crate::ai::AiActivityMetric::Speed))));
                 }
                 if tag == "disk" {
                     assert!(has(|a| matches!(a, PopupAction::SelectDisk(None))));
@@ -4794,14 +4871,13 @@ fn draw_pair_row(
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         ) {
-            let rw = (gfx.measure_text_width(right, &rfmt) + 3.0).min(w * 0.72);
             let right_rect = D2D_RECT_F {
-                left: (x + w - rw - 2.0).max(x),
+                left: x + w * 0.28,
                 top: y,
                 right: x + w,
                 bottom: y + row_h,
             };
-            gfx.draw_text_tabular(right, &rfmt, right_rect, right_color);
+            let rw = gfx.draw_text_tabular(right, &rfmt, right_rect, right_color);
             left_w = (w - rw - 8.0).max(0.0);
         }
     }

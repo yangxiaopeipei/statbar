@@ -1,3 +1,4 @@
+mod button;
 pub mod fonts;
 pub mod icons;
 pub mod meter;
@@ -332,19 +333,19 @@ impl Graphics {
     }
 
     /// Draws text with OpenType Tabular Figures (`tnum`) enabled so changing numeric metrics
-    /// never jitter horizontally.
+    /// never jitter horizontally. Returns the width including tabular digit spacing.
     pub fn draw_text_tabular(
         &self,
         text: &str,
         fmt: &IDWriteTextFormat,
         rect: D2D_RECT_F,
         color: D2D1_COLOR_F,
-    ) {
+    ) -> f32 {
         if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
-            return;
+            return 0.0;
         }
         let Ok(brush) = self.brush(color) else {
-            return;
+            return 0.0;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
         let w = (rect.right - rect.left).max(1.0);
@@ -377,9 +378,15 @@ impl Graphics {
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
-            return;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            return if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                metrics.widthIncludingTrailingWhitespace.ceil()
+            } else {
+                w
+            };
         }
         self.draw_text(text, fmt, rect, color);
+        w
     }
 
     /// Renders onto a 32-bit premultiplied BGRA DIB section and commits it via `UpdateLayeredWindow`.
