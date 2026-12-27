@@ -34,6 +34,7 @@ mod ai_detail;
 mod cards;
 mod devices;
 mod disks;
+mod flags;
 mod network;
 mod tabs;
 use cards::{body_layout, BodyLayout};
@@ -83,7 +84,10 @@ pub enum PopupAction {
     Process(u32, u64, String),
     OpenVolume(String),
     RefreshNetwork(bool),
+    SelectAdapter(u64),
     SelectDevice(String),
+    ToggleAdapterAddresses,
+    ToggleDisconnectedAdapters,
     SelectDisk(Option<String>),
     SelectAiProvider(String),
     SelectAiPeriod(crate::ai::magpie::MagpiePeriod),
@@ -1177,6 +1181,38 @@ mod navigation_tests {
     }
 
     #[test]
+    fn network_footer_only_refreshes_visible_details() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+        let mut prefs = Prefs::default();
+        let weather = WeatherModule::new(&prefs);
+        let ai = AiModule::new();
+        let power = PowerModule::new();
+        let gfx = Graphics::new().unwrap();
+        let pal = palette_with_scheme(1, 0);
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let check = |prefs: &Prefs, refresh: bool| {
+            let mut hits = Vec::new();
+            gfx.paint_dc_buffered(dc, 338, 48, 96.0, |g, _, _| {
+                draw_popup_footer(g, "system:NET", &weather, &power, &ai, prefs, &pal,
+                    0.0, 0.0, 338.0, 48.0, 0, &mut hits);
+            }).unwrap();
+            assert_eq!(hits.iter().any(|hit| hit.action == PopupAction::RefreshCurrent), refresh);
+            assert!(hits.iter().any(|hit| hit.action == PopupAction::OpenUrl("ms-settings:network-status")));
+        };
+        prefs.toggle_card("system:NET", "quality");
+        check(&prefs, true);
+        prefs.toggle_card("system:NET", "interfaces");
+        check(&prefs, false);
+        prefs.toggle_card("system:NET", "quality");
+        check(&prefs, false); // Public IPs have a dedicated query action.
+        prefs.toggle_service("google");
+        check(&prefs, true);
+        prefs.toggle_card("system:NET", "quality");
+        check(&prefs, false);
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
     fn five_device_fixture_renders_two_pages_with_fixed_footer_at_175_percent() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
 
@@ -2117,7 +2153,32 @@ mod navigation_tests {
                     },
                 ],
             });
+            monitor.network.set_preview_data(
+                crate::monitor::network::PublicIps {
+                    direct: Some(crate::monitor::network::IpEndpoint {
+                        ip: std::net::Ipv4Addr::new(203, 0, 113, 10).into(),
+                        country_code: Some("CN".into()),
+                        location: Some("福建 厦门 · 联通".into()),
+                    }),
+                    v4: Some(crate::monitor::network::IpEndpoint {
+                        ip: std::net::Ipv4Addr::new(198, 51, 100, 42).into(),
+                        country_code: Some("US".into()),
+                        location: Some("Los Angeles · ExampleNet".into()),
+                    }),
+                    v6: Some("2001:db8:abc1:23de:45fa:678b:cdef:1234".parse().unwrap()),
+                },
+            );
         }
+        monitor.network.set_preview_adapters(vec![crate::monitor::network::Adapter {
+            luid: 12, name: "WLAN".into(), kind: "Wi-Fi", status: "已连接", hardware: true, up: true,
+            rx_link_bps: 1_441_200_000, tx_link_bps: 1_441_200_000,
+            addresses: vec!["192.168.1.105:0".parse().unwrap()],
+            gateways: vec!["192.168.1.1:0".parse().unwrap()],
+            dns: vec!["192.168.1.1:0".parse().unwrap()],
+            wifi: Some(crate::monitor::network::Wifi {
+                ssid: "Home".into(), signal: "86%".into(), band: Some("5 GHz"), channel: Some(48),
+            }),
+        }]);
         let now_ms = crate::monitor::history::now_unix_ms();
         let len = history.len();
         for (i, snap) in history.into_iter().enumerate() {
@@ -2131,6 +2192,18 @@ mod navigation_tests {
 
         let mut prefs = Prefs::default();
         prefs.city = "厦门市".into();
+        prefs.service_interval_secs = 30;
+        use crate::monitor::network::ServiceStatus::{Pending, Response};
+        for (id, status) in [
+            ("google", Response { ms: 176, code: 200 }),
+            ("github", Response { ms: 248, code: 200 }),
+            ("chatgpt", Response { ms: 470, code: 302 }),
+            ("bilibili", Pending),
+            ("baidu", Response { ms: 38, code: 200 }),
+        ] {
+            prefs.toggle_service(id);
+            monitor.network.set_service_preview(id, status);
+        }
         let mut weather = WeatherModule::new(&prefs);
         weather.data = Some(Forecast {
             updated: chrono::Local::now().timestamp(),
@@ -2413,7 +2486,19 @@ mod navigation_tests {
                     assert!(has(|a| matches!(a, PopupAction::OpenVolume(v) if v == "C:")));
                 }
                 if tag == "weather" { assert!(has(|a| matches!(a, PopupAction::OpenCitySearch))); }
-                if tag == "net" { assert!(has(|a| matches!(a, PopupAction::RefreshNetwork(true)))); }
+                if tag == "net" {
+                    let query = hits.iter()
+                        .find(|h| matches!(h.action, PopupAction::RefreshNetwork(true)))
+                        .unwrap();
+                    let mut previous = query.rect;
+                    for address in ["203.0.113.10", "198.51.100.42", "2001:db8:abc1:23de:45fa:678b:cdef:1234"] {
+                        let row = hits.iter()
+                            .find(|h| matches!(&h.action, PopupAction::Copy(ip) if ip == address))
+                            .unwrap();
+                        assert!(previous.bottom <= row.rect.top, "{mode_name} {address}");
+                        previous = row.rect;
+                    }
+                }
                 let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize) };
                 let mut bmp = Vec::with_capacity(54 + slice.len());
                 bmp.extend_from_slice(b"BM");
@@ -2998,6 +3083,7 @@ fn footer_layout(key: &str, power: &PowerModule, prefs: &Prefs, page: usize) -> 
     if key == "power:@all" {
         devices::footer_layout(power, prefs, page)
     } else if key == "weather"
+        || key == "system:NET"
         || key.starts_with("power:")
         || key.starts_with("ai:")
     {
@@ -3026,6 +3112,7 @@ fn draw_popup_footer(gfx: &Graphics, key: &str, weather: &WeatherModule, power: 
             (devices::footer_actions(power, k.trim_start_matches("power:"), compact), power.is_loading())
         }
         k if k.starts_with("ai:") => (vec![("AI 服务", PopupAction::OpenSettings(SOURCES_KEY.into()))], ai.is_loading()),
+        "system:NET" => (vec![("网络设置", PopupAction::OpenUrl("ms-settings:network-status"))], false),
         _ => return,
     };
     let y = bottom - 39.0;
@@ -3039,6 +3126,9 @@ fn draw_popup_footer(gfx: &Graphics, key: &str, weather: &WeatherModule, power: 
         let btn_rect = D2D_RECT_F { left, top: y, right: left + w_btn, bottom: y + 30.0 };
         popup_button(gfx, family, pal, text, btn_rect, action, false, hits);
         left += w_btn + 8.0;
+    }
+    if key == "system:NET" && !network::can_refresh(prefs) {
+        return;
     }
     let rect = D2D_RECT_F { left: x + cw - refresh_w, top: y, right: x + cw, bottom: y + button::HEIGHT };
     if key == "weather" {

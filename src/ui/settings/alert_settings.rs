@@ -11,9 +11,9 @@ pub enum AlertField {
 impl AlertField {
     fn label(self) -> &'static str {
         match self {
-            Self::Threshold => "阈值",
+            Self::Threshold => "触发值",
             Self::Duration => "持续时间",
-            Self::Cooldown => "冷却时间",
+            Self::Cooldown => "提醒间隔",
         }
     }
 
@@ -51,8 +51,8 @@ impl AlertField {
                     format!("输入 {}–{} {}", s.min, s.max, s.unit)
                 }
             }),
-            Self::Duration => format!("0–{} 秒，0 为立即", AlertPrefs::MAX_DURATION_SECS),
-            Self::Cooldown => format!("0–{} 秒，0 为不限", AlertPrefs::MAX_COOLDOWN_SECS),
+            Self::Duration => format!("0–{} 秒，0 表示立即提醒", AlertPrefs::MAX_DURATION_SECS),
+            Self::Cooldown => format!("0–{} 秒，0 表示不限", AlertPrefs::MAX_COOLDOWN_SECS),
         }
     }
 
@@ -203,6 +203,38 @@ pub(super) fn edit_feedback_height(width: f32) -> f32 {
     if width < 400.0 { 44.0 } else { 30.0 }
 }
 
+fn field_buttons(
+    g: &Graphics, family: Option<&str>, kind: AlertKind, rule: &AlertRule, row: D2D_RECT_F,
+) -> Vec<(AlertField, String, D2D_RECT_F)> {
+    let mut buttons: Vec<_> = [AlertField::Threshold, AlertField::Duration, AlertField::Cooldown]
+        .into_iter()
+        .filter(|&field| field != AlertField::Threshold || kind.threshold().is_some())
+        .map(|field| (field, format!("{} · {}", field.label(), field.display(kind, rule)), row))
+        .collect();
+    let width = row.right - row.left;
+    // Pack from the end so duration and cooldown stay together when the threshold wraps.
+    let mut cols = buttons.len();
+    while cols > 1 {
+        let available = (width + 8.0) / cols as f32 - 8.0;
+        if buttons[buttons.len() - cols..].iter().all(|(_, label, _)| {
+            text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 16.0 <= available
+        }) {
+            break;
+        }
+        cols -= 1;
+    }
+    for (i, group) in buttons.rchunks_mut(cols).rev().enumerate() {
+        let stride = (width + 8.0) / group.len() as f32;
+        for (j, (_, _, rect)) in group.iter_mut().enumerate() {
+            rect.left += j as f32 * stride;
+            rect.right = rect.left + stride - 8.0;
+            rect.top += i as f32 * 40.0;
+            rect.bottom += i as f32 * 40.0;
+        }
+    }
+    buttons
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     g: &Graphics,
@@ -214,6 +246,7 @@ pub(super) fn draw(
     x: f32,
     w: f32,
     mut y: f32,
+    view_rect: D2D_RECT_F,
     feedback: Option<&str>,
     hits: &mut Vec<HitRegion>,
     desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
@@ -231,7 +264,7 @@ pub(super) fn draw(
         g,
         family,
         pal,
-        "告警类别",
+        "提醒类别",
         &["系统与设备", "AI"],
         usize::from(ai),
         left,
@@ -241,9 +274,9 @@ pub(super) fn draw(
         |i| SettingsAction::SelectAlertGroup(i == 1),
     );
     let description = if ai {
-        "数据来自 Magpie。今日 Token 为全局输入 + 输出，费用仅含已计价部分。点击数值编辑，按 Enter 或保存生效。"
+        "数据来自 Magpie。今日 Token 含全部输入输出，费用只算有定价的请求。点数值修改，按回车或保存生效。"
     } else {
-        "按规则发送 Windows 通知。点击数值可编辑，按 Enter 或保存生效。"
+        "达到条件时发送系统通知。点数值修改，按回车或保存生效。"
     };
     draw_wrapped_text(
         g,
@@ -276,7 +309,7 @@ pub(super) fn draw(
                     right,
                     bottom: y + 10.0,
                 },
-                hex_color(pal.accent),
+                hex_color(feedback_color(pal, message)),
             );
             y += 18.0;
         }
@@ -287,9 +320,9 @@ pub(super) fn draw(
         family,
         pal,
         if ai {
-            "AI 告警规则"
+            "AI 提醒规则"
         } else {
-            "系统告警规则"
+            "系统提醒规则"
         },
         x,
         y,
@@ -300,7 +333,10 @@ pub(super) fn draw(
     {
         let rule = prefs.alerts.rule(kind);
         let active = edit.filter(|draft| draft.kind == kind);
-        let height = if active.is_some() { 122.0 + edit_feedback_height(w) } else { 100.0 };
+        let fields = field_buttons(g, family, kind, rule,
+            D2D_RECT_F { left, top: y + 55.0, right, bottom: y + 89.0 });
+        let fields_bottom = fields.last().unwrap().2.bottom;
+        let bottom = fields_bottom + if active.is_some() { 35.0 + edit_feedback_height(w) } else { 11.0 };
         draw_card(
             g,
             pal,
@@ -308,7 +344,7 @@ pub(super) fn draw(
                 left: x,
                 top: y,
                 right: x + w,
-                bottom: y + height,
+                bottom,
             },
         );
         draw_toggle_setting(
@@ -325,36 +361,9 @@ pub(super) fn draw(
         );
         draw_row_divider(g, pal, left, y + 46.0, right - left);
 
-        let fields = [
-            AlertField::Threshold,
-            AlertField::Duration,
-            AlertField::Cooldown,
-        ];
-        let fields = if kind.threshold().is_some() {
-            &fields[..]
-        } else {
-            &fields[1..]
-        };
-        let col = ((right - left - 8.0 * (fields.len() - 1) as f32) / fields.len() as f32).max(0.0);
-        for (i, &field) in fields.iter().enumerate() {
-            let left = left + i as f32 * (col + 8.0);
-            let rect = D2D_RECT_F {
-                left,
-                top: y + 55.0,
-                right: left + col,
-                bottom: y + 89.0,
-            };
-            let label = format!("{} · {}", field.label(), field.display(kind, rule));
+        for (field, label, rect) in fields {
             let selected = active.is_some_and(|draft| draft.field == field);
-            draw_button(
-                g,
-                family,
-                pal,
-                rect,
-                &label,
-                pal.tile,
-                if selected { pal.accent } else { pal.ink },
-            );
+            button::text(g, family, pal, rect, &label, ButtonStyle::choice(selected));
             hits.push(HitRegion {
                 rect,
                 action: SettingsAction::EditAlert(kind, field),
@@ -363,9 +372,9 @@ pub(super) fn draw(
         if let Some(draft) = active {
             let save = D2D_RECT_F {
                 left: right - 64.0,
-                top: y + 94.0,
+                top: fields_bottom + 5.0,
                 right,
-                bottom: y + 122.0,
+                bottom: fields_bottom + 35.0,
             };
             let cancel = D2D_RECT_F {
                 left: save.left - 72.0,
@@ -382,8 +391,8 @@ pub(super) fn draw(
                 input,
                 draft.text.clone(),
             ));
-            draw_button(g, family, pal, cancel, "取消", pal.tile, pal.ink);
-            draw_button(g, family, pal, save, "保存", pal.tile, pal.accent);
+            button::text(g, family, pal, cancel, "取消", ButtonStyle::Normal);
+            button::text(g, family, pal, save, "保存", ButtonStyle::submit(rect_fits(input, view_rect)));
             hits.push(HitRegion {
                 rect: cancel,
                 action: SettingsAction::CancelAlertEdit,
@@ -398,11 +407,11 @@ pub(super) fn draw(
                 family,
                 draft.error.as_deref().unwrap_or(&hint),
                 11.5,
-                D2D_RECT_F { left, top: y + 126.0, right, bottom: y + height - 3.0 },
+                D2D_RECT_F { left, top: save.bottom + 2.0, right, bottom: bottom - 3.0 },
                 if draft.error.is_some() { pal.danger } else { pal.muted },
             );
         }
-        y += height + 10.0;
+        y = bottom + 10.0;
     }
     y
 }
@@ -410,6 +419,28 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_alert_buttons_keep_values_and_units_visible() {
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let prefs = Prefs::default();
+        let row = D2D_RECT_F { left: 14.0, top: 55.0, right: 352.0, bottom: 89.0 };
+        for kind in AlertKind::ALL {
+            let fields = field_buttons(&gfx, None, kind, prefs.alerts.rule(kind), row);
+            if kind == AlertKind::AiDailyTokens {
+                assert_eq!(fields[0].2, row);
+                assert!(fields[1].2.top > row.bottom);
+            }
+            for pair in fields.windows(2) {
+                assert!(pair[0].2.right < pair[1].2.left || pair[0].2.bottom < pair[1].2.top);
+            }
+            for (_, label, rect) in fields {
+                let width = text_width(&gfx, None, &label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                assert!(width + 16.0 <= rect.right - rect.left, "{label}");
+            }
+        }
+    }
 
     #[test]
     fn threshold_validation_respects_rules_and_units() {
@@ -420,11 +451,11 @@ mod tests {
         );
         assert_eq!(parse(AlertKind::CpuLoad, "101"), None);
         assert_eq!(parse(AlertKind::CpuLoad, "NaN"), None);
-        let latency = AlertKind::NetworkLatency;
-        let spec = latency.threshold().unwrap();
-        assert_eq!(parse(latency, &spec.max.to_string()), Some(Value::Threshold(spec.max)));
-        assert_eq!(parse(latency, &(spec.max + 1.0).to_string()), None);
-        assert_eq!(AlertField::Threshold.hint(latency), format!("输入 {}–{} ms", spec.min, spec.max));
+        let temperature = AlertKind::GpuTemperature;
+        let spec = temperature.threshold().unwrap();
+        assert_eq!(parse(temperature, &spec.max.to_string()), Some(Value::Threshold(spec.max)));
+        assert_eq!(parse(temperature, &(spec.max + 1.0).to_string()), None);
+        assert_eq!(AlertField::Threshold.hint(temperature), format!("输入 {}–{} °C", spec.min, spec.max));
         assert_eq!(
             parse(AlertKind::AiShortQuota, "1.25"),
             Some(Value::Threshold(1.25))
@@ -445,7 +476,7 @@ mod tests {
 
     #[test]
     fn time_fields_accept_zero_and_enforce_their_own_maximum() {
-        let kind = AlertKind::NetworkLatency;
+        let kind = AlertKind::CpuLoad;
         assert_eq!(
             AlertField::Duration.parse(kind, "0"),
             Some(Value::Seconds(0))

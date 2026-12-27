@@ -1,51 +1,44 @@
+use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr::{addr_of, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::core::{GUID, HSTRING, PCWSTR};
+use windows::core::{w, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Security::Authorization::AppCapabilityAccess::{
     AppCapability, AppCapabilityAccessStatus,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_BUFFER_OVERFLOW, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_SUCCESS, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND,
+    LPARAM, WPARAM,
 };
 use windows::Win32::NetworkManagement::Ndis::{
     IfOperStatusDormant as IF_DORMANT, IfOperStatusDown as IF_DOWN,
     IfOperStatusLowerLayerDown as IF_LOWER_LAYER_DOWN, IfOperStatusNotPresent as IF_NOT_PRESENT,
     IfOperStatusTesting as IF_TESTING, IfOperStatusUp as IF_UP, NET_IF_ADMIN_STATUS_DOWN,
-    NET_LUID_LH,
 };
 use windows::Win32::NetworkManagement::{IpHelper::*, WiFi::*};
 use windows::Win32::Networking::WinSock::{
-    FreeAddrInfoExW, GetAddrInfoExCancel, GetAddrInfoExOverlappedResult, GetAddrInfoExW,
-    IpDadStateDeprecated, IpDadStatePreferred, WSACleanup, WSAStartup, ADDRESS_FAMILY, ADDRINFOEXW,
-    AF_INET, AF_INET6, AF_UNSPEC, NS_DNS, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ADDRESS,
-    SOCK_STREAM, WSADATA,
+    IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN,
+    SOCKADDR_IN6, SOCKET_ADDRESS,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::System::IO::OVERLAPPED;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::config::{CustomService, MAX_CUSTOM_SERVICES};
+
 pub const WM_NETWORK_DONE: u32 = WM_APP + 17;
-pub const MAX_LATENCY_MS: u32 = 1_000;
-const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const DETAIL_INTERVAL: Duration = Duration::from_secs(10);
 const SAMPLE_TTL: Duration = Duration::from_secs(30);
 const PUBLIC_TTL: Duration = Duration::from_secs(300);
-const DNS_TIMEOUT_MS: u32 = 1_250;
-const ATTEMPTS: u32 = 3;
-const MAX_CANDIDATES: usize = 3;
-// Keep room above the maximum alert threshold so it remains observable.
-const ECHO_TIMEOUT_MS: u32 = MAX_LATENCY_MS + 150;
-const PING_BUDGET: Duration =
-    Duration::from_millis(((MAX_CANDIDATES as u32 + ATTEMPTS - 1) * ECHO_TIMEOUT_MS + 100) as u64);
 
 pub struct Adapter {
     pub luid: u64,
@@ -69,49 +62,132 @@ pub struct Wifi {
     pub channel: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpEndpoint {
+    pub ip: IpAddr,
+    pub country_code: Option<String>,
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublicIps {
-    pub v4: Option<IpAddr>,
+    pub direct: Option<IpEndpoint>,
+    pub v4: Option<IpEndpoint>,
     pub v6: Option<IpAddr>,
 }
 
-pub struct Probes {
-    pub gateway: Probe,
-    pub target: Option<Probe>,
+#[derive(Clone, Copy)]
+pub struct Service {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub host: &'static str,
 }
 
-impl Probes {
-    pub fn gateway(&self) -> Option<&Probe> {
-        self.gateway.is_fresh().then_some(&self.gateway)
+pub const SERVICES: [Service; 9] = [
+    Service { id: "google", name: "Google", host: "www.google.com" },
+    Service { id: "github", name: "GitHub", host: "github.com" },
+    Service { id: "chatgpt", name: "ChatGPT", host: "chatgpt.com" },
+    Service { id: "claude", name: "Claude", host: "claude.ai" },
+    Service { id: "gemini", name: "Gemini", host: "gemini.google.com" },
+    Service { id: "bilibili", name: "哔哩哔哩", host: "www.bilibili.com" },
+    Service { id: "baidu", name: "百度", host: "www.baidu.com" },
+    Service { id: "taobao", name: "淘宝", host: "www.taobao.com" },
+    Service { id: "jd", name: "京东", host: "www.jd.com" },
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServiceStatus {
+    #[default]
+    Pending,
+    Response { ms: u32, code: u32 },
+    Failed,
+}
+
+#[derive(Default)]
+struct ServiceCheck {
+    // A preset ID or a normalized custom URL. An empty key means the slot is free.
+    key: String,
+    job: Job<ServiceStatus>,
+    status: ServiceStatus,
+    last_started: Option<Instant>,
+}
+
+impl ServiceCheck {
+    fn clear(&mut self) {
+        self.job.cancel();
+        self.key.clear();
+        self.status = ServiceStatus::Pending;
+        self.last_started = None;
     }
 
-    pub fn target(&self) -> Option<&Probe> {
-        self.target.as_ref().filter(|probe| probe.is_fresh())
+    fn begin_if_due(&mut self, now: Instant, interval_secs: u32) -> bool {
+        if self.key.is_empty() || self.job.receiver.is_some() {
+            return false;
+        }
+        let due = interval_secs != 0 && self.last_started.is_some_and(|at| {
+            now.saturating_duration_since(at) >= Duration::from_secs(u64::from(interval_secs))
+        });
+        if self.status != ServiceStatus::Pending && !due {
+            return false;
+        }
+        // Keep the previous reading visible while the scheduled refresh runs.
+        self.last_started = Some(now);
+        true
+    }
+
+    fn poll(&mut self, host: HWND, now: Instant, interval_secs: u32) {
+        if let Some(result) = self.job.take() {
+            self.status = result;
+        }
+        if !self.begin_if_due(now, interval_secs) {
+            return;
+        }
+        let url = SERVICES.iter().find(|s| s.id == self.key)
+            .map_or_else(|| self.key.clone(), |s| format!("https://{}/", s.host));
+        if !self.job.start(host, move |canceled| {
+            if canceled.load(Ordering::Relaxed) {
+                return ServiceStatus::Failed;
+            }
+            match crate::http::probe_service(&url) {
+                Some((ms, code)) => ServiceStatus::Response { ms, code },
+                None => ServiceStatus::Failed,
+            }
+        }) {
+            self.status = ServiceStatus::Failed;
+        }
     }
 }
 
-pub struct Probe {
-    pub address: Option<SocketAddr>,
-    pub result: ProbeResult,
-    at: Option<Instant>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    Direct,
+    SystemProxy,
+    Tun,
+    TunAndSystemProxy,
 }
 
-impl Probe {
-    fn is_fresh(&self) -> bool {
-        self.at.is_some_and(|at| at.elapsed() < SAMPLE_TTL)
+impl ProxyMode {
+    fn resolve(tun_up: bool, system_proxy: bool) -> Self {
+        match (tun_up, system_proxy) {
+            (true, true) => Self::TunAndSystemProxy,
+            (true, false) => Self::Tun,
+            (false, true) => Self::SystemProxy,
+            (false, false) => Self::Direct,
+        }
     }
-}
 
-#[derive(Debug, PartialEq)]
-pub enum ProbeResult {
-    NoGateway,
-    InvalidTarget,
-    Unresolved,
-    Unavailable,
-    Measured {
-        rtt_ms: Option<f64>,
-        lost: u32,
-        sent: u32,
-    },
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "直连",
+            Self::SystemProxy => "系统代理",
+            Self::Tun => "TUN 模式",
+            Self::TunAndSystemProxy => "TUN + 代理",
+        }
+    }
+
+    pub fn is_proxied(self) -> bool {
+        !matches!(self, Self::Direct)
+    }
 }
 
 /// Prints an address without its (unused) port, retaining IPv6 link-local scope IDs.
@@ -124,9 +200,6 @@ pub fn address_text(address: SocketAddr) -> String {
 
 pub fn valid_target(target: &str) -> bool {
     let target = target.trim();
-    if target.is_empty() {
-        return true;
-    }
     if let Ok(ip) = target.parse::<IpAddr>() {
         return usable_target(ip);
     }
@@ -229,27 +302,73 @@ fn fresh<T>(value: &Option<Timed<T>>, ttl: Duration) -> Option<&T> {
 
 #[derive(Default)]
 pub struct NetworkInfo {
-    target: String,
     host: Option<HWND>,
     details_disabled: bool,
-    probes_disabled: bool,
+    pub active_adapter: Option<u64>,
+    pub show_all_addresses: bool,
+    pub show_disconnected: bool,
     details_job: Job<Timed<Option<Vec<Adapter>>>>,
-    gateway_job: Job<Probe>,
-    target_job: Job<Probe>,
     public_job: Job<Timed<PublicIps>>,
+    services: [ServiceCheck; SERVICES.len() + MAX_CUSTOM_SERVICES],
     next_details: Option<Instant>,
-    next_gateway: Option<Instant>,
-    next_target: Option<Instant>,
     public_requested: bool,
+    public_auto_queried: bool,
     details: Option<Timed<Option<Vec<Adapter>>>>,
-    probes: Option<Probes>,
     public: Option<Timed<PublicIps>>,
 }
 
 impl NetworkInfo {
-    pub fn poll(&mut self, host: HWND, target: &str, force: bool, public_ip: bool) {
-        let target_changed = self.update_target(target);
-        self.collect_jobs();
+    /// Zero disables periodic checks but still measures on open and manual refresh.
+    pub fn sync_services(
+        &mut self,
+        host: HWND,
+        enabled: &[String],
+        custom: &[CustomService],
+        force: bool,
+        interval_secs: u32,
+    ) {
+        self.host = Some(host);
+        let now = Instant::now();
+        let active = SERVICES.iter()
+            .filter(|s| enabled.iter().any(|id| id == s.id))
+            .map(|s| s.id)
+            .chain(custom.iter().take(MAX_CUSTOM_SERVICES).filter(|s| s.enabled).map(|s| s.url.as_str()));
+        // Keep slots by destination, even if an earlier custom row was removed.
+        for check in &mut self.services {
+            if !check.key.is_empty() && (force || !active.clone().any(|key| key == check.key)) {
+                check.clear();
+            }
+        }
+        for key in active {
+            if let Some(check) = self.service_slot(key) {
+                check.poll(host, now, interval_secs);
+            }
+        }
+    }
+
+    fn service_slot(&mut self, key: &str) -> Option<&mut ServiceCheck> {
+        let i = self.services.iter().position(|s| s.key == key)
+            .or_else(|| self.services.iter().position(|s| s.key.is_empty()))?;
+        let check = &mut self.services[i];
+        if check.key.is_empty() {
+            check.key.push_str(key);
+        }
+        Some(check)
+    }
+
+    pub fn service_status(&self, key: &str) -> ServiceStatus {
+        self.services.iter().find(|s| s.key == key)
+            .map(|s| s.status)
+            .unwrap_or(ServiceStatus::Pending)
+    }
+
+    #[cfg(test)]
+    pub fn set_service_preview(&mut self, key: &str, status: ServiceStatus) {
+        self.service_slot(key).unwrap().status = status;
+    }
+
+    pub fn poll(&mut self, host: HWND, force: bool, public_ip: bool) {
+        self.on_done();
         self.host = Some(host);
         let now = Instant::now();
         if fresh(&self.public, PUBLIC_TTL).is_none() {
@@ -260,11 +379,6 @@ impl NetworkInfo {
         }
         if force {
             self.next_details = None;
-            // The settings path also forces refresh when saving a new target.
-            if !target_changed {
-                self.next_gateway = None;
-            }
-            self.next_target = None;
         }
         if !self.details_disabled
             && self.next_details.is_none_or(|at| now >= at)
@@ -274,96 +388,69 @@ impl NetworkInfo {
         {
             self.next_details = Some(now + DETAIL_INTERVAL);
         }
-        if !self.probes_disabled {
-            if self.next_gateway.is_none_or(|at| now >= at)
-                && self.gateway_job.start(host, probe_gateway)
-            {
-                self.next_gateway = Some(now + PROBE_INTERVAL);
-            }
-        }
-        self.start_target_if_due(host, now);
         if public_ip && !self.public_job.pending() {
-            self.public = None;
+            // Keep previously fetched IPs visible while refreshing so they don't vanish on click.
             self.public_requested = true;
+            self.public_auto_queried = true;
         }
         if self.public_requested
             && self.public_job.start(host, |canceled| {
-                let v4 = (!canceled.load(Ordering::Relaxed))
-                    .then(|| public_lookup("https://api.ipify.org/", true))
-                    .flatten();
-                let v6 = (!canceled.load(Ordering::Relaxed))
-                    .then(|| public_lookup("https://api6.ipify.org/", false))
-                    .flatten();
-                (Instant::now(), PublicIps { v4, v6 })
+                let (direct, v4, v6) = std::thread::scope(|scope| {
+                    let direct = scope.spawn(|| {
+                        (!canceled.load(Ordering::Relaxed))
+                            .then(direct_lookup)
+                            .flatten()
+                    });
+                    let v4 = scope.spawn(|| {
+                        (!canceled.load(Ordering::Relaxed))
+                            .then(egress_v4_lookup)
+                            .flatten()
+                    });
+                    let v6 = scope.spawn(|| {
+                        (!canceled.load(Ordering::Relaxed))
+                            .then(|| public_lookup("https://api6.ipify.org/", false))
+                            .flatten()
+                    });
+                    (
+                        direct.join().ok().flatten(),
+                        v4.join().ok().flatten(),
+                        v6.join().ok().flatten(),
+                    )
+                });
+                (Instant::now(), PublicIps { direct, v4, v6 })
             })
         {
             self.public_requested = false;
         }
     }
 
-    fn update_target(&mut self, target: &str) -> bool {
-        let target = target.trim();
-        if self.target.eq_ignore_ascii_case(target) {
-            return false;
-        }
-        self.target = target.to_ascii_lowercase();
-        if let Some(probes) = &mut self.probes {
-            probes.target = None;
-        }
-        self.target_job.cancel();
-        self.next_target = None;
-        true
-    }
-
-    fn start_target_if_due(&mut self, host: HWND, now: Instant) {
-        if !self.probes_disabled
-            && !self.target.is_empty()
-            && self.next_target.is_none_or(|at| now >= at)
-        {
-            let target = self.target.clone();
-            if self
-                .target_job
-                .start(host, move |canceled| probe_target(&target, canceled))
-            {
-                self.next_target = Some(now + PROBE_INTERVAL);
-            }
-        }
-    }
-
     pub fn on_done(&mut self) {
-        self.collect_jobs();
-        // A replacement target starts as soon as the canceled job releases its slot.
-        if self.next_target.is_none() {
-            if let Some(host) = self.host {
-                self.start_target_if_due(host, Instant::now());
+        if let Some(host) = self.host {
+            // Completion messages can unblock a replacement, but only sync_services
+            // knows whether the diagnostics card is still open for periodic checks.
+            let now = Instant::now();
+            for check in &mut self.services {
+                check.poll(host, now, 0);
             }
         }
-    }
-
-    fn collect_jobs(&mut self) {
         if let Some(value) = self.details_job.take() {
             self.details = Some(value);
         }
-        if let Some(gateway) = self.gateway_job.take() {
-            self.probes_mut().gateway = gateway;
+        if let Some((at, next)) = self.public_job.take() {
+            // Preserve the last known endpoint if a refresh briefly fails on one provider.
+            if let Some((_, prev)) = self.public.take() {
+                self.public = Some((
+                    at,
+                    PublicIps {
+                        direct: next.direct.or(prev.direct),
+                        v4: next.v4.or(prev.v4),
+                        v6: next.v6.or(prev.v6),
+                    },
+                ));
+            } else {
+                self.public = Some((at, next));
+            }
         }
-        if let Some(target) = self.target_job.take() {
-            self.probes_mut().target = Some(target);
-        }
-        if let Some(value) = self.public_job.take() {
-            self.public = Some(value);
-        }
-    }
-
-    fn probes_mut(&mut self) -> &mut Probes {
-        self.probes.get_or_insert_with(|| Probes {
-            gateway: Probe {
-                address: None,
-                result: ProbeResult::Unavailable,
-                at: None,
-            },
-            target: None,
-        })
     }
 
     pub fn adapters(&self) -> Option<&[Adapter]> {
@@ -374,12 +461,6 @@ impl NetworkInfo {
         matches!(fresh(&self.details, SAMPLE_TTL), Some(None))
     }
 
-    pub fn probes(&self) -> Option<&Probes> {
-        self.probes
-            .as_ref()
-            .filter(|p| p.gateway().is_some() || p.target().is_some())
-    }
-
     pub fn public_ips(&self) -> Option<&PublicIps> {
         fresh(&self.public, PUBLIC_TTL)
     }
@@ -388,21 +469,12 @@ impl NetworkInfo {
         self.public_requested || self.public_job.pending()
     }
 
-    pub fn latency_sample(&self) -> Option<(Instant, f64)> {
-        let probes = self.probes()?;
-        let probe = if self.target.is_empty() {
-            probes.gateway()?
-        } else {
-            probes.target()?
-        };
-        if let ProbeResult::Measured {
-            rtt_ms: Some(ms), ..
-        } = probe.result
-        {
-            Some((probe.at?, ms))
-        } else {
-            None
-        }
+    pub fn proxy_mode(&self) -> ProxyMode {
+        let tun_up = self.adapters().is_some_and(|list| {
+            list.iter()
+                .any(|a| a.up && matches!(a.kind, "隧道" | "虚拟网卡"))
+        });
+        ProxyMode::resolve(tun_up, system_proxy_enabled())
     }
 
     pub fn set_details_enabled(&mut self, enabled: bool) {
@@ -410,28 +482,35 @@ impl NetworkInfo {
             self.details = None;
             self.details_job.cancel();
             self.next_details = None;
+            self.active_adapter = None;
+            self.show_all_addresses = false;
+            self.show_disconnected = false;
         }
         self.details_disabled = !enabled;
     }
 
-    pub fn set_probes_enabled(&mut self, enabled: bool) {
-        if !enabled {
-            self.clear_probes();
-        }
-        self.probes_disabled = !enabled;
+    pub fn needs_auto_public(&self) -> bool {
+        !self.public_auto_queried && self.public_ips().is_none() && !self.public_pending()
     }
 
-    fn clear_probes(&mut self) {
-        self.probes = None;
-        self.gateway_job.cancel();
-        self.target_job.cancel();
-        self.next_gateway = None;
-        self.next_target = None;
+    #[cfg(test)]
+    pub fn set_preview_adapters(&mut self, adapters: Vec<Adapter>) {
+        self.details = Some((Instant::now(), Some(adapters)));
+    }
+
+    #[cfg(test)]
+    pub fn set_preview_data(&mut self, public: PublicIps) {
+        self.public = Some((Instant::now(), public));
+        self.public_auto_queried = true;
     }
 
     pub fn clear_private(&mut self) {
+        for check in &mut self.services {
+            check.clear();
+        }
         self.public = None;
         self.public_requested = false;
+        self.public_auto_queried = false;
         self.public_job.cancel();
     }
 
@@ -440,9 +519,240 @@ impl NetworkInfo {
         self.details = None;
         self.details_job.cancel();
         self.next_details = None;
-        self.target.clear();
-        self.clear_probes();
+        self.active_adapter = None;
+        self.show_all_addresses = false;
+        self.show_disconnected = false;
     }
+}
+
+fn system_proxy_enabled() -> bool {
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let mut enable = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let proxy_on = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            w!("ProxyEnable"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut enable).cast()),
+            Some(&mut size),
+        ) == ERROR_SUCCESS
+            && enable != 0
+    };
+    if proxy_on {
+        return true;
+    }
+    let mut buf = [0u16; 256];
+    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            w!("AutoConfigURL"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        ) == ERROR_SUCCESS
+            && buf.iter().take_while(|&&c| c != 0).any(|&c| c > b' ' as u16)
+    }
+}
+
+fn direct_lookup() -> Option<IpEndpoint> {
+    // Bypass Windows system proxy and query CN-routed services so split-tunnel rules send it DIRECT.
+    let ipip = crate::http::get_text_direct("https://myip.ipip.net/json", 2600, 1024)
+        .ok()
+        .and_then(|body| parse_ipip_json(&body));
+    if let Some(ep) = ipip.as_ref().filter(|e| e.ip.is_ipv4()) {
+        return Some(ep.clone());
+    }
+    // On dual-stack connections myip.ipip.net may return IPv6; prefer IPv4 from oray while keeping
+    // ipip's richer region/ISP metadata when available.
+    let oray_v4 = crate::http::get_text_direct("https://ddns.oray.com/checkip", 2600, 256)
+        .ok()
+        .and_then(|body| parse_oray_checkip(&body));
+    merge_direct_prefer_v4(ipip, oray_v4)
+}
+
+fn merge_direct_prefer_v4(
+    ipip: Option<IpEndpoint>,
+    oray_v4: Option<IpEndpoint>,
+) -> Option<IpEndpoint> {
+    match (ipip, oray_v4) {
+        (Some(ep), _) if ep.ip.is_ipv4() => Some(ep),
+        (Some(meta), Some(v4)) => Some(IpEndpoint {
+            ip: v4.ip,
+            country_code: meta.country_code,
+            location: meta.location,
+        }),
+        (Some(v6), None) => Some(v6),
+        (None, Some(v4)) => Some(v4),
+        (None, None) => None,
+    }
+}
+
+fn parse_oray_checkip(body: &str) -> Option<IpEndpoint> {
+    let raw = body
+        .split_once(':')
+        .map_or(body.trim(), |(_, rest)| rest.trim());
+    let ip = parse_public_ip(raw, true)?;
+    Some(IpEndpoint {
+        ip,
+        country_code: None,
+        location: None,
+    })
+}
+
+fn egress_v4_lookup() -> Option<IpEndpoint> {
+    if let Ok(body) = crate::http::get_text("https://api-ipv4.ip.sb/geoip", 2600, 2048) {
+        if let Some(endpoint) = parse_ipsb_geoip(&body) {
+            return Some(endpoint);
+        }
+    }
+    public_lookup("https://api.ipify.org/", true).map(|ip| IpEndpoint {
+        ip,
+        country_code: None,
+        location: None,
+    })
+}
+
+fn cn_region_code(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "中国" => Some("CN"),
+        "香港" | "中国香港" => Some("HK"),
+        "台湾" | "中国台湾" => Some("TW"),
+        "澳门" | "中国澳门" => Some("MO"),
+        "美国" => Some("US"),
+        "日本" => Some("JP"),
+        "新加坡" => Some("SG"),
+        "韩国" => Some("KR"),
+        "英国" => Some("GB"),
+        "德国" => Some("DE"),
+        "法国" => Some("FR"),
+        "荷兰" => Some("NL"),
+        "加拿大" => Some("CA"),
+        "澳大利亚" => Some("AU"),
+        "俄罗斯" => Some("RU"),
+        "越南" => Some("VN"),
+        "泰国" => Some("TH"),
+        "马来西亚" => Some("MY"),
+        "印度" => Some("IN"),
+        _ => None,
+    }
+}
+
+fn parse_ipip_json(body: &str) -> Option<IpEndpoint> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    if val.get("ret").and_then(|v| v.as_str()) != Some("ok") {
+        return None;
+    }
+    let data = val.get("data")?;
+    // Accept both IPv4 and IPv6 because dual-stack networks may reach myip.ipip.net over IPv6.
+    let ip = parse_global_ip(data.get("ip")?.as_str()?)?;
+    let (country_code, location) =
+        data.get("location")
+            .and_then(|v| v.as_array())
+            .map_or((None, None), |arr| {
+                let first_country = arr
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let sub_region = arr
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let code = if first_country == "中国" {
+                    cn_region_code(sub_region)
+                        .filter(|c| matches!(*c, "HK" | "TW" | "MO"))
+                        .or(Some("CN"))
+                } else {
+                    cn_region_code(first_country)
+                }
+                .map(str::to_string);
+
+                let mut region = Vec::new();
+                let mut isp = None;
+                for (idx, item) in arr.iter().enumerate() {
+                    let text = item.as_str().map(str::trim).unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if idx == 4 {
+                        isp = Some(text);
+                    } else if idx == 0 && code.as_deref() == Some("CN") && text == "中国" {
+                        continue;
+                    } else if region.last().copied() != Some(text) {
+                        region.push(text);
+                    }
+                }
+                if region.is_empty() && !first_country.is_empty() && isp.is_none() {
+                    region.push(first_country);
+                }
+                let region_text = region.join(" ");
+                let loc = match (region_text.is_empty(), isp) {
+                    (false, Some(isp)) => Some(format!("{region_text} · {isp}")),
+                    (false, None) => Some(region_text),
+                    (true, Some(isp)) => Some(isp.to_string()),
+                    (true, None) => (!first_country.is_empty()).then(|| first_country.to_string()),
+                };
+                (code, loc)
+            });
+    Some(IpEndpoint {
+        ip,
+        country_code,
+        location,
+    })
+}
+
+fn parse_ipsb_geoip(body: &str) -> Option<IpEndpoint> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    let ip = parse_public_ip(val.get("ip")?.as_str()?, true)?;
+    let city = val
+        .get("city")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_code = val
+        .get("country_code")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase);
+    let country = val
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let org = val
+        .get("isp")
+        .or_else(|| val.get("organization"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let place = match (city, &raw_code, country) {
+        (Some(c), Some(_), _) => Some(c.to_string()),
+        (Some(c), None, Some(co)) => Some(format!("{c}, {co}")),
+        (Some(c), None, None) => Some(c.to_string()),
+        (None, Some(_), Some(co)) => Some(co.to_string()),
+        (None, Some(cc), None) => Some(cc.clone()),
+        (None, None, Some(co)) => Some(co.to_string()),
+        (None, None, None) => None,
+    };
+    let location = match (place, org) {
+        (Some(p), Some(o)) => Some(format!("{p} · {o}")),
+        (Some(p), None) => Some(p),
+        (None, Some(o)) => Some(o.to_string()),
+        (None, None) => None,
+    };
+    Some(IpEndpoint {
+        ip,
+        country_code: raw_code,
+        location,
+    })
 }
 
 fn public_lookup(url: &str, v4: bool) -> Option<IpAddr> {
@@ -452,10 +762,12 @@ fn public_lookup(url: &str, v4: bool) -> Option<IpAddr> {
 }
 
 fn parse_public_ip(body: &str, v4: bool) -> Option<IpAddr> {
+    let address = parse_global_ip(body)?;
+    (address.is_ipv4() == v4).then_some(address)
+}
+
+fn parse_global_ip(body: &str) -> Option<IpAddr> {
     let address = body.trim().parse::<IpAddr>().ok()?;
-    if address.is_ipv4() != v4 {
-        return None;
-    }
     let global = match address {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
@@ -486,9 +798,182 @@ pub(super) fn network_interface_kind(kind: u32, flags: u8, up: bool, has_ip: boo
     (hardware || up && has_ip).then_some(hardware)
 }
 
+const NCF_HIDDEN: u32 = 0x0000_0008;
+
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn format_guid(guid: &GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    )
+}
+
+/// Reads Net class registry entries (`NetCfgInstanceId` -> `Characteristics`) so we can hide
+/// NCF_HIDDEN adapters and disconnected WDI/Wi-Fi Direct auxiliary ports that Windows hides.
+fn read_net_class_characteristics() -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return map;
+    }
+    let key = RegKey(hkey);
+    let mut name_buf = [0u16; 64];
+    let mut id_buf = [0u16; 64];
+    let mut index = 0u32;
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        index += 1;
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc != ERROR_SUCCESS || name_len == 0 {
+            continue;
+        }
+        let subkey = PCWSTR(name_buf.as_ptr());
+        let mut id_bytes = (id_buf.len() * size_of::<u16>()) as u32;
+        let id_ok = unsafe {
+            RegGetValueW(
+                key.0,
+                subkey,
+                w!("NetCfgInstanceId"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(id_buf.as_mut_ptr().cast()),
+                Some(&mut id_bytes),
+            ) == ERROR_SUCCESS
+        };
+        if !id_ok {
+            continue;
+        }
+        let chars_len = (id_bytes as usize / size_of::<u16>()).min(id_buf.len());
+        let end = id_buf[..chars_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(chars_len);
+        let id = String::from_utf16_lossy(&id_buf[..end])
+            .trim()
+            .to_ascii_uppercase();
+        if id.is_empty() {
+            continue;
+        }
+        let mut characteristics = 0u32;
+        let mut dword_size = size_of::<u32>() as u32;
+        unsafe {
+            let _ = RegGetValueW(
+                key.0,
+                subkey,
+                w!("Characteristics"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut characteristics).cast()),
+                Some(&mut dword_size),
+            );
+        }
+        map.insert(id, characteristics);
+    }
+    map
+}
+
+fn is_hidden_adapter(
+    guid: &GUID,
+    hardware: bool,
+    up: bool,
+    class_chars: &HashMap<String, u32>,
+) -> bool {
+    if class_chars.is_empty() {
+        return false;
+    }
+    match class_chars.get(&format_guid(guid)) {
+        Some(&chars) => chars & NCF_HIDDEN != 0,
+        // Disconnected hardware-flagged adapters absent from the Net device class are internal
+        // WDI/Wi-Fi Direct/MLO auxiliary ports (e.g. WLAN 3/4) that Windows marks Hidden=True.
+        None => hardware && !up,
+    }
+}
+
+/// Filters out Windows' obsolete RFC 3879 site-local stateless DNS placeholder addresses
+/// (`fec0:0:0:ffff::1` .. `::3`) returned by `GetAdaptersAddresses` when no IPv6 DNS is set.
+fn is_placeholder_dns(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, e, f, g, h] = v6.segments();
+            a == 0xfec0
+                && b == 0
+                && c == 0
+                && d == 0xffff
+                && e == 0
+                && f == 0
+                && g == 0
+                && (1..=3).contains(&h)
+        }
+        IpAddr::V4(_) => false,
+    }
+}
+
+fn valid_link_bps(bps: u64) -> u64 {
+    if bps == u64::MAX {
+        0
+    } else {
+        bps
+    }
+}
+
+fn adapter_kind(if_type: u32) -> &'static str {
+    match if_type {
+        IF_TYPE_IEEE80211 => "Wi-Fi",
+        IF_TYPE_ETHERNET_CSMACD => "以太网",
+        IF_TYPE_WWANPP | IF_TYPE_WWANPP2 => "移动网络",
+        IF_TYPE_PPP => "PPP",
+        IF_TYPE_TUNNEL => "隧道",
+        IF_TYPE_PROP_VIRTUAL => "虚拟网卡",
+        _ => "其他",
+    }
+}
+
 fn adapters(canceled: &AtomicBool) -> Option<Vec<Adapter>> {
     let mut size = 15 * 1024u32;
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
+    let class_chars = read_net_class_characteristics();
     for _ in 0..3 {
         if size as usize > 4 * 1024 * 1024 {
             break;
@@ -526,30 +1011,45 @@ fn adapters(canceled: &AtomicBool) -> Option<Vec<Adapter>> {
                 0
             };
             let up = raw.OperStatus == IF_UP;
-            let addresses =
-                unsafe { collect_addresses(raw.FirstUnicastAddress, |a| (a.Address, a.Next)) };
+            // Disconnected adapters carry tentative APIPA / deprecated link-local IPs and stale DNS.
+            let addresses = if up {
+                unsafe { collect_unicast_addresses(raw.FirstUnicastAddress) }
+            } else {
+                Vec::new()
+            };
             let Some(hardware) =
                 network_interface_kind(raw.IfType, flags, up, !addresses.is_empty())
             else {
                 continue;
             };
+            if row_ok && is_hidden_adapter(&row.InterfaceGuid, hardware, up, &class_chars) {
+                continue;
+            }
             let name = (!raw.FriendlyName.is_null())
                 .then(|| unsafe { raw.FriendlyName.to_string().ok() })
                 .flatten()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "未知网卡".into());
             let is_wifi = raw.IfType == IF_TYPE_IEEE80211;
+            let dns = if up {
+                unsafe {
+                    collect_addresses(raw.FirstDnsServerAddress, |a| (a.Address, a.Next))
+                        .into_iter()
+                        .filter(|a| !is_placeholder_dns(a.ip()))
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
+            let gateways = if up {
+                unsafe { collect_addresses(raw.FirstGatewayAddress, |a| (a.Address, a.Next)) }
+            } else {
+                Vec::new()
+            };
             results.push(Adapter {
                 luid: unsafe { raw.Luid.Value },
                 name,
-                kind: match raw.IfType {
-                    IF_TYPE_IEEE80211 => "Wi-Fi",
-                    IF_TYPE_ETHERNET_CSMACD => "以太网",
-                    IF_TYPE_WWANPP | IF_TYPE_WWANPP2 => "移动网络",
-                    IF_TYPE_PPP => "PPP",
-                    IF_TYPE_TUNNEL => "隧道",
-                    _ => "其他",
-                },
+                kind: adapter_kind(raw.IfType),
                 status: if row_ok && row.AdminStatus == NET_IF_ADMIN_STATUS_DOWN {
                     "已禁用"
                 } else {
@@ -565,14 +1065,10 @@ fn adapters(canceled: &AtomicBool) -> Option<Vec<Adapter>> {
                 up,
                 hardware,
                 addresses,
-                rx_link_bps: if up { raw.ReceiveLinkSpeed } else { 0 },
-                tx_link_bps: if up { raw.TransmitLinkSpeed } else { 0 },
-                dns: unsafe {
-                    collect_addresses(raw.FirstDnsServerAddress, |a| (a.Address, a.Next))
-                },
-                gateways: unsafe {
-                    collect_addresses(raw.FirstGatewayAddress, |a| (a.Address, a.Next))
-                },
+                rx_link_bps: if up { valid_link_bps(raw.ReceiveLinkSpeed) } else { 0 },
+                tx_link_bps: if up { valid_link_bps(raw.TransmitLinkSpeed) } else { 0 },
+                dns,
+                gateways,
                 wifi: if is_wifi && up && row_ok {
                     wifi_connection(&row.InterfaceGuid)
                 } else {
@@ -589,6 +1085,24 @@ fn adapters(canceled: &AtomicBool) -> Option<Vec<Adapter>> {
         return Some(results);
     }
     None
+}
+
+unsafe fn collect_unicast_addresses(
+    mut next: *const IP_ADAPTER_UNICAST_ADDRESS_LH,
+) -> Vec<SocketAddr> {
+    let mut addresses = Vec::new();
+    while let Some(node) = next.as_ref() {
+        if node.DadState == IpDadStatePreferred {
+            if let Some(address) = socket_address(node.Address).filter(|a| !a.ip().is_unspecified())
+            {
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+        }
+        next = node.Next;
+    }
+    addresses
 }
 
 unsafe fn collect_addresses<T>(
@@ -798,585 +1312,62 @@ fn wifi_band(khz: u32) -> Option<&'static str> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct GatewayRoute {
-    address: SocketAddr,
-    luid: NET_LUID_LH,
-    index: u32,
-    metric: u32,
-}
-
-impl GatewayRoute {
-    fn rank(self) -> (u32, u32) {
-        (self.metric, self.index)
-    }
-}
-
-fn default_gateway() -> Result<Option<GatewayRoute>, ()> {
-    let mut table = null_mut();
-    unsafe {
-        if GetIpForwardTable2(AF_UNSPEC, &mut table) != ERROR_SUCCESS || table.is_null() {
-            return Err(());
-        }
-        let entries = std::slice::from_raw_parts(
-            addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
-            (*table).NumEntries as usize,
-        );
-        let mut best_v4 = None;
-        let mut best_v6 = None;
-        for route in entries
-            .iter()
-            .filter(|r| r.DestinationPrefix.PrefixLength == 0)
-        {
-            let family = route.NextHop.si_family;
-            let mut ip_interface = MIB_IPINTERFACE_ROW {
-                Family: family,
-                InterfaceLuid: route.InterfaceLuid,
-                ..Default::default()
-            };
-            if GetIpInterfaceEntry(&mut ip_interface) != ERROR_SUCCESS
-                || ip_interface.Connected.0 == 0
-            {
-                continue;
-            }
-            let (best, address) = match family {
-                AF_INET => (&mut best_v4, from_v4(route.NextHop.Ipv4)),
-                AF_INET6 => (&mut best_v6, from_v6(route.NextHop.Ipv6)),
-                _ => continue,
-            };
-            let candidate = GatewayRoute {
-                address: scoped(address, route.InterfaceIndex),
-                luid: route.InterfaceLuid,
-                index: route.InterfaceIndex,
-                metric: route.Metric.saturating_add(ip_interface.Metric),
-            };
-            keep_best_gateway(best, candidate);
-        }
-        FreeMibTable(table.cast());
-        // On-link defaults have no remote next hop (e.g. some VPNs). Do not
-        // substitute a higher-metric next hop from another interface.
-        Ok(best_v4
-            .filter(|r| usable_target(r.address.ip()))
-            .or_else(|| best_v6.filter(|r| usable_target(r.address.ip()))))
-    }
-}
-
-fn keep_best_gateway(best: &mut Option<GatewayRoute>, candidate: GatewayRoute) {
-    if best.is_none_or(|old| candidate.rank() < old.rank()) {
-        *best = Some(candidate);
-    }
-}
-
-fn scoped(mut address: SocketAddr, index: u32) -> SocketAddr {
-    if let SocketAddr::V6(a) = &mut address {
-        if a.ip().is_unicast_link_local() {
-            a.set_scope_id(index);
-        }
-    }
-    address
-}
-
-impl GatewayRoute {
-    fn source(self) -> Option<SocketAddr> {
-        let dest = to_sockaddr(self.address);
-        let mut source = SOCKADDR_INET::default();
-        let mut route = MIB_IPFORWARD_ROW2::default();
-        // Constrain the route lookup to the default route's interface, even
-        // when several NICs can reach an identically numbered gateway.
-        unsafe {
-            if GetBestRoute2(
-                Some(&self.luid),
-                self.index,
-                None,
-                &dest,
-                0,
-                &mut route,
-                &mut source,
-            ) != ERROR_SUCCESS
-                || route.InterfaceLuid.Value != self.luid.Value
-                || route.InterfaceIndex != self.index
-            {
-                return None;
-            }
-            let candidate = match source.si_family {
-                AF_INET if self.address.is_ipv4() => from_v4(source.Ipv4),
-                AF_INET6 if self.address.is_ipv6() => from_v6(source.Ipv6),
-                _ => return None,
-            };
-            if !usable_target(candidate.ip()) || candidate.ip().is_loopback() {
-                return None;
-            }
-            // Validate that the source still belongs to this interface and is
-            // assigned (do not send on a tentative, duplicate or removed IP).
-            let candidate = scoped(candidate, self.index);
-            let mut row = MIB_UNICASTIPADDRESS_ROW {
-                Address: to_sockaddr(candidate),
-                InterfaceLuid: self.luid,
-                ..Default::default()
-            };
-            (GetUnicastIpAddressEntry(&mut row) == ERROR_SUCCESS
-                && row.InterfaceIndex == self.index
-                && (row.DadState == IpDadStatePreferred || row.DadState == IpDadStateDeprecated)
-                && (matches!(candidate, SocketAddr::V6(a) if a.ip().is_unicast_link_local())
-                    || source_ip_is_unique(candidate.ip(), source.si_family)))
-            .then_some(candidate)
-        }
-    }
-}
-
-unsafe fn source_ip_is_unique(ip: IpAddr, family: ADDRESS_FAMILY) -> bool {
-    // These ICMP APIs cannot select an interface index for an IPv4 or global
-    // IPv6 source. Refuse an ambiguous binding rather than risk another NIC.
-    let mut table = null_mut();
-    if GetUnicastIpAddressTable(family, &mut table) != ERROR_SUCCESS || table.is_null() {
-        return false;
-    }
-    let rows = std::slice::from_raw_parts(
-        addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
-        (*table).NumEntries as usize,
-    );
-    let found = rows
-        .iter()
-        .filter(|row| match row.Address.si_family {
-            AF_INET => from_v4(row.Address.Ipv4).ip() == ip,
-            AF_INET6 => from_v6(row.Address.Ipv6).ip() == ip,
-            _ => false,
-        })
-        .take(2)
-        .count();
-    FreeMibTable(table.cast());
-    found == 1
-}
-
-fn probe_gateway(canceled: &AtomicBool) -> Probe {
-    let route = match default_gateway() {
-        Ok(Some(route)) => route,
-        Ok(None) => return missing(ProbeResult::NoGateway),
-        Err(()) => return missing(ProbeResult::Unavailable),
-    };
-    let Some(source) = route.source() else {
-        return sampled(Some(route.address), ProbeResult::Unavailable);
-    };
-    measure(&[route.address], canceled, |address, timeout| {
-        echo(address, Some(source), timeout)
-    })
-}
-
-fn probe_target(target: &str, canceled: &AtomicBool) -> Probe {
-    if !valid_target(target) {
-        return missing(ProbeResult::InvalidTarget);
-    }
-    if canceled.load(Ordering::Relaxed) {
-        return missing(ProbeResult::Unavailable);
-    }
-    let candidates = match target.parse::<IpAddr>() {
-        Ok(ip) => vec![normalize_candidate(SocketAddr::new(ip, 0))],
-        Err(_) => resolve(target, canceled),
-    };
-    if candidates.is_empty() {
-        return missing(ProbeResult::Unresolved);
-    }
-    measure(&candidates, canceled, |address, timeout| {
-        echo(address, None, timeout)
-    })
-}
-
-fn missing(result: ProbeResult) -> Probe {
-    sampled(None, result)
-}
-
-fn sampled(address: Option<SocketAddr>, result: ProbeResult) -> Probe {
-    Probe {
-        address,
-        result,
-        at: Some(Instant::now()),
-    }
-}
-
-fn normalize_candidate(address: SocketAddr) -> SocketAddr {
-    match address {
-        SocketAddr::V6(a) => a
-            .ip()
-            .to_ipv4_mapped()
-            .map_or(address, |ip| SocketAddr::new(ip.into(), 0)),
-        _ => address,
-    }
-}
-
-struct Winsock;
-
-impl Drop for Winsock {
-    fn drop(&mut self) {
-        unsafe { WSACleanup() };
-    }
-}
-
-struct LookupEvent(HANDLE);
-
-impl Drop for LookupEvent {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-// The oldest lookup can finish native cancellation without holding up a new
-// target, but repeated edits cannot create arbitrarily many resolver workers.
-const MAX_DNS_IN_FLIGHT: usize = 2;
-static DNS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-
-struct DnsSlot;
-
-impl DnsSlot {
-    fn try_acquire() -> Option<Self> {
-        let mut n = DNS_IN_FLIGHT.load(Ordering::Relaxed);
-        while n < MAX_DNS_IN_FLIGHT {
-            match DNS_IN_FLIGHT.compare_exchange_weak(
-                n,
-                n + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(current) => n = current,
-            }
-        }
-        None
-    }
-}
-
-impl Drop for DnsSlot {
-    fn drop(&mut self) {
-        DNS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn resolve(target: &str, canceled: &AtomicBool) -> Vec<SocketAddr> {
-    let deadline = Instant::now() + Duration::from_millis(u64::from(DNS_TIMEOUT_MS));
-    let Some(slot) = DnsSlot::try_acquire() else {
-        return Vec::new();
-    };
-    let (sender, receiver) = mpsc::channel();
-    let native_cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = Arc::clone(&native_cancel);
-    let target = target.to_owned();
-    if std::thread::Builder::new()
-        .name("statbar-dns".into())
-        .spawn(move || {
-            let _slot = slot;
-            let addresses = resolve_native(&target, &worker_cancel, deadline);
-            let _ = sender.send(addresses);
-        })
-        .is_err()
-    {
-        return Vec::new();
-    }
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if canceled.load(Ordering::Relaxed) || remaining.is_zero() {
-            native_cancel.store(true, Ordering::Relaxed);
-            return Vec::new();
-        }
-        match receiver.recv_timeout(remaining.min(Duration::from_millis(25))) {
-            Ok(addresses) => return addresses,
-            Err(RecvTimeoutError::Disconnected) => return Vec::new(),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    }
-}
-
-fn resolve_native(target: &str, canceled: &AtomicBool, deadline: Instant) -> Vec<SocketAddr> {
-    unsafe {
-        let mut data = WSADATA::default();
-        if canceled.load(Ordering::Relaxed) || WSAStartup(0x0202, &mut data) != 0 {
-            return Vec::new();
-        }
-        let _winsock = Winsock;
-        let Ok(event) = CreateEventW(None, true, false, PCWSTR::null()) else {
-            return Vec::new();
-        };
-        let event = LookupEvent(event);
-        let mut overlapped = OVERLAPPED {
-            hEvent: event.0,
-            ..Default::default()
-        };
-        let overlapped = &raw mut overlapped;
-        let name: Vec<u16> = target.encode_utf16().chain([0]).collect();
-        let hints = ADDRINFOEXW {
-            ai_family: i32::from(AF_UNSPEC.0),
-            ai_socktype: SOCK_STREAM.0,
-            ..Default::default()
-        };
-        let mut result = null_mut();
-        let mut handle = HANDLE::default();
-        let mut status = GetAddrInfoExW(
-            PCWSTR(name.as_ptr()),
-            PCWSTR::null(),
-            NS_DNS,
-            None,
-            Some(&hints),
-            &raw mut result,
-            None,
-            Some(overlapped),
-            None,
-            Some(&raw mut handle),
-        );
-        if status == ERROR_IO_PENDING.0 as i32 {
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let wait = if canceled.load(Ordering::Relaxed) || remaining.is_zero() {
-                    WAIT_TIMEOUT
-                } else {
-                    WaitForSingleObject(event.0, (remaining.as_millis() as u32).clamp(1, 25))
-                };
-                if wait == WAIT_OBJECT_0 {
-                    status = GetAddrInfoExOverlappedResult(overlapped);
-                    break;
-                }
-                if wait != WAIT_TIMEOUT
-                    || canceled.load(Ordering::Relaxed)
-                    || Instant::now() >= deadline
-                {
-                    let _ = GetAddrInfoExCancel(&handle);
-                    // Cancellation also completes the overlapped request. Keep
-                    // all input/output storage and the worker slot until then.
-                    while WaitForSingleObject(event.0, INFINITE) != WAIT_OBJECT_0 {
-                        // Do not unwind native-owned storage if the wait fails.
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    break;
-                }
-            }
-        }
-        let addresses =
-            if status == 0 && !canceled.load(Ordering::Relaxed) && Instant::now() < deadline {
-                let mut next = result;
-                candidate_addresses(
-                    std::iter::from_fn(|| {
-                        let node = next.as_ref()?;
-                        next = node.ai_next;
-                        Some(socket_address(SOCKET_ADDRESS {
-                            lpSockaddr: node.ai_addr,
-                            iSockaddrLength: node.ai_addrlen.try_into().unwrap_or(0),
-                        }))
-                    })
-                    .flatten(),
-                )
-            } else {
-                Vec::new()
-            };
-        if !result.is_null() {
-            FreeAddrInfoExW(Some(result));
-        }
-        addresses
-    }
-}
-
-fn candidate_addresses(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut candidates = Vec::<SocketAddr>::new();
-    for address in addresses.into_iter().map(normalize_candidate) {
-        if !usable_target(address.ip()) || candidates.contains(&address) {
-            continue;
-        }
-        if candidates.len() < MAX_CANDIDATES {
-            candidates.push(address);
-        } else if candidates.iter().all(|a| a.is_ipv4() != address.is_ipv4()) {
-            candidates[MAX_CANDIDATES - 1] = address;
-        }
-        if candidates.len() == MAX_CANDIDATES {
-            if let Some(other) =
-                (1..MAX_CANDIDATES).find(|&i| candidates[i].is_ipv4() != candidates[0].is_ipv4())
-            {
-                // Try the other family immediately after the preferred address.
-                candidates[1..=other].rotate_right(1);
-                break;
-            }
-        }
-    }
-    candidates
-}
-
-fn measure(
-    candidates: &[SocketAddr],
-    canceled: &AtomicBool,
-    mut echo: impl FnMut(SocketAddr, u32) -> Result<Option<u32>, ()>,
-) -> Probe {
-    let deadline = Instant::now() + PING_BUDGET;
-    let mut send = |address| {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis();
-        if canceled.load(Ordering::Relaxed) || remaining <= u128::from(MAX_LATENCY_MS) {
-            return Err(());
-        }
-        echo(address, remaining.min(u128::from(ECHO_TIMEOUT_MS)) as u32)
-    };
-
-    let mut loss_only = None;
-    for &address in candidates.iter().take(MAX_CANDIDATES) {
-        // Only one discovery packet per candidate until one responds. Loss and
-        // RTT always refer to this address, never to other candidates tried.
-        let (mut sent, mut received, mut total_ms) = (0, 0, 0.0);
-        for _ in 0..ATTEMPTS {
-            match send(address) {
-                Ok(reply) => {
-                    sent += 1;
-                    if let Some(ms) = reply {
-                        received += 1;
-                        total_ms += f64::from(ms);
-                    }
-                }
-                Err(()) => break,
-            }
-            if received == 0 && candidates.len() > 1 {
-                break;
-            }
-        }
-        if sent == 0 {
-            continue;
-        }
-        let result = ProbeResult::Measured {
-            rtt_ms: (received != 0).then(|| total_ms / f64::from(received)),
-            lost: sent - received,
-            sent,
-        };
-        if received != 0 {
-            return sampled(Some(address), result);
-        }
-        loss_only.get_or_insert_with(|| sampled(Some(address), result));
-    }
-    loss_only.unwrap_or_else(|| sampled(candidates.first().copied(), ProbeResult::Unavailable))
-}
-
-fn to_sockaddr(address: SocketAddr) -> SOCKADDR_INET {
-    match address {
-        SocketAddr::V4(addr) => {
-            let mut sin = SOCKADDR_IN {
-                sin_family: AF_INET,
-                ..Default::default()
-            };
-            sin.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.ip().octets());
-            SOCKADDR_INET { Ipv4: sin }
-        }
-        SocketAddr::V6(addr) => {
-            let mut sin = SOCKADDR_IN6 {
-                sin6_family: AF_INET6,
-                ..Default::default()
-            };
-            sin.sin6_addr.u.Byte = addr.ip().octets();
-            sin.Anonymous.sin6_scope_id = addr.scope_id();
-            SOCKADDR_INET { Ipv6: sin }
-        }
-    }
-}
-
-struct IcmpHandle(HANDLE);
-impl Drop for IcmpHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = IcmpCloseHandle(self.0);
-        }
-    }
-}
-
-fn echo(address: SocketAddr, source: Option<SocketAddr>, timeout: u32) -> Result<Option<u32>, ()> {
-    let data = [0u8; 16];
-    // Aligned, with room for payload and ICMP errors.
-    let mut buffer = [0u64; 32];
-    let reply = buffer.as_mut_ptr().cast();
-    let size = size_of::<[u64; 32]>() as u32;
-    unsafe {
-        let (matches_address, status, rtt_ms) = match address {
-            SocketAddr::V4(addr) => {
-                let handle = IcmpHandle(IcmpCreateFile().map_err(|_| ())?);
-                let dest = u32::from_ne_bytes(addr.ip().octets());
-                let count = match source {
-                    Some(SocketAddr::V4(src)) => IcmpSendEcho2Ex(
-                        handle.0,
-                        HANDLE::default(),
-                        None,
-                        None,
-                        u32::from_ne_bytes(src.ip().octets()),
-                        dest,
-                        data.as_ptr().cast(),
-                        data.len() as u16,
-                        None,
-                        reply,
-                        size,
-                        timeout,
-                    ),
-                    None => IcmpSendEcho(
-                        handle.0,
-                        dest,
-                        data.as_ptr().cast(),
-                        data.len() as u16,
-                        None,
-                        reply,
-                        size,
-                        timeout,
-                    ),
-                    _ => return Err(()),
-                };
-                if count == 0 {
-                    return echo_error(GetLastError().0);
-                }
-                let echo = &*reply.cast::<ICMP_ECHO_REPLY>();
-                (echo.Address == dest, echo.Status, echo.RoundTripTime)
-            }
-            SocketAddr::V6(addr) => {
-                let handle = IcmpHandle(Icmp6CreateFile().map_err(|_| ())?);
-                let source = source.unwrap_or(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
-                if !source.is_ipv6() {
-                    return Err(());
-                }
-                let count = Icmp6SendEcho2(
-                    handle.0,
-                    HANDLE::default(),
-                    None,
-                    None,
-                    &to_sockaddr(source).Ipv6,
-                    &to_sockaddr(address).Ipv6,
-                    data.as_ptr().cast(),
-                    data.len() as u16,
-                    None,
-                    reply,
-                    size,
-                    timeout,
-                );
-                if count == 0 {
-                    return echo_error(GetLastError().0);
-                }
-                let echo = &*reply.cast::<ICMPV6_ECHO_REPLY_LH>();
-                let ip = Ipv6Addr::from(echo.Address.sin6_addr.map(u16::from_be));
-                (ip == *addr.ip(), echo.Status, echo.RoundTripTime)
-            }
-        };
-        Ok((matches_address && status == IP_SUCCESS).then_some(rtt_ms))
-    }
-}
-
-fn echo_error(error: u32) -> Result<Option<u32>, ()> {
-    match error {
-        IP_REQ_TIMED_OUT
-        | IP_DEST_NO_ROUTE
-        | IP_DEST_ADDR_UNREACHABLE
-        | IP_DEST_PROHIBITED
-        | IP_DEST_PORT_UNREACHABLE
-        | IP_DEST_UNREACHABLE => Ok(None),
-        _ => Err(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn filters_placeholder_dns_hidden_adapters_and_unknown_link_speeds() {
+        assert!(is_placeholder_dns("fec0:0:0:ffff::1".parse().unwrap()));
+        assert!(is_placeholder_dns("fec0:0:0:ffff::2".parse().unwrap()));
+        assert!(is_placeholder_dns("fec0:0:0:ffff::3".parse().unwrap()));
+        assert!(!is_placeholder_dns("fec0:0:0:ffff::4".parse().unwrap()));
+        assert!(!is_placeholder_dns("fe80::1".parse().unwrap()));
+        assert!(!is_placeholder_dns("192.168.31.1".parse().unwrap()));
+
+        assert_eq!(valid_link_bps(u64::MAX), 0);
+        assert_eq!(valid_link_bps(1_000_000_000), 1_000_000_000);
+        assert_eq!(adapter_kind(IF_TYPE_PROP_VIRTUAL), "虚拟网卡");
+
+        let real_wifi = GUID::from_u128(0x45258a1d_ea27_4725_8759_1b959216ae52);
+        let hidden_vswitch = GUID::from_u128(0x6385c4fb_ef7e_4922_a685_514956ba0349);
+        let aux_wdi = GUID::from_u128(0x02c08ef3_8e4b_4289_96e7_1b763339ad84);
+        assert_eq!(
+            format_guid(&real_wifi),
+            "{45258A1D-EA27-4725-8759-1B959216AE52}"
+        );
+
+        let mut class_chars = HashMap::new();
+        assert!(!is_hidden_adapter(&aux_wdi, true, false, &class_chars));
+
+        class_chars.insert(format_guid(&real_wifi), 0x84);
+        class_chars.insert(format_guid(&hidden_vswitch), 0x29);
+        assert!(!is_hidden_adapter(&real_wifi, true, false, &class_chars));
+        assert!(!is_hidden_adapter(&real_wifi, true, true, &class_chars));
+        assert!(is_hidden_adapter(&hidden_vswitch, false, true, &class_chars));
+        assert!(is_hidden_adapter(&aux_wdi, true, false, &class_chars));
+        assert!(!is_hidden_adapter(&aux_wdi, true, true, &class_chars));
+        assert!(!is_hidden_adapter(&aux_wdi, false, true, &class_chars));
+
+        if let Some(live) = adapters(&AtomicBool::new(false)) {
+            for a in &live {
+                assert_ne!(a.rx_link_bps, u64::MAX);
+                assert_ne!(a.tx_link_bps, u64::MAX);
+                for dns in &a.dns {
+                    assert!(!is_placeholder_dns(dns.ip()), "placeholder DNS on {}", a.name);
+                }
+                if !a.up {
+                    assert!(a.addresses.is_empty(), "disconnected {} had addresses", a.name);
+                    assert!(a.dns.is_empty(), "disconnected {} had dns", a.name);
+                    assert!(a.gateways.is_empty(), "disconnected {} had gateways", a.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn validates_plain_hosts_not_urls_ports_or_unusable_addresses() {
         for target in [
-            "",
-            "  ",
             "gateway",
             "example.test.",
             " xn--fiqs8s.test ",
@@ -1386,6 +1377,8 @@ mod tests {
             assert!(valid_target(target), "{target:?}");
         }
         for target in [
+            "",
+            "  ",
             ".",
             "a..b",
             "-x",
@@ -1425,6 +1418,74 @@ mod tests {
         assert!(parse_public_ip("::ffff:8.8.8.8", false).is_none());
         assert!(parse_public_ip("2001:4860::1", false).is_some());
         assert_eq!(
+            parse_ipip_json(r#"{"ret":"ok","data":{"ip":"36.251.238.10","location":["中国","福建","厦门","","联通"]}}"#),
+            Some(IpEndpoint {
+                ip: Ipv4Addr::new(36, 251, 238, 10).into(),
+                country_code: Some("CN".into()),
+                location: Some("福建 厦门 · 联通".into()),
+            })
+        );
+        assert_eq!(
+            parse_ipip_json(r#"{"ret":"ok","data":{"ip":"1.1.1.1","location":["中国","香港","","",""]}}"#)
+                .and_then(|e| e.country_code),
+            Some("HK".into())
+        );
+        assert_eq!(
+            parse_ipip_json(r#"{"ret":"ok","data":{"ip":"2001:4860::1","location":["中国","福建","厦门","","联通"]}}"#),
+            Some(IpEndpoint {
+                ip: "2001:4860::1".parse().unwrap(),
+                country_code: Some("CN".into()),
+                location: Some("福建 厦门 · 联通".into()),
+            })
+        );
+        assert_eq!(
+            parse_oray_checkip("Current IP Address: 36.251.238.10"),
+            Some(IpEndpoint {
+                ip: Ipv4Addr::new(36, 251, 238, 10).into(),
+                country_code: None,
+                location: None,
+            })
+        );
+        let meta_v6 = IpEndpoint {
+            ip: "2001:4860::1".parse().unwrap(),
+            country_code: Some("CN".into()),
+            location: Some("福建 厦门 · 联通".into()),
+        };
+        let oray_v4 = IpEndpoint {
+            ip: Ipv4Addr::new(36, 251, 238, 10).into(),
+            country_code: None,
+            location: None,
+        };
+        assert_eq!(
+            merge_direct_prefer_v4(Some(meta_v6.clone()), Some(oray_v4.clone())),
+            Some(IpEndpoint {
+                ip: Ipv4Addr::new(36, 251, 238, 10).into(),
+                country_code: Some("CN".into()),
+                location: Some("福建 厦门 · 联通".into()),
+            })
+        );
+        assert_eq!(merge_direct_prefer_v4(Some(meta_v6.clone()), None), Some(meta_v6));
+        assert_eq!(merge_direct_prefer_v4(None, Some(oray_v4.clone())), Some(oray_v4));
+        assert_eq!(merge_direct_prefer_v4(None, None), None);
+        assert!(parse_ipip_json(r#"{"ret":"err","data":{"ip":"36.251.238.10"}}"#).is_none());
+        assert!(parse_ipip_json(r#"{"ret":"ok","data":{"ip":"192.168.1.1","location":[]}}"#).is_none());
+        assert_eq!(
+            parse_ipsb_geoip(r#"{"ip":"1.1.1.1","city":"Los Angeles","country_code":"us","isp":"DMIT"}"#),
+            Some(IpEndpoint {
+                ip: Ipv4Addr::new(1, 1, 1, 1).into(),
+                country_code: Some("US".into()),
+                location: Some("Los Angeles · DMIT".into()),
+            })
+        );
+        assert_eq!(
+            parse_ipsb_geoip(r#"{"ip":"2001:4860::1","country_code":"US"}"#),
+            None
+        );
+        assert_eq!(ProxyMode::resolve(false, false).label(), "直连");
+        assert_eq!(ProxyMode::resolve(false, true).label(), "系统代理");
+        assert_eq!(ProxyMode::resolve(true, false).label(), "TUN 模式");
+        assert_eq!(ProxyMode::resolve(true, true).label(), "TUN + 代理");
+        assert_eq!(
             address_text("[fe80::1%19]:0".parse().unwrap()),
             "fe80::1%19"
         );
@@ -1434,162 +1495,148 @@ mod tests {
     }
 
     #[test]
-    fn only_fresh_measured_rtt_matters_and_target_failure_is_not_masked() {
+    fn service_interval_follows_each_start_and_preserves_the_last_reading() {
         let mut info = NetworkInfo::default();
-        let measured = || {
-            missing(ProbeResult::Measured {
-                rtt_ms: Some(0.0),
-                lost: 0,
-                sent: 3,
-            })
-        };
-        info.probes_mut().gateway = measured();
-        assert_eq!(info.latency_sample().map(|(_, ms)| ms), Some(0.0));
-        info.update_target("Example.test");
-        assert_eq!(info.latency_sample().map(|(_, ms)| ms), None);
-        assert!(info.probes().and_then(Probes::gateway).is_some());
-        info.probes_mut().target = Some(missing(ProbeResult::Unresolved));
-        assert!(!info.update_target("example.TEST "));
-        assert!(info.probes().and_then(Probes::target).is_some());
-        assert_eq!(info.latency_sample().map(|(_, ms)| ms), None);
-        let mut stale = measured();
-        stale.at = stale.at.map(|at| at - SAMPLE_TTL);
-        info.probes_mut().target = Some(stale);
-        assert!(info.probes().and_then(Probes::target).is_none());
-        assert_eq!(info.latency_sample().map(|(_, ms)| ms), None);
-        info.probes_mut().target = Some(missing(ProbeResult::Measured {
-            rtt_ms: None,
-            lost: 3,
-            sent: 3,
-        }));
-        assert_eq!(info.latency_sample().map(|(_, ms)| ms), None);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let reading = ServiceStatus::Response { ms: 35, code: 200 };
+        let google = info.service_slot("google").unwrap();
+        assert!(google.begin_if_due(start, 0));
+        google.status = reading;
+        assert!(!google.begin_if_due(at(9), 10));
+        assert!(google.begin_if_due(at(10), 10));
+        assert_eq!(google.status, reading);
+        assert!(!google.begin_if_due(at(20), 30));
+        assert!(!google.begin_if_due(at(40), 0));
+        assert!(google.begin_if_due(at(40), 30));
+
+        let custom = info.service_slot("https://example.test/").unwrap();
+        assert!(custom.begin_if_due(at(42), 30));
+        custom.status = ServiceStatus::Failed;
+        assert!(!custom.begin_if_due(at(51), 10));
+        assert!(custom.begin_if_due(at(52), 10));
+        assert_eq!(custom.status, ServiceStatus::Failed);
+        assert_eq!(info.services[0].last_started, Some(at(40)));
     }
 
     #[test]
-    fn target_completion_and_changes_do_not_supersede_gateway_samples() {
+    fn service_interval_does_not_cancel_slow_jobs_or_restart_after_close() {
         let mut info = NetworkInfo::default();
-        info.update_target("old.test");
-        let (send_gateway, gateway) = mpsc::channel();
-        let (send_target, target) = mpsc::channel();
-        info.gateway_job.receiver = Some(gateway);
-        info.target_job.receiver = Some(target);
-        send_gateway.send(missing(ProbeResult::NoGateway)).unwrap();
-        info.on_done();
-        assert!(info.probes().and_then(Probes::gateway).is_some());
-        let gateway_due = Some(Instant::now() + PROBE_INTERVAL);
-        info.next_gateway = gateway_due;
-        info.set_details_enabled(false);
-        // A force-refresh from settings must not restart the gateway when
-        // only the target changed. Neither of these fake jobs touches the OS.
-        info.poll(HWND::default(), "new.test", true, false);
-        assert_eq!(info.next_gateway, gateway_due);
-        send_target.send(missing(ProbeResult::Unresolved)).unwrap();
-        info.host = None;
-        info.on_done();
-        assert!(info.probes().and_then(Probes::target).is_none());
-        assert!(info.probes().and_then(Probes::gateway).is_some());
-    }
-
-    #[test]
-    fn target_can_arrive_first_or_outlive_its_gateway_sample() {
-        let mut info = NetworkInfo::default();
-        info.update_target("new.test");
+        let host = HWND::default();
+        let start = Instant::now();
+        let due = start + Duration::from_secs(30);
+        let check = info.service_slot("google").unwrap();
+        assert!(check.begin_if_due(start, 30));
         let (sender, receiver) = mpsc::channel();
-        info.target_job = Job {
-            receiver: Some(receiver),
-            ..Job::default()
-        };
-        sender
-            .send(missing(ProbeResult::Measured {
-                rtt_ms: Some(43.0),
-                lost: 1,
-                sent: 3,
-            }))
-            .unwrap();
+        check.job.receiver = Some(receiver);
+        assert!(!check.begin_if_due(due, 30));
+        assert!(check.job.pending());
+        assert_eq!(check.last_started, Some(start));
+
+        info.host = Some(host);
+        sender.send(ServiceStatus::Failed).unwrap();
         info.on_done();
-        assert!(info.probes().and_then(Probes::gateway).is_none());
-        let mut stale_gateway = missing(ProbeResult::NoGateway);
-        stale_gateway.at = stale_gateway.at.map(|at| at - SAMPLE_TTL);
-        info.probes_mut().gateway = stale_gateway;
-        assert!(info.probes().and_then(Probes::gateway).is_none());
-        assert_eq!(info.latency_sample().map(|(_, ms)| ms), Some(43.0));
+        assert_eq!(info.services[0].status, ServiceStatus::Failed);
+        assert!(info.services[0].job.receiver.is_none());
+        assert!(info.services[0].begin_if_due(due, 30));
+        let (sender, receiver) = mpsc::channel();
+        info.services[0].job.receiver = Some(receiver);
+        info.clear_private();
+        sender.send(ServiceStatus::Response { ms: 42, code: 200 }).unwrap();
+        info.on_done();
+        let closed = &mut info.services[0];
+        assert!(closed.key.is_empty());
+        assert!(closed.last_started.is_none());
+        assert!(!closed.begin_if_due(due + Duration::from_secs(30), 30));
+        assert_eq!(closed.status, ServiceStatus::Pending);
     }
 
     #[test]
-    fn route_keeps_interface_identity_and_uses_its_ipv6_scope() {
-        let build = |index, metric| GatewayRoute {
-            address: scoped("[fe80::1%99]:0".parse().unwrap(), index),
-            luid: NET_LUID_LH {
-                Value: u64::from(index) + 10,
-            },
-            index,
-            metric,
-        };
-        let mut best = None;
-        for route in [build(7, 40), build(11, 20), build(12, 20), build(4, 90)] {
-            keep_best_gateway(&mut best, route);
-        }
-        let best = best.unwrap();
-        assert_eq!(unsafe { best.luid.Value }, 21);
-        assert_eq!(best.index, 11);
-        assert_eq!(
-            unsafe { from_v6(to_sockaddr(best.address).Ipv6) },
-            "[fe80::1%11]:0".parse().unwrap()
-        );
+    fn services_complete_independently_and_retain_results_until_refresh() {
+        let mut info = NetworkInfo::default();
+        let enabled = ["github".into(), "unknown".into(), "google".into(), "google".into()];
+        let (google, first) = mpsc::channel();
+        let (github, second) = mpsc::channel();
+        info.services[0].job.receiver = Some(first);
+        info.services[1].job.receiver = Some(second);
+        info.sync_services(HWND::default(), &enabled, &[], false, 0);
+        assert!(info.services[2..].iter().all(|s| s.key.is_empty()));
+
+        github.send(ServiceStatus::Failed).unwrap();
+        info.on_done();
+        assert_eq!(info.service_status("github"), ServiceStatus::Failed);
+        assert_eq!(info.service_status("google"), ServiceStatus::Pending);
+        let reply = ServiceStatus::Response { ms: 120, code: 403 };
+        google.send(reply).unwrap();
+        info.on_done();
+        info.sync_services(HWND::default(), &enabled, &[], false, 0);
+        assert_eq!(info.service_status("google"), reply);
+        assert_eq!(info.service_status("github"), ServiceStatus::Failed);
+        assert!(info.services.iter().all(|s| !s.job.pending()));
+
+        info.sync_services(HWND::default(), &["github".into()], &[], false, 0);
+        assert_eq!(info.service_status("github"), ServiceStatus::Failed);
+        assert!(info.services[0].key.is_empty());
     }
 
     #[test]
-    fn multi_address_probe_reports_only_the_selected_addresses_packets() {
-        let v4 = "192.0.2.1:0".parse().unwrap();
-        let v4_alt = "192.0.2.2:0".parse().unwrap();
-        let v6 = "[2001:db8::1]:0".parse().unwrap();
-        let candidates = candidate_addresses([
-            v4,
-            "[::ffff:192.0.2.1]:0".parse().unwrap(),
-            v4_alt,
-            "192.0.2.3:0".parse().unwrap(),
-            v6,
-        ]);
-        assert_eq!(candidates, [v4, v6, v4_alt]);
-        let mut sent = Vec::new();
-        let mut responses = [None, Some(MAX_LATENCY_MS), None, Some(MAX_LATENCY_MS)].into_iter();
-        let result = measure(&candidates, &AtomicBool::new(false), |address, timeout| {
-            assert!(timeout > MAX_LATENCY_MS && timeout <= ECHO_TIMEOUT_MS);
-            sent.push(address);
-            Ok(responses.next().unwrap())
-        });
-        assert_eq!(result.address, Some(v6));
-        assert_eq!(sent, [v4, v6, v6, v6]);
-        assert_eq!(
-            result.result,
-            ProbeResult::Measured {
-                rtt_ms: Some(f64::from(MAX_LATENCY_MS)),
-                lost: 1,
-                sent: 3,
-            }
-        );
+    fn custom_checks_follow_the_full_url_across_reordering_and_removal() {
+        let mut info = NetworkInfo::default();
+        let host = HWND::default();
+        let mut custom = [
+            CustomService { url: "http://127.0.0.1:8100/health".into(), name: "本机".into(), enabled: true },
+            CustomService { url: "http://127.0.0.1:8100/Health".into(), name: "本机".into(), enabled: true },
+            CustomService { url: "http://127.0.0.1:8101/health".into(), name: String::new(), enabled: false },
+        ];
+        let (late, first) = mpsc::channel();
+        let (quick, second) = mpsc::channel();
+        info.services[0].job.receiver = Some(first);
+        info.services[1].job.receiver = Some(second);
+        info.sync_services(host, &[], &custom, false, 0);
+        assert_eq!(info.services.iter().filter(|s| !s.key.is_empty()).count(), 2);
+        let result = ServiceStatus::Response { ms: 55, code: 204 };
+        quick.send(result).unwrap();
+        info.on_done();
+        custom[1].name = "应用状态".into();
+        info.sync_services(host, &[], &custom, false, 0);
+        assert_eq!(info.service_status(&custom[1].url), result);
+        assert!(!info.services[1].job.pending());
+        custom.swap(0, 1);
+        info.sync_services(host, &[], &custom, false, 0);
+        assert_eq!(info.service_status(&custom[0].url), result);
+        assert_eq!(info.service_status(&custom[1].url), ServiceStatus::Pending);
+
+        info.sync_services(host, &[], &custom[..1], false, 0);
+        late.send(ServiceStatus::Failed).unwrap();
+        info.on_done();
+        assert_eq!(info.service_status(&custom[0].url), result);
+        assert!(info.services.iter().all(|s| s.key != custom[1].url));
+        assert!(info.services.iter().all(|s| s.job.receiver.is_none()));
+        custom[0].enabled = false;
+        info.sync_services(host, &[], &custom[..1], false, 0);
+        assert!(info.services.iter().all(|s| s.key.is_empty()));
     }
 
     #[test]
-    fn no_reply_never_fabricates_latency_and_cancellation_stops_sending() {
-        let address = "192.0.2.1:0".parse().unwrap();
-        let canceled = AtomicBool::new(false);
-        let sample = measure(&[address], &canceled, |_, _| echo_error(IP_REQ_TIMED_OUT));
-        assert_eq!(
-            sample.result,
-            ProbeResult::Measured {
-                rtt_ms: None,
-                lost: 3,
-                sent: 3
-            }
-        );
-        let mut calls = 0;
-        measure(&[address], &canceled, |_, _| {
-            calls += 1;
-            canceled.store(true, Ordering::Relaxed);
-            Ok(None)
-        });
-        assert_eq!(calls, 1);
+    fn service_refresh_reuses_the_busy_slot_and_close_discards_late_results() {
+        let mut info = NetworkInfo::default();
+        let enabled = ["google".into()];
+        let (sender, receiver) = mpsc::channel();
+        info.services[0].job.receiver = Some(receiver);
+        info.sync_services(HWND::default(), &enabled, &[], false, 0);
+        info.sync_services(HWND::default(), &enabled, &[], true, 0);
+        assert!(info.services[0].job.canceled.load(Ordering::Relaxed));
+        assert!(info.services[0].job.receiver.is_some());
+        assert_eq!(info.service_status("google"), ServiceStatus::Pending);
+
+        info.clear_private();
+        sender.send(ServiceStatus::Response { ms: 81, code: 200 }).unwrap();
+        info.on_done();
+        assert!(info.services[0].key.is_empty());
+        assert!(info.services[0].job.receiver.is_none());
+        info.set_service_preview("google", ServiceStatus::Failed);
+        info.clear();
+        assert!(info.services[0].key.is_empty());
     }
 
     #[test]
@@ -1612,53 +1659,75 @@ mod tests {
     }
 
     #[test]
-    fn dns_worker_limit_covers_pending_native_cancellation() {
-        let first = DnsSlot::try_acquire().unwrap();
-        let second = DnsSlot::try_acquire().unwrap();
-        assert!(DnsSlot::try_acquire().is_none());
-        drop(first);
-        assert!(DnsSlot::try_acquire().is_some());
-        drop(second);
-    }
-
-    #[test]
-    fn disabling_probes_drops_the_inflight_result_without_starting_a_new_probe() {
-        let mut info = NetworkInfo::default();
-        let (gateway_done, gateway_receiver) = mpsc::channel();
-        let (target_done, target_receiver) = mpsc::channel();
-        info.gateway_job.receiver = Some(gateway_receiver);
-        info.target_job.receiver = Some(target_receiver);
-        info.set_probes_enabled(false);
-        info.set_details_enabled(false);
-        gateway_done.send(missing(ProbeResult::NoGateway)).unwrap();
-        target_done.send(missing(ProbeResult::Unresolved)).unwrap();
-        info.poll(HWND::default(), "example.test", true, false);
-        assert!(info.probes().is_none());
-        assert!(info.gateway_job.receiver.is_none());
-        assert!(info.target_job.receiver.is_none());
-        assert!(info.public_job.receiver.is_none());
-    }
-
-    #[test]
-    fn clearing_private_ip_rejects_an_inflight_result_but_preserves_probes() {
+    fn clearing_private_ip_rejects_an_inflight_result_but_preserves_adapter_details() {
         let mut info = NetworkInfo::default();
         let (sender, receiver) = mpsc::channel();
         info.public_job.receiver = Some(receiver);
-        info.public = Some((Instant::now(), PublicIps { v4: None, v6: None }));
-        info.probes_mut().gateway = missing(ProbeResult::NoGateway);
+        info.public = Some((Instant::now(), PublicIps::default()));
+        info.details = Some((Instant::now(), Some(Vec::new())));
         info.clear_private();
         sender
             .send((
                 Instant::now(),
                 PublicIps {
-                    v4: Some(Ipv4Addr::new(8, 8, 8, 8).into()),
+                    direct: None,
+                    v4: Some(IpEndpoint {
+                        ip: Ipv4Addr::new(8, 8, 8, 8).into(),
+                        country_code: None,
+                        location: None,
+                    }),
                     v6: None,
                 },
             ))
             .unwrap();
         info.on_done();
         assert!(info.public_ips().is_none());
-        assert!(info.probes().is_some());
+        assert!(info.adapters().is_some());
         assert!(!info.public_pending());
+        assert!(info.needs_auto_public());
+        info.public_auto_queried = true;
+        assert!(!info.needs_auto_public());
+        info.clear_private();
+        assert!(info.needs_auto_public());
+
+        // Re-querying keeps old endpoints visible and fills gaps when one provider fails.
+        let prev = IpEndpoint {
+            ip: Ipv4Addr::new(36, 251, 238, 10).into(),
+            country_code: Some("CN".into()),
+            location: Some("福建 厦门 · 联通".into()),
+        };
+        info.public = Some((
+            Instant::now(),
+            PublicIps {
+                direct: Some(prev.clone()),
+                v4: None,
+                v6: None,
+            },
+        ));
+        // Simulate an active lookup so this test never contacts the public providers.
+        let (send2, recv2) = mpsc::channel();
+        info.public_job = Job { receiver: Some(recv2), ..Job::default() };
+        info.next_details = Some(Instant::now() + DETAIL_INTERVAL);
+        info.poll(HWND::default(), false, true);
+        assert!(info.public_pending());
+        assert_eq!(info.public_ips().and_then(|p| p.direct.as_ref()), Some(&prev));
+        let egress = IpEndpoint {
+            ip: Ipv4Addr::new(8, 8, 8, 8).into(),
+            country_code: Some("US".into()),
+            location: None,
+        };
+        send2
+            .send((
+                Instant::now(),
+                PublicIps {
+                    direct: None,
+                    v4: Some(egress.clone()),
+                    v6: None,
+                },
+            ))
+            .unwrap();
+        info.on_done();
+        assert_eq!(info.public_ips().and_then(|p| p.direct.as_ref()), Some(&prev));
+        assert_eq!(info.public_ips().and_then(|p| p.v4.as_ref()), Some(&egress));
     }
 }

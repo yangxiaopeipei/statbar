@@ -1,12 +1,30 @@
 use super::*;
-use crate::monitor::network::{address_text, Adapter, Probe, ProbeResult, Probes};
+use crate::config::ServiceItem;
+use crate::ui::icons::draw_service_icon;
+use crate::ui::{compact_address, service_label};
+use crate::monitor::network::{address_text, Adapter, PublicIps, ServiceStatus};
 use crate::monitor::stats::InterfaceStat;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
-const ROW: f32 = 22.0;
-const IP_ROW: f32 = 28.0;
-const INTERFACE_TOP: f32 = 84.0;
-const QUALITY_HEIGHT: f32 = 304.0;
+const CARD_HEAD: f32 = 34.0;
+const QUALITY_PAD_T: f32 = 6.0;
+const CARD_PAD_B: f32 = 10.0;
+const ROW: f32 = button::HEIGHT + 4.0;
+const SUB_ROW: f32 = 18.0;
+const DIVIDER_H: f32 = 16.0;
+const PUBLIC_HEAD: f32 = ROW;
+const SERVICE_ROW: f32 = 28.0;
+const SERVICE_ICON: f32 = 17.0;
+const TAB_COLS: usize = 3;
+const TOGGLE_ROW: f32 = ROW + 4.0;
+const DISCONNECTED_ROW: f32 = 22.0;
+const ADAPTER_HEAD_H: f32 = 42.0;
+const ADAPTER_META_H: f32 = 22.0;
+const INFO_ROW: f32 = 26.0;
+pub(super) const TREND_HEIGHT: f32 = 184.0;
+pub(super) const TOTALS_HEIGHT: f32 = 38.0;
+
+type AddressRows = Vec<(&'static str, String)>;
 
 struct Interface<'a> {
     stat: Option<&'a InterfaceStat>,
@@ -38,6 +56,24 @@ fn interfaces(monitor: &MonitorModule) -> Vec<Interface<'_>> {
 }
 
 impl Interface<'_> {
+    fn luid(&self) -> u64 {
+        self.adapter
+            .map(|a| a.luid)
+            .or_else(|| self.stat.map(|s| s.luid))
+            .unwrap_or(0)
+    }
+
+    fn name(&self) -> &str {
+        self.adapter
+            .map(|a| a.name.as_str())
+            .or_else(|| self.stat.map(|s| s.name.as_str()))
+            .unwrap_or("网卡")
+    }
+
+    fn is_connected(&self) -> bool {
+        self.stat.is_some() || self.adapter.is_none_or(|a| a.up)
+    }
+
     fn fallback_v4(&self) -> Option<&str> {
         self.stat?.ipv4.as_deref().filter(|_| {
             self.adapter
@@ -45,39 +81,310 @@ impl Interface<'_> {
         })
     }
 
-    fn height(&self) -> f32 {
-        let extra = self.adapter.map_or(0.0, |a| {
-            (a.addresses.len() + a.dns.len() + a.gateways.len()) as f32 * IP_ROW
-                + if self.fallback_v4().is_some() {
-                    IP_ROW
-                } else {
-                    0.0
-                }
-                + if a.kind == "Wi-Fi" && a.up {
-                    2.0 * ROW
-                } else {
-                    0.0
-                }
+    fn address_groups(&self) -> (AddressRows, AddressRows) {
+        let mut primary = Vec::new();
+        let mut extra = Vec::new();
+        let Some(a) = self.adapter else {
+            if let Some(ip) = self.stat.and_then(|s| s.ipv4.as_deref()) {
+                primary.push(("IPv4", ip.to_string()));
+            }
+            return (primary, extra);
+        };
+
+        let mut v4s: Vec<String> = a
+            .addresses
+            .iter()
+            .copied()
+            .filter(SocketAddr::is_ipv4)
+            .map(address_text)
+            .collect();
+        if v4s.is_empty() {
+            if let Some(ip) = self.fallback_v4() {
+                v4s.push(ip.to_string());
+            }
+        }
+        if let Some(first) = v4s.first() {
+            primary.push(("IPv4", first.clone()));
+            for rest in &v4s[1..] {
+                extra.push(("IPv4", rest.clone()));
+            }
+        }
+
+        let mut v6s: Vec<SocketAddr> = a
+            .addresses
+            .iter()
+            .copied()
+            .filter(SocketAddr::is_ipv6)
+            .collect();
+        // Prefer global unicast IPv6 over link-local fe80:: for the primary row.
+        v6s.sort_by_key(|addr| match addr.ip() {
+            std::net::IpAddr::V6(v6) => v6.is_unicast_link_local(),
+            _ => true,
         });
-        3.0 * ROW + extra + 12.0
+        if let Some(first) = v6s.first() {
+            primary.push(("IPv6", address_text(*first)));
+            for rest in &v6s[1..] {
+                extra.push(("IPv6", address_text(*rest)));
+            }
+        }
+
+        for (label, list) in [("网关", &a.gateways), ("DNS", &a.dns)] {
+            let mut sorted: Vec<SocketAddr> = list.clone();
+            // Prefer concise IPv4 gateway / DNS first.
+            sorted.sort_by_key(|addr| !addr.is_ipv4());
+            if let Some(first) = sorted.first() {
+                primary.push((label, address_text(*first)));
+                for rest in &sorted[1..] {
+                    extra.push((label, address_text(*rest)));
+                }
+            }
+        }
+        (primary, extra)
+    }
+
+    fn visible_addresses(&self) -> (AddressRows, AddressRows) {
+        let (mut primary, extra) = self.address_groups();
+        if let [.., gateway, dns] = primary.as_mut_slice() {
+            if gateway.0 == "网关" && dns.0 == "DNS" && gateway.1 == dns.1 {
+                gateway.0 = "网关 / DNS";
+                primary.pop();
+            }
+        }
+        (primary, extra)
+    }
+
+    fn link_summary(&self) -> String {
+        let Some(a) = self.adapter else { return String::new() };
+        let tx = link_rate(a.tx_link_bps);
+        let rx = link_rate(a.rx_link_bps);
+        if !a.up {
+            format!("{} · {}", a.kind, a.status)
+        } else if tx == "—" && rx == "—" {
+            a.kind.into()
+        } else if tx == rx {
+            format!("{} · {tx}", a.kind)
+        } else {
+            format!("{} · ↑{tx} ↓{rx}", a.kind)
+        }
+    }
+
+    fn copy_text(&self) -> String {
+        let mut out = self.name().to_owned();
+        if let Some(a) = self.adapter {
+            let status = if a.up { format!(" · {}", a.status) } else { String::new() };
+            let hardware = if a.hardware { " · 物理" } else { "" };
+            out.push_str(&format!("\r\n{}{status}{hardware}", self.link_summary()));
+        }
+        if let Some((ssid, signal)) = self.wifi_pair() {
+            out.push_str(&format!("\r\nWi-Fi: {ssid}\r\n信号: {signal}"));
+        }
+        let (primary, extra) = self.address_groups();
+        for (label, val) in primary.into_iter().chain(extra) {
+            out.push_str(&format!("\r\n{label}: {val}"));
+        }
+        out
+    }
+
+    fn wifi_pair(&self) -> Option<(String, String)> {
+        let a = self.adapter?;
+        if !(a.kind == "Wi-Fi" && a.up) {
+            return None;
+        }
+        Some(match &a.wifi {
+            Some(wifi) => (
+                if wifi.ssid.is_empty() {
+                    "—".into()
+                } else {
+                    wifi.ssid.clone()
+                },
+                match (wifi.band, wifi.channel) {
+                    (Some(b), Some(ch)) => format!("{} · {b} · 信道 {ch}", wifi.signal),
+                    (Some(b), None) => format!("{} · {b}", wifi.signal),
+                    (None, Some(ch)) => format!("{} · 信道 {ch}", wifi.signal),
+                    (None, None) => wifi.signal.clone(),
+                },
+            ),
+            None => ("不可用".into(), "未授权或无信息".into()),
+        })
+    }
+
+    fn detail_height(&self, show_all: bool, multiple: bool) -> f32 {
+        let (primary, extra) = self.visible_addresses();
+        let meta_h = if self.adapter.is_some() { ADAPTER_META_H } else { 0.0 };
+        let rate_h = if multiple && self.stat.is_some() { INFO_ROW } else { 0.0 };
+        let wifi_h = match self.adapter.filter(|a| a.up && a.kind == "Wi-Fi") {
+            None => 0.0,
+            Some(a) if a.wifi.is_none() => ROW,
+            Some(_) => INFO_ROW + ROW,
+        };
+        let addr_rows = primary.len()
+            + if extra.is_empty() {
+                0
+            } else if show_all {
+                1 + extra.len()
+            } else {
+                1
+            };
+        meta_h + rate_h + wifi_h + addr_rows as f32 * ROW
     }
 }
 
-pub(super) const TREND_HEIGHT: f32 = 184.0;
-pub(super) const TOTALS_HEIGHT: f32 = 38.0;
-
-pub(super) fn height(monitor: &MonitorModule, card: &str) -> f32 {
-    match card {
-        "interfaces" => {
-            INTERFACE_TOP
-                + 10.0
-                + interfaces(monitor)
-                    .iter()
-                    .map(Interface::height)
-                    .sum::<f32>()
-                    .max(ROW)
+fn split_interfaces<'a>(
+    all: &'a [Interface<'a>],
+) -> (Vec<&'a Interface<'a>>, Vec<&'a Interface<'a>>) {
+    let mut connected = Vec::new();
+    let mut disconnected = Vec::new();
+    for item in all {
+        if item.is_connected() {
+            connected.push(item);
+        } else {
+            disconnected.push(item);
         }
-        "quality" => QUALITY_HEIGHT,
+    }
+    (connected, disconnected)
+}
+
+fn selected_interface<'a>(
+    connected: &[&'a Interface<'a>],
+    active_luid: Option<u64>,
+) -> Option<&'a Interface<'a>> {
+    if connected.is_empty() {
+        return None;
+    }
+    active_luid
+        .and_then(|id| connected.iter().copied().find(|i| i.luid() == id))
+        .or_else(|| connected.first().copied())
+}
+
+fn tab_label(name: &str, count_in_row: usize) -> String {
+    let cleaned = if let Some(rest) = name.strip_prefix("vEthernet (") {
+        let inner = rest.strip_suffix(')').unwrap_or(rest);
+        inner.split(" (").next().unwrap_or(inner).trim()
+    } else {
+        name.trim()
+    };
+    let max_chars = if count_in_row <= 2 { 19 } else { 12 };
+    if cleaned.chars().count() > max_chars {
+        let mut s: String = cleaned.chars().take(max_chars - 1).collect();
+        s.push('…');
+        s
+    } else {
+        cleaned.to_string()
+    }
+}
+
+struct PublicRow<'a> {
+    label: &'static str,
+    ip: IpAddr,
+    country: Option<&'a str>,
+    location: Option<&'a str>,
+}
+
+impl PublicRow<'_> {
+    fn height(&self) -> f32 {
+        if self.country.is_some() || self.location.is_some() { ROW + SUB_ROW - 4.0 } else { ROW }
+    }
+}
+
+// Measure and draw the same set of unique addresses. A direct connection often
+// returns the same IP through both lookups, with metadata on only one result.
+fn public_rows(ips: Option<&PublicIps>) -> Vec<PublicRow<'_>> {
+    let Some(ips) = ips else { return Vec::new() };
+    let mut rows: Vec<PublicRow<'_>> = Vec::with_capacity(3);
+    for (label, endpoint) in [("直连 IP", &ips.direct), ("出口 IPv4", &ips.v4)] {
+        let Some(ep) = endpoint else { continue };
+        let country = ep.country_code.as_deref().filter(|s| !s.is_empty());
+        let location = ep.location.as_deref().filter(|s| !s.is_empty());
+        if let Some(row) = rows.iter_mut().find(|r| r.ip == ep.ip) {
+            row.label = "直连与出口";
+            row.country = row.country.or(country);
+            row.location = row.location.or(location);
+        } else {
+            rows.push(PublicRow { label, ip: ep.ip, country, location });
+        }
+    }
+    if let Some(ip) = ips.v6 {
+        if let Some(row) = rows.iter_mut().find(|r| r.ip == ip) {
+            row.label = "直连与出口";
+        } else {
+            rows.push(PublicRow { label: "出口 IPv6", ip, country: None, location: None });
+        }
+    }
+    rows
+}
+
+#[derive(Debug, PartialEq)]
+enum ServiceLabel<'a> {
+    Name(&'a str),
+    Address(&'a str),
+}
+
+// Keep the lookup key separate from the label. Different URLs may share a name.
+fn service_rows(prefs: &Prefs) -> impl Iterator<Item = (&str, ServiceLabel<'_>)> {
+    prefs.ordered_services().into_iter()
+        .filter(move |item| item.enabled(prefs))
+        .map(|item| {
+            let label = match item {
+                ServiceItem::Preset(s) => ServiceLabel::Name(s.name),
+                ServiceItem::Custom(s) => match s.name.trim() {
+                    "" => ServiceLabel::Address(service_label(&s.url)),
+                    name => ServiceLabel::Name(name),
+                },
+            };
+            (item.key(), label)
+        })
+}
+
+fn service_heading(prefs: &Prefs) -> &'static str {
+    match prefs.service_interval_secs {
+        10 => "每 10 秒测速",
+        30 => "每 30 秒测速",
+        60 => "每分钟测速",
+        300 => "每 5 分钟测速",
+        _ if prefs.custom_services.iter().any(|s| s.enabled && s.url.starts_with("http://")) => "响应时间",
+        _ => "HTTPS 响应时间",
+    }
+}
+
+pub(super) fn can_refresh(prefs: &Prefs) -> bool {
+    // Public IPs have their own query button.
+    prefs.card_visible("system:NET", "interfaces")
+        || (prefs.card_visible("system:NET", "quality") && service_rows(prefs).next().is_some())
+}
+
+fn quality_height(monitor: &MonitorModule, prefs: &Prefs) -> f32 {
+    let count = service_rows(prefs).count();
+    let services_h = if count == 0 { 0.0 } else { CARD_HEAD + count as f32 * SERVICE_ROW + DIVIDER_H };
+    let public_h: f32 = public_rows(monitor.network.public_ips()).iter().map(PublicRow::height).sum();
+    QUALITY_PAD_T + services_h + PUBLIC_HEAD + public_h + CARD_PAD_B
+}
+
+fn interfaces_height(monitor: &MonitorModule) -> f32 {
+    let all = interfaces(monitor);
+    let (connected, disconnected) = split_interfaces(&all);
+    let mut h = ADAPTER_HEAD_H;
+    if connected.len() > 1 {
+        let rows = connected.len().div_ceil(TAB_COLS);
+        h += rows as f32 * tabs::ROW_H + 6.0;
+    }
+    if let Some(selected) = selected_interface(&connected, monitor.network.active_adapter) {
+        h += selected.detail_height(monitor.network.show_all_addresses, connected.len() > 1);
+    } else {
+        h += ROW;
+    }
+    if !disconnected.is_empty() {
+        h += 6.0 + TOGGLE_ROW;
+        if monitor.network.show_disconnected {
+            h += disconnected.len() as f32 * DISCONNECTED_ROW;
+        }
+    }
+    h + CARD_PAD_B
+}
+
+pub(super) fn height(monitor: &MonitorModule, prefs: &Prefs, card: &str) -> f32 {
+    match card {
+        "interfaces" => interfaces_height(monitor),
+        "quality" => quality_height(monitor, prefs),
         _ => 0.0,
     }
 }
@@ -95,11 +402,11 @@ pub(super) fn draw(
     cw: f32,
     hits: &mut Vec<PopupHit>,
 ) {
-    let height = height(monitor, card);
-    if height <= 0.0 || cw <= 2.0 * CARD_PAD + 10.0 {
+    let h = height(monitor, prefs, card);
+    if h <= 0.0 || cw <= 2.0 * CARD_PAD + 10.0 {
         return;
     }
-    draw_card(gfx, pal, rect(x, y, x + cw, height));
+    draw_card(gfx, pal, rect(x, y, x + cw, h));
     let mut view = View {
         gfx,
         family,
@@ -125,234 +432,37 @@ struct View<'a, 'b> {
 }
 
 impl View<'_, '_> {
-    fn draw_interfaces(&mut self, monitor: &MonitorModule, prefs: &Prefs, y: f32) {
-        let stats = monitor
-            .latest
-            .as_ref()
-            .map_or(&[][..], |s| s.interfaces.as_slice());
-        let interfaces = interfaces(monitor);
-        let summary = if !prefs.network_all_interfaces
-            && stats.iter().any(|n| n.is_hardware)
-            && stats.iter().any(|n| !n.is_hardware)
-        {
-            "按物理网卡汇总"
-        } else if prefs.network_all_interfaces {
-            "汇总含虚拟网卡"
-        } else {
-            "接口流量"
-        };
-        draw_card_header(
-            self.gfx,
-            self.family,
-            self.pal,
-            "网卡与地址",
-            &format!("{} 个接口", interfaces.len()),
-            self.left,
-            y + 10.0,
-            self.right - self.left,
-        );
-        let summary = if monitor.network.details_failed() {
-            "网卡详情读取失败，请刷新"
-        } else if monitor.network.adapters().is_none() {
-            "正在读取网卡详情…"
-        } else {
-            summary
-        };
-        self.label(summary, rect(self.left, y + 32.0, self.right, ROW), false);
-        let mid = (self.left + self.right) * 0.5;
-        self.button(
-            "网络设置",
-            rect(self.left, y + 54.0, mid - 3.0, 26.0),
-            PopupAction::OpenUrl("ms-settings:network-status"),
-        );
-        self.button(
-            "刷新",
-            rect(mid + 3.0, y + 54.0, self.right, 26.0),
-            PopupAction::RefreshNetwork(false),
-        );
-
-        let mut top = y + INTERFACE_TOP;
-        if interfaces.is_empty() && monitor.network.adapters().is_some() {
-            self.label(
-                "没有检测到网卡",
-                rect(self.left, top, self.right, ROW),
-                false,
-            );
-        }
-        for interface in &interfaces {
-            self.draw_interface(interface, top);
-            top += interface.height();
-        }
+    fn width(&self) -> f32 {
+        (self.right - self.left).max(0.0)
     }
 
-    fn draw_interface(&mut self, interface: &Interface<'_>, y: f32) {
-        let stat = interface.stat;
-        let adapter = interface.adapter;
-        let name = adapter
-            .map(|a| a.name.as_str())
-            .or_else(|| stat.map(|s| s.name.as_str()))
-            .unwrap_or("网卡");
-        let mut identity = adapter
-            .map(|a| {
-                format!(
-                    "{} · {}{}",
-                    a.kind,
-                    a.status,
-                    if a.hardware { " · 物理" } else { "" }
-                )
-            })
-            .unwrap_or_else(|| "详情暂不可用".into());
-        let rates = stat
-            .map(|s| {
-                format!(
-                    "上传 {}  下载 {}",
-                    format_speed(Some(s.up_bps)),
-                    format_speed(Some(s.down_bps))
-                )
-            })
-            .unwrap_or_else(|| "上传 —  下载 —".into());
-        let mut lines: Vec<(&str, String)> = Vec::new();
-        let mut wifi_lines = None;
-        if let Some(a) = adapter {
-            let tx = link_rate(a.tx_link_bps);
-            let rx = link_rate(a.rx_link_bps);
-            if a.up && (a.tx_link_bps != 0 || a.rx_link_bps != 0) {
-                identity.push_str(&if tx == rx {
-                    format!(" · 链路 {tx}")
-                } else {
-                    format!(" · 链路 ↑{tx} ↓{rx}")
-                });
-            }
-            for (label, items) in [
-                ("IPv4", &a.addresses),
-                ("IPv6", &a.addresses),
-                ("DNS", &a.dns),
-                ("网关", &a.gateways),
-            ] {
-                lines.extend(
-                    items
-                        .iter()
-                        .copied()
-                        .filter(|ip| match label {
-                            "IPv4" => ip.is_ipv4(),
-                            "IPv6" => ip.is_ipv6(),
-                            _ => true,
-                        })
-                        .map(|ip| (label, address_text(ip))),
-                );
-            }
-            // A newer rate snapshot can already have IPv4 while details are one refresh behind.
-            if let Some(ip) = interface.fallback_v4() {
-                lines.insert(0, ("IPv4", ip.into()));
-            }
-            if a.kind == "Wi-Fi" && a.up {
-                wifi_lines = Some(match &a.wifi {
-                    Some(wifi) => (
-                        format!(
-                            "SSID: {}",
-                            if wifi.ssid.is_empty() {
-                                "—"
-                            } else {
-                                &wifi.ssid
-                            }
-                        ),
-                        format!(
-                            "信号 {} · {} · 信道 {}",
-                            wifi.signal,
-                            wifi.band.unwrap_or("频段未知"),
-                            wifi.channel.map_or_else(|| "—".into(), |ch| ch.to_string())
-                        ),
-                    ),
-                    None => (
-                        "Wi-Fi 详情不可用".into(),
-                        "系统权限或驱动未提供连接信息".into(),
-                    ),
-                });
-            }
-        } else if let Some(ip) = stat.and_then(|s| s.ipv4.as_deref()) {
-            identity = format!("IPv4: {ip}");
-        }
+    fn action_row(&mut self, y: f32, h: f32, icon: Icon, action: PopupAction) -> D2D_RECT_F {
+        let row = rect(self.left - 6.0, y + 2.0, self.right + 6.0, h - 4.0);
+        popup_action_row(self.gfx, self.pal, row, icon, action, self.hits)
+    }
 
-        let mut copy = format!("{name}\r\n{identity}");
-        if let Some((ssid, signal)) = &wifi_lines {
-            copy.push_str(&format!("\r\n{ssid}\r\n{signal}"));
-        }
-        for (label, ip) in &lines {
-            copy.push_str(&format!("\r\n{label}: {ip}"));
-        }
-        let button_w = ((self.right - self.left) * 0.43).min(76.0);
-        let name_rect = rect(self.left, y + 2.0, self.right - button_w - 6.0, 27.0);
-        self.label(name, name_rect, true);
-        self.hits.push(PopupHit {
-            rect: name_rect,
-            action: PopupAction::OpenUrl("ms-settings:network-status"),
-        });
-        self.button(
-            "复制信息",
-            rect(self.right - button_w, y + 3.0, self.right, 25.0),
-            PopupAction::Copy(copy),
+    fn action_pair(&mut self, left: &str, right: &str, y: f32, icon: Icon, action: PopupAction) {
+        let content = self.action_row(y, ROW, icon, action);
+        draw_pair_row(
+            self.gfx,
+            self.family,
+            left,
+            right,
+            content.left,
+            y + (ROW - 20.0) * 0.5,
+            content.right - content.left,
+            hex_color(self.pal.ink),
+            hex_color(self.pal.accent),
+            false,
         );
-        let mut top = y + 29.0;
-        if adapter.is_none() {
-            if let Some(ip) = stat.and_then(|s| s.ipv4.as_deref()) {
-                self.copy_line(&identity, ip, top, ROW);
-            } else {
-                self.label(&identity, rect(self.left, top, self.right, ROW), false);
-            }
-        } else {
-            self.label(&identity, rect(self.left, top, self.right, ROW), false);
-        }
-        top += ROW;
-        self.label(&rates, rect(self.left, top, self.right, ROW), true);
-        top += ROW;
-        if let Some((ssid, signal)) = &wifi_lines {
-            self.label(ssid, rect(self.left, top, self.right, ROW), false);
-            top += ROW;
-            let line = rect(self.left, top, self.right, ROW);
-            if adapter
-                .and_then(|a| a.wifi.as_ref())
-                .is_none_or(|wifi| wifi.band.is_none() && wifi.channel.is_none())
-            {
-                let signal = adapter
-                    .and_then(|a| a.wifi.as_ref())
-                    .map_or("信号不可用".into(), |w| format!("信号 {}", w.signal));
-                draw_pair_row(
-                    self.gfx,
-                    self.family,
-                    &signal,
-                    "检查定位权限",
-                    self.left,
-                    top,
-                    self.right - self.left,
-                    hex_color(self.pal.muted),
-                    hex_color(self.pal.accent),
-                    false,
-                );
-                self.hits.push(PopupHit {
-                    rect: line,
-                    action: PopupAction::OpenUrl("ms-settings:privacy-location"),
-                });
-            } else {
-                self.label(signal, line, false);
-            }
-            top += ROW;
-        }
-        for (label, ip) in lines {
-            self.copy_line(&format!("{label}: {ip}"), &ip, top, IP_ROW);
-            top += IP_ROW;
-        }
-        let line = y + interface.height() - 1.0;
-        if let Ok(brush) = self.gfx.brush(hex_color(self.pal.card_border)) {
+    }
+
+    fn divider(&self, y: f32, color: D2D1_COLOR_F) {
+        if let Ok(brush) = self.gfx.brush(color) {
             unsafe {
                 self.gfx.dc_target.DrawLine(
-                    D2D_POINT_2F {
-                        x: self.left,
-                        y: line,
-                    },
-                    D2D_POINT_2F {
-                        x: self.right,
-                        y: line,
-                    },
+                    D2D_POINT_2F { x: self.left, y },
+                    D2D_POINT_2F { x: self.right, y },
                     &brush,
                     1.0,
                     None,
@@ -361,119 +471,374 @@ impl View<'_, '_> {
         }
     }
 
-    fn draw_quality(&mut self, monitor: &MonitorModule, prefs: &Prefs, y: f32) {
-        let state = &monitor.network;
-        let probes = state.probes();
-        draw_card_header(
-            self.gfx,
-            self.family,
-            self.pal,
-            "连接质量",
-            "ICMP",
-            self.left,
-            y + 10.0,
-            self.right - self.left,
-        );
-        self.probe_row("默认网关", probes.and_then(Probes::gateway), true, y + 34.0);
-        let target = prefs.ping_target.trim();
-        let hostname = !target.is_empty() && target.parse::<std::net::IpAddr>().is_err();
-        if hostname {
-            self.label(
-                &format!("自定义目标 · {target}"),
-                rect(self.left, y + 84.0, self.right, IP_ROW),
-                true,
-            );
-        }
-        let target_probe = probes.and_then(Probes::target);
-        self.probe_row(
-            if hostname {
-                "测量地址"
-            } else {
-                "自定义目标"
-            },
-            target_probe,
-            !target.is_empty(),
-            y + if hostname { 112.0 } else { 84.0 },
-        );
-        let y = y + 28.0;
-        draw_card_header(
-            self.gfx,
-            self.family,
-            self.pal,
-            "公网 IP",
-            "仅手动查询",
-            self.left,
-            y + 138.0,
-            self.right - self.left,
-        );
-        let pending = state.public_pending();
-        let results = state.public_ips();
-        for (index, (family, ip)) in [
-            ("IPv4", results.and_then(|p| p.v4)),
-            ("IPv6", results.and_then(|p| p.v6)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let top = y + 159.0 + index as f32 * IP_ROW;
-            if let Some(ip) = ip {
-                self.copy_line(&format!("{family}: {ip}"), &ip.to_string(), top, IP_ROW);
-            } else {
-                let status = if pending {
-                    "正在查询…"
-                } else if results.is_some() {
-                    "查询失败或不可用"
-                } else {
-                    "未查询或已过期"
-                };
-                self.label(
-                    &format!("{family}: {status}"),
-                    rect(self.left, top, self.right, IP_ROW),
-                    false,
+    fn status_dot(&self, cx: f32, cy: f32, color: &str) {
+        if let Ok(brush) = self.gfx.brush(hex_color(color)) {
+            unsafe {
+                self.gfx.dc_target.FillEllipse(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    },
+                    &brush,
                 );
             }
         }
-        self.label(
-            "ipify 所见出口（可经系统代理）",
-            rect(self.left, y + 215.0, self.right, ROW),
-            false,
-        );
-        if !pending {
-            self.button(
-                "查询公网 IPv4 / IPv6",
-                rect(self.left, y + 239.0, self.right, 27.0),
-                PopupAction::RefreshNetwork(true),
+    }
+
+    fn draw_interfaces(&mut self, monitor: &MonitorModule, prefs: &Prefs, y: f32) {
+        let stats = monitor
+            .latest
+            .as_ref()
+            .map_or(&[][..], |s| s.interfaces.as_slice());
+        let all = interfaces(monitor);
+        let (connected, disconnected) = split_interfaces(&all);
+        let compact = self.width() - 80.0 < 158.0 * self.gfx.ui_font_scale;
+        let scope = if !prefs.network_all_interfaces
+            && stats.iter().any(|n| n.is_hardware)
+            && stats.iter().any(|n| !n.is_hardware)
+        {
+            if compact { "仅计物理" } else { "汇总物理网卡" }
+        } else if prefs.network_all_interfaces {
+            if compact { "含虚拟" } else { "含虚拟网卡" }
+        } else {
+            ""
+        };
+        let selected = selected_interface(&connected, monitor.network.active_adapter);
+        let multiple = connected.len() > 1;
+        let title = match selected {
+            Some(iface) if !multiple => iface.name(),
+            _ => "网卡与地址",
+        };
+        let meta = if selected.is_none() {
+            ""
+        } else if monitor.network.details_failed() {
+            "读取失败"
+        } else if monitor.network.adapters().is_none() {
+            "读取中…"
+        } else if multiple {
+            scope
+        } else {
+            ""
+        };
+        let mut right = self.right;
+        if let Some(iface) = selected {
+            let copy = rect(right - 72.0, y + 6.0, right, button::HEIGHT);
+            popup_button(self.gfx, self.family, self.pal, "复制信息", copy,
+                PopupAction::Copy(iface.copy_text()), false, self.hits);
+            right = copy.left - 8.0;
+        }
+        let heading = if multiple && compact { "网卡" } else { title };
+        draw_card_header(self.gfx, self.family, self.pal, heading, meta,
+            self.left, y + 11.0, right - self.left);
+
+        let mut top = y + ADAPTER_HEAD_H;
+        if multiple {
+            let active_luid = selected.map(|i| i.luid());
+            for chunk in connected.chunks(TAB_COLS) {
+                let row_len = chunk.len();
+                let items: Vec<_> = chunk
+                    .iter()
+                    .map(|i| {
+                        (
+                            tab_label(i.name(), row_len),
+                            Some(i.luid()) == active_luid,
+                            PopupAction::SelectAdapter(i.luid()),
+                        )
+                    })
+                    .collect();
+                tabs::draw_row(
+                    self.gfx,
+                    self.family,
+                    self.pal,
+                    rect(self.left, top, self.right, tabs::HEIGHT),
+                    &items,
+                    self.hits,
+                );
+                top += tabs::ROW_H;
+            }
+            top += 6.0;
+        }
+
+        if let Some(selected) = selected {
+            self.draw_selected_adapter(selected, monitor.network.show_all_addresses, multiple, top);
+            top += selected.detail_height(monitor.network.show_all_addresses, multiple);
+        } else {
+            let msg = if monitor.network.details_failed() {
+                "网卡详情读取失败，请点击底部刷新"
+            } else if monitor.network.adapters().is_none() {
+                "正在读取网卡详情…"
+            } else {
+                "当前无已连接网卡"
+            };
+            self.label(msg, rect(self.left, top, self.right, ROW), false);
+            top += ROW;
+        }
+
+        if !disconnected.is_empty() {
+            top += 6.0;
+            let expanded = monitor.network.show_disconnected;
+            self.action_pair(
+                &format!("未连接网卡（{} 张）", disconnected.len()),
+                if expanded { "收起" } else { "展开" },
+                top,
+                if expanded { Icon::ChevronUp } else { Icon::ChevronDown },
+                PopupAction::ToggleDisconnectedAdapters,
             );
+            top += TOGGLE_ROW;
+            if expanded {
+                for iface in &disconnected {
+                    self.status_dot(self.left + 4.0, top + DISCONNECTED_ROW * 0.5, self.pal.muted);
+                    let kind = iface.adapter.map(|a| a.kind).unwrap_or("网卡");
+                    let status = iface.adapter.map(|a| a.status).unwrap_or("未连接");
+                    draw_pair_row(
+                        self.gfx,
+                        self.family,
+                        iface.name(),
+                        &format!("{kind} · {status}"),
+                        self.left + 14.0,
+                        top + 1.0,
+                        self.width() - 14.0,
+                        hex_color(self.pal.muted),
+                        hex_color(self.pal.muted),
+                        false,
+                    );
+                    top += DISCONNECTED_ROW;
+                }
+            }
         }
     }
 
-    fn probe_row(&mut self, name: &str, probe: Option<&Probe>, measuring: bool, y: f32) {
-        if let Some(address) = probe.and_then(|p| p.address) {
-            let address = address_text(address);
-            let label = if name == "测量地址" {
-                address.clone()
-            } else {
-                format!("{name} · {address}")
-            };
-            self.copy_line(&label, &address, y, IP_ROW);
-        } else {
-            self.label(name, rect(self.left, y, self.right, IP_ROW), true);
+    fn draw_selected_adapter(&mut self, iface: &Interface<'_>, show_all: bool, multiple: bool, mut top: f32) {
+        if iface.adapter.is_some() {
+            draw_label(self.gfx, self.family, &iface.link_summary(), 11.5, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING, rect(self.left, top, self.right, ADAPTER_META_H),
+                hex_color(self.pal.muted));
+            top += ADAPTER_META_H;
         }
-        let status = match probe.map(|p| &p.result) {
-            None if !measuring => "未设置（仅检测网关）".to_string(),
-            None => "等待检测或结果已过期".to_string(),
-            Some(ProbeResult::NoGateway) => "没有可探测的默认网关".to_string(),
-            Some(ProbeResult::InvalidTarget) => "目标格式无效".to_string(),
-            Some(ProbeResult::Unresolved) => "无法解析目标".to_string(),
-            Some(ProbeResult::Unavailable) => "ICMP 检测不可用".to_string(),
-            Some(ProbeResult::Measured { rtt_ms, lost, sent }) => {
-                let latency =
-                    rtt_ms.map_or_else(|| "无回包".to_string(), |ms| format!("{ms:.1} ms"));
-                let loss = f64::from(*lost) / f64::from(*sent) * 100.0;
-                format!("{latency} · 丢包 {loss:.0}% ({lost}/{sent})")
+        // The trend already shows the active adapter's speeds on single-interface systems.
+        if let Some(stat) = iface.stat.filter(|_| multiple) {
+            let compact = self.width() < 235.0 * self.gfx.ui_font_scale;
+            let rates = if compact {
+                format!("↑{} ↓{}", format_speed_compact(Some(stat.up_bps)), format_speed_compact(Some(stat.down_bps)))
+            } else {
+                format!("↑ {}   ↓ {}", format_speed(Some(stat.up_bps)), format_speed(Some(stat.down_bps)))
+            };
+            self.pair_row(if compact { "速率" } else { "实时速率" }, &rates, top, true);
+            top += INFO_ROW;
+        }
+
+        if let Some((ssid, signal)) = iface.wifi_pair() {
+            let wifi = iface.adapter.and_then(|a| a.wifi.as_ref());
+            if wifi.is_some() {
+                self.pair_row("Wi-Fi", &ssid, top, true);
+                top += INFO_ROW;
+            }
+            if wifi.is_none_or(|w| w.band.is_none() && w.channel.is_none()) {
+                let label = if wifi.is_none() { "Wi-Fi 信息".into() } else { format!("信号 {signal}") };
+                self.action_pair(&label, "检查定位权限", top, Icon::ArrowUpRight,
+                    PopupAction::OpenUrl("ms-settings:privacy-location"));
+            } else {
+                self.pair_row("信号", &signal, top + (ROW - INFO_ROW) * 0.5, false);
+            }
+            top += ROW;
+        }
+
+        let (primary, extra) = iface.visible_addresses();
+        for (label, value) in primary {
+            self.copy_address(label, &value, top, ROW, true);
+            top += ROW;
+        }
+        if !extra.is_empty() {
+            let action_label = if show_all { "收起" } else { "展开" };
+            self.action_pair(
+                &format!("其他地址（{} 项）", extra.len()),
+                action_label,
+                top,
+                if show_all { Icon::ChevronUp } else { Icon::ChevronDown },
+                PopupAction::ToggleAdapterAddresses,
+            );
+            top += ROW;
+            if show_all {
+                for (label, value) in extra {
+                    self.copy_address(label, &value, top, ROW, false);
+                    top += ROW;
+                }
+            }
+        }
+    }
+
+    fn draw_quality(&mut self, monitor: &MonitorModule, prefs: &Prefs, y: f32) {
+        let state = &monitor.network;
+        let mut top = y + QUALITY_PAD_T;
+        let mut services = service_rows(prefs).peekable();
+        if services.peek().is_some() {
+            draw_card_header(self.gfx, self.family, self.pal, "服务状态", service_heading(prefs),
+                self.left, top + 5.0, self.width());
+            top += CARD_HEAD;
+            for (key, label) in services {
+                self.service_row(key, label, state.service_status(key), top);
+                top += SERVICE_ROW;
+            }
+            self.divider(top + 4.0, hex_color(self.pal.line));
+            top += DIVIDER_H;
+        }
+
+        let pending = state.public_pending();
+        let results = state.public_ips();
+        let addresses = public_rows(results);
+        let mode = state.proxy_mode();
+        let meta = if addresses.is_empty() && results.is_some() && !pending {
+            "查询失败"
+        } else if mode.is_proxied() {
+            mode.label()
+        } else {
+            ""
+        };
+        let button_left = self.right - 72.0;
+        draw_card_header(self.gfx, self.family, self.pal, "公网 IP", meta,
+            self.left, top + 5.0, button_left - self.left - 8.0);
+        let query = rect(button_left, top, self.right, button::HEIGHT);
+        if pending {
+            button::text(self.gfx, self.family, self.pal, query, "查询中…", ButtonStyle::Disabled);
+        } else {
+            let label = if results.is_some() { "重新查询" } else { "查询" };
+            popup_button(self.gfx, self.family, self.pal, label, query,
+                PopupAction::RefreshNetwork(true), false, self.hits);
+        }
+        top += PUBLIC_HEAD;
+        for row in addresses {
+            self.endpoint_row(&row, top);
+            top += row.height();
+        }
+    }
+
+    fn service_row(&self, key: &str, label: ServiceLabel<'_>, status: ServiceStatus, y: f32) {
+        let pal = self.pal;
+        let (text, dot, ink) = match status {
+            ServiceStatus::Pending => ("检测中…".into(), pal.muted, pal.muted),
+            ServiceStatus::Failed => ("检测失败".into(), pal.danger, pal.danger),
+            ServiceStatus::Response { ms, code: 200..=399 } => {
+                (format!("{ms} ms"), pal.success, pal.ink)
+            }
+            ServiceStatus::Response { ms, code } => {
+                let label = if self.width() < 210.0 * self.gfx.ui_font_scale {
+                    format!("HTTP {code}")
+                } else {
+                    format!("HTTP {code} · {ms} ms")
+                };
+                let color = if code >= 500 { pal.danger } else { pal.warning };
+                (label, color, color)
             }
         };
-        self.label(&status, rect(self.left, y + IP_ROW, self.right, ROW), true);
+        let icon = rect(self.left, y + (SERVICE_ROW - SERVICE_ICON) * 0.5, self.left + SERVICE_ICON, SERVICE_ICON);
+        draw_service_icon(self.gfx, pal, key, icon);
+        let badge = D2D_POINT_2F { x: icon.right - 1.0, y: icon.bottom - 1.0 };
+        chart_dot(self.gfx, badge, 4.2, hex_color(pal.card));
+        chart_dot(self.gfx, badge, 3.0, hex_color(dot));
+
+        let text_left = icon.right + 9.0;
+        let text_width = self.right - text_left;
+        let bold = !matches!(status, ServiceStatus::Pending);
+        let compact;
+        let name = match label {
+            ServiceLabel::Name(name) => name,
+            ServiceLabel::Address(address) => {
+                let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+                let value_w = measure_ui_text(self.gfx, self.family, &text, 12.0, weight, 20.0);
+                let available = text_width - 8.0 - value_w - 4.0;
+                compact = self.gfx.text_format(self.family, self.gfx.ui_size(12.0, 20.0), DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+                    .ok().and_then(|fmt| compact_address(address, |s| self.gfx.measure_text_width(s, &fmt) <= available));
+                compact.as_deref().unwrap_or(address)
+            }
+        };
+        draw_pair_row(self.gfx, self.family, name, &text, text_left,
+            y + (SERVICE_ROW - 20.0) * 0.5, text_width,
+            hex_color(pal.ink), hex_color(ink), bold);
+    }
+
+    fn endpoint_row(&mut self, row: &PublicRow<'_>, y: f32) {
+        let right = self.copy_address(row.label, &row.ip.to_string(), y, row.height(), true);
+        let Some(location) = row.location.or(row.country) else { return };
+        let meta_y = y + ROW - 6.0;
+        let mut value_left = self.left;
+        let mut text = location.to_owned();
+        if let Some(code) = row.country {
+            let width = measure_ui_text(self.gfx, self.family, location, 11.5, DWRITE_FONT_WEIGHT_NORMAL, SUB_ROW);
+            let flag_w = 19.0;
+            let flag_x = (right - width - flag_w - 8.0).max(self.left);
+            if flags::draw_flag(self.gfx, code, flag_x, meta_y + 2.5, flag_w, 13.0, self.pal) {
+                value_left = flag_x + flag_w + 5.0;
+            } else if row.location.is_some() {
+                text = format!("{code} · {location}");
+            }
+        }
+        draw_label(self.gfx, self.family, &text, 11.5, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING, rect(value_left, meta_y, right, SUB_ROW),
+            hex_color(self.pal.muted));
+    }
+
+    fn copy_address(&mut self, label: &str, text: &str, y: f32, h: f32, primary: bool) -> f32 {
+        let content = self.action_row(y, h, Icon::Copy, PopupAction::Copy(text.to_owned()));
+        let label_w = measure_ui_text(self.gfx, self.family, label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, ROW);
+        let value_left = content.left + label_w + 8.0;
+        let row = D2D_RECT_F { bottom: content.top + ROW - 4.0, ..content };
+        self.label(label, D2D_RECT_F { right: value_left - 5.0, ..row }, false);
+        let weight = if primary { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        let color = hex_color(if primary { self.pal.ink } else { self.pal.muted });
+        let value = D2D_RECT_F { left: value_left, ..row };
+        let draw = |line: &str, size, bounds| {
+            draw_label(self.gfx, self.family, line, size, weight, DWRITE_TEXT_ALIGNMENT_TRAILING, bounds, color);
+        };
+        let fit = |line: &str, size: f32, h: f32| {
+            let width = measure_ui_text(self.gfx, self.family, line, size, weight, h);
+            size * ((value.right - value.left - 2.0) / width.max(1.0)).clamp(0.0, 1.0)
+        };
+        let size = fit(text, 12.0, value.bottom - value.top);
+        if size < 10.0 && text.contains(':') {
+            // Merged address labels leave less space. Fit both IPv6 halves to the same size.
+            if let Some(split) = address_break(text) {
+                let h = (value.bottom - value.top) * 0.5;
+                let mid = value.top + h;
+                let size = fit(&text[..split], 10.0, h).min(fit(&text[split..], 10.0, h));
+                draw(&text[..split], size, D2D_RECT_F { bottom: mid, ..value });
+                draw(&text[split..], size, D2D_RECT_F { top: mid, ..value });
+                return content.right;
+            }
+        }
+        draw(text, size, value);
+        content.right
+    }
+
+    fn pair_row(&self, left: &str, right: &str, y: f32, bold_right: bool) {
+        let value_left = self.left + 8.0 + measure_ui_text(
+            self.gfx, self.family, left, 12.0, DWRITE_FONT_WEIGHT_NORMAL, INFO_ROW,
+        );
+        draw_label(
+            self.gfx,
+            self.family,
+            left,
+            12.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            rect(self.left, y, value_left - 8.0, INFO_ROW),
+            hex_color(self.pal.muted),
+        );
+        draw_label_tabular(
+            self.gfx,
+            self.family,
+            right,
+            12.0,
+            if bold_right { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            rect(value_left, y, self.right, INFO_ROW),
+            hex_color(if bold_right {
+                self.pal.ink
+            } else {
+                self.pal.muted
+            }),
+        );
     }
 
     fn label(&self, text: &str, rect: D2D_RECT_F, primary: bool) {
@@ -496,29 +861,6 @@ impl View<'_, '_> {
             }),
         );
     }
-
-    fn button(&mut self, text: &str, rect: D2D_RECT_F, action: PopupAction) {
-        popup_button(
-            self.gfx,
-            self.family,
-            self.pal,
-            text,
-            rect,
-            action,
-            false,
-            self.hits,
-        );
-    }
-
-    fn copy_line(&mut self, text: &str, ip: &str, y: f32, h: f32) {
-        let width = ((self.right - self.left) * 0.40).min(30.0);
-        self.label(text, rect(self.left, y, self.right - width - 4.0, h), false);
-        self.label("复制", rect(self.right - width, y, self.right, h), false);
-        self.hits.push(PopupHit {
-            rect: rect(self.left, y, self.right, h),
-            action: PopupAction::Copy(ip.into()),
-        });
-    }
 }
 
 fn rect(left: f32, top: f32, right: f32, height: f32) -> D2D_RECT_F {
@@ -540,9 +882,253 @@ fn link_rate(bps: u64) -> String {
     }
 }
 
+fn address_break(text: &str) -> Option<usize> {
+    text.match_indices(':')
+        .map(|(i, _)| i + 1)
+        .filter(|&i| i < text.len() && !text[i..].starts_with(':'))
+        .min_by_key(|&i| (2 * i).abs_diff(text.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::ServiceLabel::{Address, Name};
+    use crate::config::CustomService;
+    use crate::monitor::network::{IpEndpoint, SERVICES};
+
+    // A 244 DIP popup leaves 220 DIP for the card. Hit regions use logical coordinates.
+    fn narrow_card_hits(monitor: &MonitorModule, prefs: &Prefs, card: &str) -> Vec<PopupHit> {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let h = height(monitor, prefs, card);
+        let pal = palette_with_scheme(1, 0);
+        let mut hits = Vec::new();
+        let result = gfx.paint_dc_buffered(dc, 440, (h * 2.0).ceil() as i32, 192.0, |g, _, _| {
+            draw(g, None, &pal, monitor, prefs, card, 0.0, 0.0, 220.0, &mut hits);
+        });
+        unsafe { let _ = DeleteDC(dc); }
+        result.unwrap();
+        for (i, hit) in hits.iter().enumerate() {
+            let r = hit.rect;
+            assert!(0.0 <= r.left && r.left < r.right && r.right <= 220.0);
+            assert!(0.0 <= r.top && r.top < r.bottom && r.bottom <= h);
+            assert!(hits[..i].iter().all(|other| layout::intersects(r, other.rect).is_none()));
+        }
+        hits
+    }
+
+    #[test]
+    fn public_addresses_merge_metadata_and_copy_each_unique_ip_once() {
+        let v4 = "198.51.100.240".parse::<IpAddr>().unwrap();
+        let v6 = "2001:db8:abcd:1111:2222:3333:4444:5555".parse::<IpAddr>().unwrap();
+        let bare = |ip| IpEndpoint { ip, country_code: None, location: None };
+        let same_v4 = PublicIps {
+            direct: Some(IpEndpoint { country_code: Some("CN".into()), ..bare(v4) }),
+            v4: Some(IpEndpoint { location: Some("福建 厦门".into()), ..bare(v4) }),
+            v6: Some(v6),
+        };
+        let rows = public_rows(Some(&same_v4));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].country, Some("CN"));
+        assert_eq!(rows[0].location, Some("福建 厦门"));
+        let same_v6 = PublicIps { direct: Some(bare(v6)), v4: None, v6: Some(v6) };
+        let only_exit = PublicIps { v4: Some(bare(v4)), ..Default::default() };
+        let prefs = Prefs::default();
+        let mut monitor = MonitorModule::new();
+        for (results, expected) in [
+            (None, vec![]),
+            (Some(PublicIps::default()), vec![]),
+            (Some(same_v4), vec![(v4, ROW + SUB_ROW - 4.0), (v6, ROW)]),
+            (Some(same_v6), vec![(v6, ROW)]),
+            (Some(only_exit), vec![(v4, ROW)]),
+        ] {
+            if let Some(data) = results { monitor.network.set_preview_data(data); }
+            let hits = narrow_card_hits(&monitor, &prefs, "quality");
+            assert_eq!(hits[0].action, PopupAction::RefreshNetwork(true));
+            assert_eq!(hits.len(), 1 + expected.len());
+            let mut y = QUALITY_PAD_T + PUBLIC_HEAD;
+            for (hit, (ip, row_h)) in hits[1..].iter().zip(expected) {
+                assert_eq!(hit.action, PopupAction::Copy(ip.to_string()));
+                assert_eq!(hit.rect.top, y + 2.0);
+                y += row_h;
+                assert_eq!(hit.rect.bottom, y - 2.0);
+            }
+            assert_eq!(quality_height(&monitor, &prefs), y + CARD_PAD_B);
+        }
+    }
+
+    #[test]
+    fn adapter_switches_keep_tab_hits_and_copy_targets_in_sync() {
+        let prefs = Prefs::default();
+        let mut monitor = MonitorModule::new();
+        monitor.sample();
+        for (count, active, selected) in [(1, 1, 1), (3, 2, 2), (4, 4, 4), (1, 4, 1)] {
+            monitor.latest.as_mut().unwrap().interfaces = (1..=count).map(|id| InterfaceStat {
+                luid: id, name: format!("WLAN {id}"), is_hardware: id == 1,
+                up_bps: 1024.0, down_bps: 2048.0, sent: 0, received: 0,
+                ipv4: Some(format!("192.0.2.{id}")),
+            }).collect();
+            monitor.network.active_adapter = Some(active);
+            let hits = narrow_card_hits(&monitor, &prefs, "interfaces");
+            let tabs: Vec<_> = hits.iter().filter_map(|hit| match hit.action {
+                PopupAction::SelectAdapter(id) => Some(id),
+                _ => None,
+            }).collect();
+            let mut expected_h = ADAPTER_HEAD_H + ROW + CARD_PAD_B;
+            if count == 1 {
+                assert!(tabs.is_empty());
+            } else {
+                assert_eq!(tabs, (1..=count).collect::<Vec<_>>());
+                expected_h += tabs.len().div_ceil(TAB_COLS) as f32 * tabs::ROW_H + 6.0 + INFO_ROW;
+            }
+            assert_eq!(interfaces_height(&monitor), expected_h);
+            let ip = format!("192.0.2.{selected}");
+            assert_eq!(hits[0].action, PopupAction::Copy(format!("WLAN {selected}\r\nIPv4: {ip}")));
+            assert_eq!(hits.last().unwrap().action, PopupAction::Copy(ip));
+            assert_eq!(hits.len(), tabs.len() + 2);
+        }
+    }
+
+    #[test]
+    fn service_heading_shows_the_active_interval_without_adding_rows() {
+        let mut prefs = Prefs::default();
+        prefs.toggle_service("google");
+        let monitor = MonitorModule::new();
+        let height = quality_height(&monitor, &prefs);
+        for (secs, heading) in crate::config::SERVICE_INTERVALS.into_iter().zip([
+            "HTTPS 响应时间", "每 10 秒测速", "每 30 秒测速", "每分钟测速", "每 5 分钟测速",
+        ]) {
+            prefs.service_interval_secs = secs;
+            assert_eq!(service_heading(&prefs), heading);
+            assert_eq!(quality_height(&monitor, &prefs), height);
+        }
+    }
+
+    #[test]
+    fn mixed_service_order_keeps_disabled_rows_hidden_and_restores_their_positions() {
+        let mut prefs = Prefs::default();
+        let router = "http://router.example:8080/status";
+        prefs.custom_services.push(CustomService {
+            url: router.into(), name: "家庭路由器".into(), enabled: true,
+        });
+        prefs.toggle_service("google");
+        prefs.toggle_service("github");
+        let monitor = MonitorModule::new();
+        let h = quality_height(&monitor, &prefs);
+        assert!(prefs.move_service(router, "google", true));
+        assert_eq!(service_rows(&prefs).collect::<Vec<_>>(), [
+            ("google", Name("Google")), (router, Name("家庭路由器")), ("github", Name("GitHub")),
+        ]);
+        assert_eq!(quality_height(&monitor, &prefs), h);
+        prefs.custom_services[0].enabled = false;
+        assert_eq!(service_rows(&prefs).map(|(key, _)| key).collect::<Vec<_>>(), ["google", "github"]);
+        assert_eq!(quality_height(&monitor, &prefs), h - SERVICE_ROW);
+        assert!(prefs.move_service("github", "google", false));
+        prefs.custom_services[0].enabled = true;
+        assert_eq!(service_rows(&prefs).map(|(key, _)| key).collect::<Vec<_>>(), ["github", "google", router]);
+    }
+
+    #[test]
+    fn service_labels_keep_full_lookup_keys_and_only_hide_default_https_and_root_slash() {
+        let mut prefs = Prefs::default();
+        prefs.custom_services.extend([
+            CustomService { url: "https://example.org/".into(), name: String::new(), enabled: true },
+            CustomService { url: "http://example.org/".into(), name: "  ".into(), enabled: false },
+            CustomService { url: "https://example.org:8443/Status/".into(), name: String::new(), enabled: true },
+        ]);
+        assert_eq!(service_heading(&prefs), "HTTPS 响应时间");
+        assert_eq!(service_rows(&prefs).collect::<Vec<_>>(), [
+            ("https://example.org/", Address("example.org")),
+            ("https://example.org:8443/Status/", Address("example.org:8443/Status/")),
+        ]);
+        prefs.toggle_service("google");
+        prefs.custom_services[1].enabled = true;
+        assert_eq!(service_heading(&prefs), "响应时间");
+        assert_eq!(service_rows(&prefs).collect::<Vec<_>>(), [
+            ("google", Name("Google")),
+            ("https://example.org/", Address("example.org")),
+            ("http://example.org/", Address("http://example.org")),
+            ("https://example.org:8443/Status/", Address("example.org:8443/Status/")),
+        ]);
+    }
+
+    #[test]
+    fn matching_display_names_keep_independent_results_and_http_detection() {
+        let mut prefs = Prefs::default();
+        let mut monitor = MonitorModule::new();
+        let first = "https://example.org/health";
+        let second = "http://router.example:8080/status";
+        for (url, ms) in [(first, 91), (second, 7)] {
+            prefs.custom_services.push(CustomService { url: url.into(), name: " 家庭网络 ".into(), enabled: true });
+            monitor.network.set_service_preview(url, ServiceStatus::Response { ms, code: 200 });
+        }
+        assert_eq!(service_heading(&prefs), "响应时间");
+        let rows = service_rows(&prefs)
+            .map(|(key, label)| (label, monitor.network.service_status(key)))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [
+            (Name("家庭网络"), ServiceStatus::Response { ms: 91, code: 200 }),
+            (Name("家庭网络"), ServiceStatus::Response { ms: 7, code: 200 }),
+        ]);
+        prefs.custom_services[1].name.clear();
+        assert_eq!(service_rows(&prefs).nth(1), Some((second, Address("http://router.example:8080/status"))));
+    }
+
+    #[test]
+    fn narrow_address_labels_keep_the_scheme_and_path_ending() {
+        let fits = |s: &str| s.chars().count() <= 20;
+        assert!(compact_address("example.org", fits).is_none());
+        let short = compact_address("http://example.org/long/path/to/health", fits).unwrap();
+        assert!(fits(&short) && short.starts_with("http://") && short.ends_with("health"));
+        assert!(short.contains('…'));
+    }
+
+    #[test]
+    fn service_rows_are_read_only_and_only_take_space_when_enabled() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+        let mut monitor = MonitorModule::new();
+        let mut prefs = Prefs::default();
+        let base = quality_height(&monitor, &prefs);
+        assert_eq!(base, QUALITY_PAD_T + PUBLIC_HEAD + CARD_PAD_B);
+        let gfx = Graphics::new().unwrap();
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let pal = palette_with_scheme(1, 0);
+        let url = "https://example.org/long/path/to/health";
+        prefs.custom_services.push(CustomService {
+            url: url.into(), name: "家庭网络设备与服务状态检测入口".into(), enabled: false,
+        });
+        for (presets, custom) in [(0, false), (0, true), (1, false), (1, true), (SERVICES.len(), true)] {
+            prefs.network_services = SERVICES.iter().take(presets).map(|s| s.id.to_owned()).collect();
+            prefs.custom_services[0].enabled = custom;
+            let count = presets + usize::from(custom);
+            let h = quality_height(&monitor, &prefs);
+            let extra = if count == 0 { 0.0 } else { CARD_HEAD + DIVIDER_H + SERVICE_ROW * count as f32 };
+            assert_eq!(h, base + extra);
+            monitor.network.set_service_preview("google", ServiceStatus::Response { ms: 50, code: 200 });
+            monitor.network.set_service_preview(url, ServiceStatus::Response { ms: 1050, code: 403 });
+            assert_eq!(quality_height(&monitor, &prefs), h);
+            let mut hits = Vec::new();
+            gfx.paint_dc_buffered(dc, 220, h as i32, 96.0, |g, _, _| {
+                draw(g, None, &pal, &monitor, &prefs, "quality", 0.0, 0.0, 220.0, &mut hits);
+            }).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].action, PopupAction::RefreshNetwork(true));
+            assert_eq!(hits[0].rect.top, QUALITY_PAD_T + extra);
+        }
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
+    fn wrapped_ipv6_keeps_groups_and_double_colons_together() {
+        for (address, first) in [
+            ("2001:db8:abc1:23de:45fa:678b:cdef:1234", "2001:db8:abc1:23de:"),
+            ("2001:db8::abcd:1234", "2001:db8::"),
+        ] {
+            assert_eq!(address_break(address), Some(first.len()));
+        }
+    }
 
     #[test]
     fn link_speeds_use_decimal_bits_not_traffic_bytes() {
@@ -550,5 +1136,109 @@ mod tests {
         assert_eq!(link_rate(u64::MAX), "—");
         assert_eq!(link_rate(866_700_000), "866.7 Mbps");
         assert_eq!(link_rate(2_500_000_000), "2.50 Gbps");
+    }
+
+    #[test]
+    fn tab_labels_trim_wsl_noise_and_keep_short_names() {
+        assert_eq!(tab_label("WLAN", 2), "WLAN");
+        assert_eq!(tab_label("FlClash", 2), "FlClash");
+        assert_eq!(tab_label("FlClash Meta Tunnel", 2), "FlClash Meta Tunnel");
+        assert_eq!(tab_label("vEthernet (WSL (Hyper-V firewall))", 3), "WSL");
+    }
+
+    #[test]
+    fn adapter_detail_collapses_extra_addresses_and_splits_disconnected() {
+        let up = Adapter {
+            luid: 1,
+            name: "WLAN".into(),
+            kind: "Wi-Fi",
+            status: "已连接",
+            up: true,
+            hardware: true,
+            rx_link_bps: 1_441_200_000,
+            tx_link_bps: 1_441_200_000,
+            addresses: vec![
+                "192.168.31.14:0".parse().unwrap(),
+                "[fe80::1%12]:0".parse().unwrap(),
+                "[2408:8248::1]:0".parse().unwrap(),
+                "[2408:8248::2]:0".parse().unwrap(),
+            ],
+            dns: vec![
+                "[fe80::2%12]:0".parse().unwrap(),
+                "192.168.31.1:0".parse().unwrap(),
+            ],
+            gateways: vec!["192.168.31.1:0".parse().unwrap()],
+            wifi: None,
+        };
+        let down = Adapter {
+            luid: 2,
+            name: "以太网".into(),
+            kind: "以太网",
+            status: "未连接",
+            up: false,
+            hardware: true,
+            rx_link_bps: 0,
+            tx_link_bps: 0,
+            addresses: Vec::new(),
+            dns: Vec::new(),
+            gateways: Vec::new(),
+            wifi: None,
+        };
+        let up_row = Interface { stat: None, adapter: Some(&up) };
+        let down_row = Interface { stat: None, adapter: Some(&down) };
+
+        let (primary, extra) = up_row.address_groups();
+        assert_eq!(primary.len(), 4);
+        let (visible, hidden) = up_row.visible_addresses();
+        assert_eq!(hidden, extra);
+        assert_eq!(visible.len(), 3);
+        assert!(visible[2].0.contains("网关") && visible[2].0.contains("DNS"));
+        assert_eq!(primary[1].1, "2408:8248::1");
+        assert_eq!(primary[3].1, "192.168.31.1");
+        assert_eq!(extra.len(), 3);
+        assert_eq!(
+            up_row.detail_height(true, false) - up_row.detail_height(false, false),
+            3.0 * ROW
+        );
+
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+
+        let gfx = Graphics::new().unwrap();
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let pal = palette_with_scheme(1, 0);
+        let mut hits = Vec::new();
+        gfx.paint_dc_buffered(dc, 250, up_row.detail_height(true, false).ceil() as i32, 96.0, |g, _, _| {
+            let mut view = View {
+                gfx: g,
+                family: None,
+                pal: &pal,
+                left: CARD_PAD,
+                right: 250.0 - CARD_PAD,
+                hits: &mut hits,
+            };
+            view.draw_selected_adapter(&up_row, true, false, 0.0);
+        }).unwrap();
+        unsafe { let _ = DeleteDC(dc); }
+        assert!(hits.iter().any(|h| h.action == PopupAction::OpenUrl("ms-settings:privacy-location")));
+        assert!(hits.iter().any(|h| h.action == PopupAction::ToggleAdapterAddresses));
+        assert!(!hits.iter().any(|h| h.action == PopupAction::OpenUrl("ms-settings:network-status")));
+        assert_eq!(hits.iter().filter(|h| matches!(h.action, PopupAction::Copy(_))).count(), 6);
+        assert_eq!(hits.iter().filter(|h| matches!(&h.action, PopupAction::Copy(ip) if ip == "192.168.31.1")).count(), 1);
+        let copy = up_row.copy_text();
+        assert!(copy.contains("网关: 192.168.31.1") && copy.contains("DNS: 192.168.31.1"));
+        for (i, hit) in hits.iter().enumerate() {
+            assert!(hit.rect.bottom <= up_row.detail_height(true, false));
+            assert!(hits[..i].iter().all(|other| layout::intersects(hit.rect, other.rect).is_none()));
+        }
+
+        let all = [up_row, down_row];
+        let (connected, disconnected) = split_interfaces(&all);
+        assert_eq!(connected.len(), 1);
+        assert_eq!(disconnected.len(), 1);
+
+        let mut separate = up;
+        separate.dns = vec!["192.168.31.2:0".parse().unwrap()];
+        let iface = Interface { stat: None, adapter: Some(&separate) };
+        assert_eq!(iface.visible_addresses(), iface.address_groups());
     }
 }

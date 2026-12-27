@@ -81,7 +81,7 @@ pub(super) fn body_layout(
             ("system:DISK", _) => disks::height(monitor, id),
             ("system:NET", "trend") => network::TREND_HEIGHT,
             ("system:NET", "totals") => network::TOTALS_HEIGHT,
-            ("system:NET", _) => network::height(monitor, id),
+            ("system:NET", _) => network::height(monitor, prefs, id),
             ("weather", "current") => 140.0,
             ("weather", "hourly") => {
                 let f = weather.data.as_ref().unwrap();

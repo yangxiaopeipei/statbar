@@ -21,7 +21,6 @@ pub enum AlertKind {
     GpuTemperature,
     AcpiTemperature,
     DiskFree,
-    NetworkLatency,
     AiShortQuota,
     AiLongQuota,
     AiQuotaReset,
@@ -79,7 +78,7 @@ impl RuleOverride {
 macro_rules! rules {
     ($( $kind:ident, $field:ident, $label:literal, $spec:expr, $value:expr, $duration:expr, $cooldown:expr; )+) => {
         impl AlertKind {
-            pub const ALL: [Self; 13] = [$(Self::$kind),+];
+            pub const ALL: [Self; 12] = [$(Self::$kind),+];
 
             pub fn config_key(self) -> &'static str {
                 match self { $(Self::$kind => stringify!($kind)),+ }
@@ -139,19 +138,18 @@ macro_rules! rules {
 use AlertKind::*;
 
 rules! {
-    CpuLoad, cpu_load, "CPU 高占用", spec(1.0, 100.0, "%"), 95.0, 60, 300;
-    GpuLoad, gpu_load, "GPU 高占用", spec(1.0, 100.0, "%"), 95.0, 120, 300;
-    MemoryLoad, memory_load, "内存高占用", spec(1.0, 100.0, "%"), 90.0, 60, 300;
+    CpuLoad, cpu_load, "CPU 占用过高", spec(1.0, 100.0, "%"), 95.0, 60, 300;
+    GpuLoad, gpu_load, "GPU 占用过高", spec(1.0, 100.0, "%"), 95.0, 120, 300;
+    MemoryLoad, memory_load, "内存占用过高", spec(1.0, 100.0, "%"), 90.0, 60, 300;
     GpuTemperature, gpu_temperature, "GPU 温度过高", spec(30.0, 130.0, "°C"), 85.0, 30, 300;
-    AcpiTemperature, acpi_temperature, "ACPI 热区温度过高", spec(30.0, 115.0, "°C"), 80.0, 30, 300;
-    DiskFree, disk_free, "卷剩余空间不足", spec(0.0, 1_000_000.0, "GB"), 10.0, 30, 3600;
-    NetworkLatency, network_latency, "网络延迟过高", spec(1.0, crate::monitor::network::MAX_LATENCY_MS as f64, "ms"), 200.0, 30, 300;
+    AcpiTemperature, acpi_temperature, "系统温度过高", spec(30.0, 115.0, "°C"), 80.0, 30, 300;
+    DiskFree, disk_free, "磁盘剩余空间不足", spec(0.0, 1_000_000.0, "GB"), 10.0, 30, 3600;
     AiShortQuota, ai_short_quota, "AI 短周期额度不足", spec(0.0, 99.0, "%"), 10.0, 0, 1800;
     AiLongQuota, ai_long_quota, "AI 长周期额度不足", spec(0.0, 99.0, "%"), 10.0, 0, 1800;
     AiQuotaReset, ai_quota_reset, "AI 额度恢复 / 重置", None, 0.0, 0, 300;
     AiDailyTokens, ai_daily_tokens, "AI 今日 Token 过多", spec(1.0, 1_000_000_000_000.0, "Token"), 1_000_000.0, 0, 3600;
-    AiDailyCost, ai_daily_cost, "AI 今日已计价费用过高", spec(0.01, 1_000_000.0, "USD"), 5.0, 0, 3600;
-    AiGatewayUnavailable, ai_gateway_unavailable, "Magpie 网关不可用", None, 0.0, 120, 900;
+    AiDailyCost, ai_daily_cost, "AI 今日费用过高", spec(0.01, 1_000_000.0, "USD"), 5.0, 0, 3600;
+    AiGatewayUnavailable, ai_gateway_unavailable, "Magpie 无法连接", None, 0.0, 120, 900;
 }
 
 impl AlertKind {
@@ -179,12 +177,9 @@ impl AlertPrefs {
     pub fn needs_monitor(&self) -> bool {
         AlertKind::ALL
             .into_iter()
-            .any(|k| !k.is_ai() && k != NetworkLatency && self.rule(k).enabled)
+            .any(|k| !k.is_ai() && self.rule(k).enabled)
     }
 
-    pub fn needs_network(&self) -> bool {
-        self.rule(NetworkLatency).enabled
-    }
     pub fn needs_ai(&self) -> bool {
         AlertKind::ALL
             .into_iter()
@@ -222,7 +217,6 @@ pub struct Notice {
 }
 
 const SYSTEM_GAP: Duration = Duration::from_secs(15);
-const NETWORK_GAP: Duration = Duration::from_secs(30);
 const VOLUME_GAP: Duration = Duration::from_secs(30);
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
 const AI_GAP: Duration = Duration::from_secs(90);
@@ -304,7 +298,6 @@ struct State {
 pub struct Alerts {
     states: HashMap<(AlertKind, String), State>,
     previous_rules: AlertPrefs,
-    network_target: String,
     local_day: Option<NaiveDate>,
 }
 
@@ -325,30 +318,6 @@ impl Alerts {
                 self.check_monitor(rules, snap, now, &mut notices);
             }
         }
-        if rules.needs_network() {
-            if let Some((at, ms)) = monitor
-                .network
-                .latency_sample()
-                .filter(|(at, ms)| fresh(now, *at, NETWORK_GAP) && ms.is_finite() && *ms >= 0.0)
-            {
-                let name = if prefs.ping_target.trim().is_empty() {
-                    "默认网关"
-                } else {
-                    prefs.ping_target.trim()
-                };
-                self.metric(
-                    rules,
-                    NetworkLatency,
-                    "",
-                    "system:NET",
-                    name,
-                    ms,
-                    at,
-                    NETWORK_GAP,
-                    &mut notices,
-                );
-            }
-        }
         if rules.needs_ai() {
             if let Some(at) = ai.alert_polled_at().filter(|&at| fresh(now, at, AI_GAP)) {
                 self.check_ai(rules, ai, wall.date_naive(), unix, at, &mut notices);
@@ -359,9 +328,6 @@ impl Alerts {
     }
 
     fn prepare(&mut self, prefs: &Prefs, day: NaiveDate) {
-        let target = prefs.ping_target.trim().to_ascii_lowercase();
-        let target_changed = target != self.network_target;
-        self.network_target = target;
         let changed_day = self.local_day != Some(day);
         self.local_day = Some(day);
         let recovery_threshold_changed = [AiShortQuota, AiLongQuota].into_iter().any(|kind| {
@@ -371,7 +337,6 @@ impl Alerts {
             let rule = prefs.alerts.rule(*kind);
             if !rule.enabled
                 || rule != self.previous_rules.rule(*kind)
-                || (*kind == NetworkLatency && target_changed)
                 || (*kind == AiQuotaReset && recovery_threshold_changed)
             {
                 return false;
@@ -456,7 +421,7 @@ impl Alerts {
                 key: route.into(),
                 title: kind.label().into(),
                 body: format!(
-                    "{name}：{value:.precision$} {unit}（阈值 {sign} {:.precision$} {unit}）",
+                    "{name}：{value:.precision$} {unit}（触发值 {sign} {:.precision$} {unit}）",
                     rule.threshold
                 ),
             });
@@ -490,13 +455,13 @@ impl Alerts {
             && snap.memory.is_finite()
             && (0.0..=snap.total_memory).contains(&snap.memory))
         .then(|| snap.memory / snap.total_memory * 100.0);
-        metric(MemoryLoad, "", "system:MEM", "物理内存", memory);
+        metric(MemoryLoad, "", "system:MEM", "内存", memory);
         // The field name is historical: the PDH collector returns the hottest ACPI zone, not a CPU sensor.
         metric(
             AcpiTemperature,
             "",
             "system:CPU",
-            "ACPI 最高热区",
+            "系统最高温度",
             snap.cpu_temp_c.filter(|c| (15.0..=115.0).contains(c)),
         );
         // NVML currently samples device 0 and cannot correlate it with a DXGI LUID on multi-NVIDIA systems.
@@ -530,7 +495,7 @@ impl Alerts {
                 GpuLoad,
                 "aggregate",
                 "system:GPU",
-                "GPU（未识别适配器）",
+                "GPU（未识别型号）",
                 snap.gpu.filter(valid_percent),
             );
             metric(
@@ -614,7 +579,7 @@ impl Alerts {
                 id: (AiGatewayUnavailable, String::new()),
                 key: AI_OVERVIEW_ROUTE.into(),
                 title: AiGatewayUnavailable.label().into(),
-                body: "StatBar 未能读取 Magpie 网关的额度和用量接口。".into(),
+                body: "无法获取 Magpie 的额度和用量数据。".into(),
             });
         }
     }
@@ -639,7 +604,7 @@ impl Alerts {
                     kind,
                     "",
                     AI_OVERVIEW_ROUTE,
-                    "Magpie 全局",
+                    "Magpie 总计",
                     value,
                     at,
                     AI_GAP,
@@ -728,7 +693,7 @@ impl Alerts {
                 } else {
                     &service.name
                 };
-                let name = format!("{} · {window}（同组最低）", crate::ai::mask_email(provider));
+                let name = format!("{} · {window}（最低项）", crate::ai::mask_email(provider));
                 groups
                     .entry(format!("group:{group}\0{minutes}\0{label}"))
                     .and_modify(|min| {
@@ -820,7 +785,7 @@ impl Alerts {
                 key: route.into(),
                 title: kind.label().into(),
                 body: format!(
-                    "{name}：{:.1} %（阈值 ≤ {:.1} %）",
+                    "{name}：剩余 {:.1} %（触发值 ≤ {:.1} %）",
                     point.remaining, rule.threshold
                 ),
             });
@@ -966,7 +931,7 @@ mod tests {
         assert!(AlertKind::ALL
             .iter()
             .all(|&kind| !defaults.rule(kind).enabled));
-        assert!(!defaults.needs_ai() && !defaults.needs_monitor() && !defaults.needs_network());
+        assert!(!defaults.needs_ai() && !defaults.needs_monitor());
         let prefs: AlertPrefs = serde_json::from_str(r#"{"CpuLoad":{"Enabled":true},"AiDailyTokens":{"Enabled":true,"Threshold":1.6,"DurationSecs":999999}}"#).unwrap();
         assert_eq!(prefs.rule(CpuLoad).threshold, 95.0);
         assert_eq!(prefs.rule(CpuLoad).duration_secs, 60);
@@ -975,7 +940,7 @@ mod tests {
             prefs.rule(AiDailyTokens).duration_secs,
             AlertPrefs::MAX_DURATION_SECS
         );
-        assert!(prefs.needs_monitor() && prefs.needs_ai() && !prefs.needs_network());
+        assert!(prefs.needs_monitor() && prefs.needs_ai());
         let serialized = serde_json::to_string(&prefs).unwrap();
         assert!(serialized.contains("\"CooldownSecs\""));
         let config: serde_json::Value = serde_json::from_str(&serialized).unwrap();
@@ -1085,12 +1050,12 @@ mod tests {
     }
 
     #[test]
-    fn latency_threshold_respects_probe_limit() {
+    fn temperature_threshold_respects_sensor_limit() {
         let rules: AlertPrefs =
-            serde_json::from_str(r#"{"NetworkLatency":{"Threshold":10000}}"#).unwrap();
+            serde_json::from_str(r#"{"GpuTemperature":{"Threshold":10000}}"#).unwrap();
         assert_eq!(
-            rules.rule(NetworkLatency).threshold,
-            crate::monitor::network::MAX_LATENCY_MS as f64
+            rules.rule(GpuTemperature).threshold,
+            GpuTemperature.threshold().unwrap().max
         );
     }
 

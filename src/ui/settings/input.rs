@@ -1,25 +1,28 @@
 use super::*;
+use crate::ui::button::Feedback;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE};
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Target {
     Button(SettingsAction),
     Slider(SliderId),
     Edit,
+    ServiceName,
     FontList,
 }
 
 pub(super) fn needs_edit(action: &SettingsAction) -> bool {
     matches!(action,
         SettingsAction::SearchCity | SettingsAction::SavePowerAlias(_)
-        | SettingsAction::SavePingTarget | SettingsAction::SaveAlert(..))
+        | SettingsAction::SaveService | SettingsAction::SaveAlert(..))
 }
 
 fn edit_submits(action: &SettingsAction, purpose: EditPurpose) -> bool {
     match (action, purpose) {
         (SettingsAction::SearchCity, EditPurpose::CitySearch)
         | (SettingsAction::SavePowerAlias(_), EditPurpose::PowerAlias)
-        | (SettingsAction::SavePingTarget, EditPurpose::PingTarget) => true,
+        | (SettingsAction::SaveService, EditPurpose::ServiceAddress) => true,
         (SettingsAction::SaveAlert(kind, field), EditPurpose::AlertValue(active, edited)) => {
             *kind == active && *field == edited
         }
@@ -34,59 +37,57 @@ pub(super) struct Interaction {
     pub(super) focus: Option<Target>,
     pub(super) before_slide: Option<Prefs>,
     pub(super) edit_rect: Option<D2D_RECT_F>,
+    pub(super) service_name_rect: Option<D2D_RECT_F>,
 }
 
 impl Interaction {
+    fn hover_feedback(&self, hits: &[HitRegion]) -> Option<(D2D_RECT_F, bool)> {
+        let (x, y) = self.hover?;
+        let hit = hits.iter().rev().find(|h| inside(h.rect, x, y))?;
+        let pressed = self.pressed.as_ref().is_some_and(|down| {
+            down.action == hit.action && inside(down.rect, x, y)
+        });
+        Some((hit.rect, pressed))
+    }
+
+    fn focused_button(
+        &self,
+        hits: &[HitRegion],
+        rail: &[(D2D_RECT_F, Target, Option<D2D_RECT_F>)],
+    ) -> Option<D2D_RECT_F> {
+        let target = self.focus.as_ref()?;
+        let Target::Button(action) = target else { return None };
+        // Tab keeps the first occurrence, including rail items scrolled out of view.
+        let in_rail = rail.iter().any(|(_, entry, _)| entry == target);
+        hits.iter()
+            .find(|hit| &hit.action == action && (hit.rect.left < RAIL_W) == in_rail)
+            .map(|hit| hit.rect)
+    }
+
     pub(super) fn draw(
         &mut self,
         g: &Graphics,
         pal: &Palette,
         hits: &[HitRegion],
         sliders: &[SliderHit],
-        edit: Option<D2D_RECT_F>,
+        rail: &[(D2D_RECT_F, Target, Option<D2D_RECT_F>)],
     ) {
-        self.edit_rect = edit;
-        if let Some((x, y)) = self.hover {
-            if let Some(hit) = hits.iter().rev().find(|h| inside(h.rect, x, y)) {
-                let pressed = self
-                    .pressed
-                    .as_ref()
-                    .is_some_and(|h| h.action == hit.action);
-                let radius = if hit.rect.left < RAIL_W {
-                    match &hit.action {
-                        SettingsAction::ToggleItem(_) => (hit.rect.bottom - hit.rect.top) * 0.5,
-                        SettingsAction::SelectPage(_) => 8.0,
-                        _ => 6.0,
-                    }
-                } else {
-                    6.0
-                };
-                stroke_round_w(
-                    g,
-                    hit.rect,
-                    radius,
-                    hex_with_alpha(pal.accent, if pressed { 1.0 } else { 0.65 }),
-                    if pressed { 2.0 } else { 1.0 },
-                );
-            }
+        if let Some((rect, pressed)) = self.hover_feedback(hits) {
+            let state = if pressed { Feedback::Pressed } else { Feedback::Hover };
+            button::draw_feedback(g, pal, rect, state, None);
         }
         let rect = match &self.focus {
-            Some(Target::Button(a)) => hits.iter().rev().find(|h| &h.action == a).map(|h| h.rect),
+            Some(Target::Button(_)) => self.focused_button(hits, rail),
             Some(Target::Slider(id)) => sliders
                 .iter()
                 .find(|s| &s.id == id)
                 .map(|s| expand_y(s.track_rect, 8.0)),
-            Some(Target::Edit) => edit,
+            Some(Target::Edit) => self.edit_rect,
+            Some(Target::ServiceName) => self.service_name_rect,
             Some(Target::FontList) | None => return,
         };
         if let Some(r) = rect {
-            let outline = D2D_RECT_F {
-                left: r.left - 2.0,
-                top: r.top - 2.0,
-                right: r.right + 2.0,
-                bottom: r.bottom + 2.0,
-            };
-            stroke_round_w(g, outline, 6.0, hex_color(pal.accent), 2.0);
+            button::draw_feedback(g, pal, r, Feedback::Focus, None);
         }
     }
 }
@@ -111,8 +112,26 @@ fn reveal_scroll(scroll: f32, painted: f32, max: f32, rect: D2D_RECT_F, view: D2
 }
 
 impl SettingsWindow {
+    pub fn cursor_at(&self, phys_x: i32, phys_y: i32) -> Option<PCWSTR> {
+        let scale = (self.dpi / 96.0).max(1.0);
+        let (x, y) = (phys_x as f32 / scale, phys_y as f32 / scale);
+        // Mirror on_lbutton_down, including padding around native text fields and tracks.
+        if [self.input.edit_rect, self.input.service_name_rect].into_iter().flatten().any(|r| inside(r, x, y)) {
+            return Some(IDC_IBEAM);
+        }
+        if self.sliders.iter().any(|s| inside(expand_y(s.track_rect, 8.0), x, y)) {
+            return Some(IDC_SIZEWE);
+        }
+        if inside(self.body_view_rect, x, y)
+            && self.sort_rows.iter().any(|r| r.grip.is_some_and(|grip| inside(grip, x, y)))
+        {
+            return Some(IDC_SIZENS);
+        }
+        self.hits.iter().any(|h| inside(h.rect, x, y)).then_some(IDC_HAND)
+    }
+
     pub fn edit_owns(&self, hwnd: HWND) -> bool {
-        !hwnd.0.is_null() && self.edit_hwnd == hwnd
+        !hwnd.0.is_null() && (self.edit_hwnd == hwnd || self.service_name_hwnd == hwnd)
     }
 
     pub fn font_edit_owns(&self, hwnd: HWND) -> bool {
@@ -125,8 +144,8 @@ impl SettingsWindow {
             && self.scroll_y == self.painted_body_scroll
     }
 
-    pub fn edit_focused(&mut self) {
-        self.input.focus = Some(Target::Edit);
+    pub fn edit_focused(&mut self, hwnd: HWND) {
+        self.input.focus = Some(if hwnd == self.service_name_hwnd { Target::ServiceName } else { Target::Edit });
         self.invalidate();
     }
 
@@ -140,7 +159,7 @@ impl SettingsWindow {
         self.rail_drag_key = None;
         self.rail_dragging = false;
         self.rail_insert_y = None;
-        self.card_drag = None;
+        self.row_drag = None;
         self.invalidate();
         if let (Some(sl), Some(old)) = (self.active_slider.take(), self.input.before_slide.take()) {
             match sl.id {
@@ -198,9 +217,14 @@ impl SettingsWindow {
             let index = self.font_cursor.unwrap_or_else(|| (self.font_scroll_y / FONT_ROW_H).ceil() as usize);
             self.reveal_font_choice(index);
         }
-        self.focus_edit_pending = self.input.focus == Some(Target::Edit)
-            && (self.input.edit_rect != Some(rect) || self.scroll_y != self.painted_body_scroll || self.edit_hwnd.0.is_null());
-        let hwnd = if self.input.focus == Some(Target::Edit) && !self.focus_edit_pending { self.edit_hwnd } else { self.hwnd };
+        let (hwnd, painted) = match self.input.focus {
+            Some(Target::Edit) => (self.edit_hwnd, self.input.edit_rect),
+            Some(Target::ServiceName) => (self.service_name_hwnd, self.input.service_name_rect),
+            _ => (self.hwnd, None),
+        };
+        self.focus_edit_pending = hwnd != self.hwnd
+            && (painted != Some(rect) || self.scroll_y != self.painted_body_scroll || hwnd.0.is_null());
+        let hwnd = if self.focus_edit_pending { self.hwnd } else { hwnd };
         unsafe { let _ = SetFocus(hwnd); }
     }
 
@@ -281,7 +305,7 @@ impl SettingsWindow {
         self.invalidate();
         if self.active_slider.is_some()
             || self.rail_drag_key.is_some()
-            || self.card_drag.is_some()
+            || self.row_drag.is_some()
             || self.input.pressed.is_some()
         {
             if key == VK_ESCAPE {
@@ -323,13 +347,15 @@ impl SettingsWindow {
                 return (false, Some(SettingsAction::CancelExitApp))
             }
             VK_ESCAPE if self.alert_edit.is_some() => self.end_alert_edit(),
+            VK_ESCAPE if self.service_edit.is_some() => self.cancel_service_edit(),
             VK_ESCAPE if self.font_dropdown_open => {
                 return (false, Some(SettingsAction::ToggleFontDropdown))
             }
             VK_ESCAPE => self.hide(),
             VK_TAB => {
-                if self.edit_owns(unsafe { GetFocus() }) {
-                    self.input.focus = Some(Target::Edit);
+                let focus = unsafe { GetFocus() };
+                if self.edit_owns(focus) {
+                    self.edit_focused(focus);
                 }
                 let backwards = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                 if font_navigation {
@@ -348,20 +374,24 @@ impl SettingsWindow {
             }
             VK_RETURN | VK_SPACE => {
                 if key == VK_RETURN && self.can_submit_edit(self.edit_purpose)
-                    && (self.input.focus == Some(Target::Edit) || self.edit_owns(unsafe { GetFocus() }))
+                    && (matches!(self.input.focus, Some(Target::Edit | Target::ServiceName)) || self.edit_owns(unsafe { GetFocus() }))
                 {
                     let action = self.hits.iter().find(|h| edit_submits(&h.action, self.edit_purpose));
                     return (false, action.map(|h| h.action.clone()));
                 }
                 if let Some(Target::Button(action)) = &self.input.focus {
-                    let rail = self.all_rail_focus.iter().any(|(_, target, _)| self.input.focus.as_ref() == Some(target));
-                    let visible = self.hits.iter().any(|hit| hit.action == *action && (hit.rect.left < RAIL_W) == rail);
+                    let visible = self.input.focused_button(&self.hits, &self.all_rail_focus).is_some();
                     if visible && (!needs_edit(action) || self.can_submit_edit(self.edit_purpose) && edit_submits(action, self.edit_purpose)) {
                         return (false, Some(action.clone()));
                     }
                 }
             }
             VK_UP | VK_DOWN if unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 } => {
+                if let Some(Target::Button(action)) = &self.input.focus {
+                    if let Some(step) = self.service_step(action, key == VK_DOWN) {
+                        return (false, Some(step));
+                    }
+                }
                 if let Some(Target::Button(SettingsAction::TogglePopupCard(page, card)
                     | SettingsAction::StepPopupCard(page, card, _))) = &self.input.focus
                 {
@@ -431,6 +461,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursors_follow_active_settings_controls_at_high_dpi() {
+        let mut win = SettingsWindow::new("input");
+        win.dpi = 192.0;
+        let row = |top| D2D_RECT_F { left: 300.0, right: 390.0, top, bottom: top + 30.0 };
+        win.hits.push(HitRegion { rect: row(10.0), action: SettingsAction::SetServiceInterval(30) });
+        win.input.edit_rect = Some(row(50.0));
+        win.input.service_name_rect = Some(row(90.0));
+        win.sliders.push(SliderHit {
+            value: 12, id: SliderId::UiFont, min: 10, max: 14,
+            track_rect: D2D_RECT_F { bottom: 134.0, ..row(130.0) },
+        });
+        win.body_view_rect = row(170.0);
+        win.sort_rows.push(reorder::Row {
+            item: reorder::Item::Service("google".into()), rect: row(160.0), grip: Some(row(160.0)),
+        });
+        assert!(win.cursor_at(606, 32) == Some(IDC_HAND));
+        assert!(win.cursor_at(606, 104) == Some(IDC_IBEAM));
+        assert!(win.cursor_at(606, 186) == Some(IDC_IBEAM));
+        assert!(win.cursor_at(606, 250) == Some(IDC_SIZEWE));
+        assert!(win.cursor_at(606, 330).is_none()); // clipped grip
+        assert!(win.cursor_at(606, 350) == Some(IDC_SIZENS));
+        assert!(win.cursor_at(398, 32).is_none());
+    }
+
+    #[test]
+    fn repeated_action_keeps_focus_and_press_on_the_original_control() {
+        let action = SettingsAction::SelectPage(Some("system:CPU".into()));
+        let nav = D2D_RECT_F { left: 10.0, right: 190.0, top: 60.0, bottom: 94.0 };
+        let preview = D2D_RECT_F { left: 300.0, right: 380.0, ..nav };
+        let hits = [nav, preview].map(|rect| HitRegion { rect, action: action.clone() });
+        let rail = [(nav, Target::Button(action.clone()), None)];
+        let mut input = Interaction {
+            focus: Some(Target::Button(action)),
+            pressed: Some(hits[1].clone()),
+            hover: Some((350.0, 70.0)),
+            ..Default::default()
+        };
+        assert_eq!(input.focused_button(&hits, &rail), Some(nav));
+        assert_eq!(input.focused_button(&hits[1..], &rail), None);
+        assert_eq!(input.hover_feedback(&hits), Some((preview, true)));
+        input.hover = Some((50.0, 70.0));
+        assert_eq!(input.hover_feedback(&hits), Some((nav, false)));
+    }
+
+    #[test]
     fn button_requires_release_over_same_action() {
         let mut settings = SettingsWindow::new("input");
         let mut prefs = Prefs::default();
@@ -459,20 +534,22 @@ mod tests {
     fn enter_for_visible_editor_does_not_submit_after_scroll() {
         let mut win = SettingsWindow::new("edit");
         let mut prefs = Prefs::default();
-        win.edit_purpose = EditPurpose::PingTarget;
+        win.edit_purpose = EditPurpose::ServiceAddress;
         win.input.focus = Some(Target::Edit);
         let rect = D2D_RECT_F { left: 300.0, top: 72.0, right: 540.0, bottom: 104.0 };
         win.input.edit_rect = Some(rect);
-        win.hits.push(HitRegion { rect, action: SettingsAction::SavePingTarget });
-        assert_eq!(win.key_down(VK_RETURN, &mut prefs, &[]).1, Some(SettingsAction::SavePingTarget));
+        win.hits.push(HitRegion { rect, action: SettingsAction::SaveService });
+        assert_eq!(win.key_down(VK_RETURN, &mut prefs, &[]).1, Some(SettingsAction::SaveService));
         win.input.edit_rect = None;
         assert!(win.key_down(VK_RETURN, &mut prefs, &[]).1.is_none());
     }
 
     #[test]
     fn enter_submits_only_the_current_edit() {
-        assert!(edit_submits(&SettingsAction::SavePingTarget, EditPurpose::PingTarget));
-        assert!(!edit_submits(&SettingsAction::SavePingTarget, EditPurpose::CitySearch));
+        assert!(edit_submits(&SettingsAction::SearchCity, EditPurpose::CitySearch));
+        assert!(!edit_submits(&SettingsAction::SaveService, EditPurpose::CitySearch));
+        assert!(edit_submits(&SettingsAction::SaveService, EditPurpose::ServiceAddress));
+        assert!(!edit_submits(&SettingsAction::SearchCity, EditPurpose::ServiceAddress));
         let purpose = EditPurpose::AlertValue(AlertKind::CpuLoad, AlertField::Threshold);
         assert!(edit_submits(&SettingsAction::SaveAlert(AlertKind::CpuLoad, AlertField::Threshold), purpose));
         assert!(!edit_submits(&SettingsAction::SaveAlert(AlertKind::GpuLoad, AlertField::Threshold), purpose));
@@ -598,21 +675,71 @@ mod tests {
             win.select_page(Some("system:NET".into()), &prefs);
             win.scroll_y = 400.0;
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-            assert!(!win.hits.iter().any(|hit| hit.action == SettingsAction::SavePingTarget));
-            win.input.focus = Some(Target::Button(SettingsAction::SavePingTarget));
-            win.tab(true); // Shift+Tab from Save reaches the EDIT, even when scrolled away.
-            assert!(win.input.focus == Some(Target::Edit));
+            assert_eq!(win.edit_purpose, EditPurpose::None);
+            assert!(!win.all_body_focus.iter().any(|(_, target)| *target == Target::Edit));
+            // Shift+Tab from the interval selector reveals the Add action above the viewport.
+            win.input.focus = Some(Target::Button(SettingsAction::SetServiceInterval(0)));
+            win.tab(true);
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-            assert_eq!(win.edit_purpose, EditPurpose::PingTarget);
-            assert!(win.hits.iter().any(|hit| hit.action == SettingsAction::SavePingTarget));
             let type_draft = |win: &mut SettingsWindow, text: &str| {
                 let text = to_wide(text);
                 unsafe { SetWindowTextW(win.edit_hwnd, PCWSTR(text.as_ptr())).unwrap(); }
                 win.on_edit_changed(); // The test WndProc does not dispatch EN_CHANGE.
             };
-            type_draft(&mut win, "router.example");
+            assert_eq!(win.key_down(VK_RETURN, &mut prefs, &items).1, Some(SettingsAction::EditService(None)));
+            for interval in crate::config::SERVICE_INTERVALS {
+                win.tab(false);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                assert_eq!(win.key_down(VK_SPACE, &mut prefs, &items).1, Some(SettingsAction::SetServiceInterval(interval)));
+            }
+            for service in &crate::monitor::network::SERVICES {
+                win.tab(false);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                let action = SettingsAction::ToggleService(service.id);
+                assert_eq!(win.key_down(VK_SPACE, &mut prefs, &items).1, Some(action));
+            }
+            win.begin_service_edit(None, &prefs);
+            for _ in 0..2 {
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            }
+            assert_eq!(win.edit_purpose, EditPurpose::ServiceAddress);
+            assert!(!win.service_name_hwnd.0.is_null());
+            assert!(win.edit_owns(win.service_name_hwnd));
+            assert!(win.input.edit_rect.unwrap().right < win.input.service_name_rect.unwrap().left);
+            assert!(win.hits.iter().any(|hit| hit.action == SettingsAction::SaveService));
+            type_draft(&mut win, "not a hostname");
+            win.tab(false);
+            assert!(win.input.focus == Some(Target::ServiceName));
+            unsafe { SetWindowTextW(win.service_name_hwnd, PCWSTR(to_wide("家里 NAS").as_ptr())).unwrap(); }
+            win.on_edit_changed();
+            assert_eq!(win.service_edit.as_ref().unwrap().name, "家里 NAS");
+            assert_eq!(win.read_edit_text(), "not a hostname");
+            assert_eq!(win.key_down(VK_RETURN, &mut prefs, &items).1, Some(SettingsAction::SaveService));
+            assert!(!win.save_service(&mut prefs));
+            assert!(win.service_edit.as_ref().unwrap().error.is_some());
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            assert_eq!(SettingsWindow::control_text(win.service_name_hwnd), "家里 NAS");
             win.on_mouse_wheel(win.client_w, win.client_h / 2, -120);
             assert!(win.key_down(VK_RETURN, &mut prefs, &items).1.is_none());
+            win.scroll_y = 0.0;
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.reveal_edit_pending = true;
+            for _ in 0..2 {
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            }
+            assert_eq!(SettingsWindow::control_text(win.service_name_hwnd), "家里 NAS");
+            assert_eq!(win.read_edit_text(), "not a hostname");
+            type_draft(&mut win, "nas.example");
+            unsafe { SetWindowTextW(win.service_name_hwnd, PCWSTR(to_wide(&"甲".repeat(65)).as_ptr())).unwrap(); }
+            win.on_edit_changed();
+            assert!(!win.save_service(&mut prefs));
+            assert!(win.input.focus == Some(Target::ServiceName));
+            win.tab(true);
+            assert!(win.input.focus == Some(Target::Edit));
+            win.key_down(VK_ESCAPE, &mut prefs, &items);
+            assert!(win.service_edit.is_none());
+            assert!(win.input.service_name_rect.is_none());
+            assert!(prefs.custom_services.is_empty());
             win.select_page(Some(ALERTS_KEY.into()), &prefs);
             win.select_alert_group(true);
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
@@ -661,8 +788,8 @@ mod tests {
             assert_eq!(win.alert_edit.as_ref().unwrap().error, error);
             win.select_page(Some("system:NET".into()), &prefs);
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-            assert_eq!(win.edit_purpose, EditPurpose::PingTarget);
-            assert_eq!(win.read_edit_text(), "router.example");
+            assert_eq!(win.edit_purpose, EditPurpose::None);
+            assert!(win.input.edit_rect.is_none());
 
             win.select_page(Some(DEVICES_KEY.into()), &prefs);
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);

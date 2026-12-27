@@ -49,6 +49,38 @@ pub fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
+fn service_label(url: &str) -> &str {
+    let label = url.strip_prefix("https://").unwrap_or(url);
+    let address = label.strip_prefix("http://").unwrap_or(label);
+    if matches!(address.split_once('/'), Some((_, ""))) { label.trim_end_matches('/') } else { label }
+}
+
+// Keep both ends so different paths on the same host remain distinguishable.
+fn compact_address(label: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    if fits(label) {
+        return None;
+    }
+    let scheme = if label.starts_with("http://") { "http://" } else { "" };
+    let address = &label[scheme.len()..];
+    let cuts: Vec<_> = address.char_indices().map(|(i, _)| i).chain([address.len()]).collect();
+    let mut low = 0;
+    let mut high = cuts.len() - 1;
+    let mut best = None;
+    while low + 1 < high {
+        let n = (low + high) / 2;
+        let head = &address[..cuts[n.div_ceil(2)]];
+        let tail = &address[cuts[cuts.len() - 1 - n / 2]..];
+        let candidate = format!("{scheme}{head}…{tail}");
+        if fits(&candidate) {
+            low = n;
+            best = Some(candidate);
+        } else {
+            high = n;
+        }
+    }
+    best
+}
+
 pub struct Graphics {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,

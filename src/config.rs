@@ -1,5 +1,7 @@
 mod cards;
+mod custom_services;
 pub use cards::popup_cards;
+pub use custom_services::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -13,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::alerts::{AlertKind, AlertPrefs};
-use crate::monitor::network::valid_target;
+use crate::monitor::network::{valid_target, SERVICES};
 
 pub const MONITOR_KEYS: [&str; 5] = [
     "system:CPU",
@@ -24,6 +26,9 @@ pub const MONITOR_KEYS: [&str; 5] = [
 ];
 
 pub const MONITOR_TABS: [&str; 5] = ["CPU", "内存", "GPU", "磁盘", "网络"];
+
+/// Zero keeps service checks on open and manual refresh only.
+pub const SERVICE_INTERVALS: [u32; 5] = [0, 10, 30, 60, 300];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryPeriod {
@@ -358,12 +363,12 @@ impl Recovery {
     fn backup_original(&mut self, dest: &Path) -> io::Result<fs::File> {
         let original = self.original.as_deref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::PermissionDenied, format!(
-                "无法安全备份此前未能读取的配置 {}；未覆盖。请修复权限或移走该文件后重新启动。",
+                "无法备份此前读取失败的配置文件 {}，未覆盖原文件。请检查权限或移走该文件后重启。",
                 dest.display(),
             ))
         })?;
         let unavailable = |error: io::Error| io::Error::new(error.kind(), format!(
-            "无法确认配置 {} 是否仍为原件；未覆盖：{error}", dest.display(),
+            "无法确认配置文件 {} 是否被改动，未覆盖原文件：{error}", dest.display(),
         ));
         let mut file = fs::OpenOptions::new()
             .read(true)
@@ -376,7 +381,7 @@ impl Recovery {
             .map_err(unavailable)?;
         if current != original {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                "配置 {} 已被外部修改；未覆盖。请重新启动以加载当前配置。", dest.display(),
+                "配置文件 {} 已被其他程序修改，未覆盖原文件。请重启以加载最新配置。", dest.display(),
             )));
         }
         let already_backed_up = self.backup.as_ref().is_some_and(|path| {
@@ -384,7 +389,7 @@ impl Recovery {
         });
         if !already_backed_up {
             let backup = write_backup(dest, original).map_err(|error| io::Error::new(error.kind(), format!(
-                "无法备份配置 {}；未覆盖：{error}", dest.display(),
+                "无法备份配置文件 {}，未覆盖原文件：{error}", dest.display(),
             )))?;
             self.backup = Some(backup);
         }
@@ -442,27 +447,50 @@ impl InvalidFields {
 
 fn decode_settings(bytes: &[u8]) -> Result<(Prefs, InvalidFields), String> {
     let mut value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    let root = value.as_object_mut().ok_or("配置顶层必须是 JSON 对象")?;
+    let root = value.as_object_mut().ok_or("配置文件格式不正确")?;
     let mut invalid = InvalidFields::default();
-    let bad_ping = root.get("PingTarget").is_some_and(|value| {
-        !value.as_str().is_some_and(valid_target)
-    });
-    if bad_ping {
-        root.remove("PingTarget");
-        invalid.record("PingTarget".into());
+    if root.get("ServiceIntervalSecs").is_some_and(|value| {
+        value.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .is_none_or(|secs| !SERVICE_INTERVALS.contains(&secs))
+    }) {
+        root.remove("ServiceIntervalSecs");
+        invalid.record("ServiceIntervalSecs".into());
     }
-    repair_alerts(root, &mut invalid, bad_ping);
+    for field in ["NetworkServices", "ServiceOrder"] {
+        let Some(value) = root.get_mut(field) else { continue };
+        if let Some(ids) = value.as_array_mut() {
+            let count = ids.len();
+            ids.retain(Value::is_string);
+            if ids.len() != count {
+                invalid.record(field.into());
+            }
+        } else {
+            root.remove(field);
+            invalid.record(field.into());
+        }
+    }
+    let malformed_services = custom_services::repair_entries(root);
+    if malformed_services {
+        invalid.record("CustomServices".into());
+    }
+    repair_alerts(root, &mut invalid);
     cards::repair_layouts(root, &mut invalid);
     // Keep the regular deserializer on the clean path, including its duplicate-field checks.
-    let prefs = if invalid.count == 0 {
+    let mut prefs: Prefs = if invalid.count == 0 {
         serde_json::from_slice(bytes)
     } else {
         serde_json::from_value(value)
-    };
-    prefs.map(|prefs| (prefs, invalid)).map_err(|e| e.to_string())
+    }.map_err(|e| e.to_string())?;
+    // Preset IDs can retire between versions. Drop them without a repair warning.
+    prefs.network_services.retain(|id| SERVICES.iter().any(|s| s.id == id.as_str()));
+    if prefs.normalize_custom_services() && !malformed_services {
+        invalid.record("CustomServices".into());
+    }
+    Ok((prefs, invalid))
 }
 
-fn repair_alerts(root: &mut Map<String, Value>, invalid: &mut InvalidFields, bad_ping: bool) {
+fn repair_alerts(root: &mut Map<String, Value>, invalid: &mut InvalidFields) {
     let Some(alerts) = root.get_mut("Alerts") else {
         return;
     };
@@ -479,7 +507,7 @@ fn repair_alerts(root: &mut Map<String, Value>, invalid: &mut InvalidFields, bad
             invalid.record(format!("Alerts.{name}"));
             return false;
         };
-        let mut bad_parameter = kind == AlertKind::NetworkLatency && bad_ping;
+        let mut bad_parameter = false;
         rule.retain(|field, value| {
             let valid = value.is_null() || match field.as_str() {
                 "Enabled" => value.is_boolean(),
@@ -531,7 +559,11 @@ pub struct Prefs {
     pub dark_gauge_track: bool,
     pub network_mode: i32,
     pub network_all_interfaces: bool,
-    pub ping_target: String,
+    pub service_interval_secs: u32,
+    pub network_services: Vec<String>,
+    pub custom_services: Vec<CustomService>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    service_order: Vec<String>,
     pub alerts: AlertPrefs,
     popup_layouts: HashMap<String, cards::PopupLayout>,
     pub taskbar_target: i32,
@@ -589,7 +621,10 @@ impl Default for Prefs {
             dark_gauge_track: true,
             network_mode: 0,
             network_all_interfaces: false,
-            ping_target: String::new(),
+            service_interval_secs: 0,
+            network_services: Vec::new(),
+            custom_services: Vec::new(),
+            service_order: Vec::new(),
             alerts: Default::default(),
             popup_layouts: HashMap::new(),
             taskbar_target: 0,
@@ -602,7 +637,7 @@ impl Default for Prefs {
             gauges: GaugeDefaults::default(),
             hidden_ai: Vec::new(),
             spacing: 1,
-            battery_style: 2,
+            battery_style: Self::DEFAULT_BATTERY_STYLE,
             gap: None,
             font_size: 12,
             ui_font_size: 12,
@@ -680,20 +715,20 @@ impl Prefs {
         let path = dir.join("settings.json");
         let (mut prefs, issue) = match fs::read(&path) {
             Ok(bytes) => {
-                let backup_note = format!("首次保存前会在同目录备份原文件（settings.json.bak 或带编号的同名备份）；备份失败则不覆盖。\n{}", path.display());
+                let backup_note = format!("首次保存前会在同目录备份原文件（settings.json.bak）；若备份失败则不会覆盖。\n{}", path.display());
                 match decode_settings(&bytes) {
                     Ok((prefs, invalid)) if invalid.count == 0 => (prefs, None),
                     Ok((prefs, invalid)) => {
                         let paused = if invalid.paused_alert {
-                            "受影响的已启用告警已暂停，请检查数值后重新启用。"
+                            "受影响的提醒已暂停，请检查数值后重新开启。"
                         } else {
                             ""
                         };
-                        let warning = format!("部分配置无效，已使用默认值或忽略无效项：{}。{paused}\n{backup_note}", invalid.summary());
+                        let warning = format!("部分配置项无效，已恢复默认值或忽略：{}。{paused}\n{backup_note}", invalid.summary());
                         (prefs, Some((warning, Some(bytes))))
                     }
                     Err(error) => {
-                        let warning = format!("配置无法解析，本次使用默认值：{error}。\n{backup_note}");
+                        let warning = format!("配置文件格式有误，本次已使用默认设置：{error}。\n{backup_note}");
                         (Self::default(), Some((warning, Some(bytes))))
                     }
                 }
@@ -701,7 +736,7 @@ impl Prefs {
             Err(error) if error.kind() == io::ErrorKind::NotFound
                 && fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => (Self::default(), None),
             Err(error) => {
-                let warning = format!("无法读取配置 {}：{error}。本次使用默认值并禁止覆盖原文件；请检查权限或文件状态后重新启动。", path.display());
+                let warning = format!("无法读取配置文件 {}：{error}。本次已使用默认设置且不会覆盖原文件，请检查文件或权限后重启。", path.display());
                 (Self::default(), Some((warning, None)))
             }
         };
@@ -737,7 +772,7 @@ impl Prefs {
         fs::create_dir_all(dir)?;
         let dest = dir.join("settings.json");
         let mut recovery = self.load_issue.as_ref().map(|issue| {
-            issue.recovery.lock().map_err(|_| io::Error::other("配置恢复状态不可用；未覆盖原文件。"))
+            issue.recovery.lock().map_err(|_| io::Error::other("配置状态异常，未覆盖原文件。"))
         }).transpose()?;
         let pending = recovery.as_deref_mut().and_then(Option::as_mut).filter(|pending| {
             pending.path == dest || pending.canonical_dir.as_ref().is_some_and(|loaded_dir| {
@@ -799,9 +834,11 @@ impl Prefs {
 
     pub fn normalize(&mut self) {
         self.alerts.normalize();
-        if !valid_target(&self.ping_target) {
-            self.ping_target.clear();
+        if !SERVICE_INTERVALS.contains(&self.service_interval_secs) {
+            self.service_interval_secs = 0;
         }
+        self.network_services.sort_unstable();
+        self.network_services.dedup();
         let mut seen = Vec::new();
         for key in self.item_order.drain(..) {
             if !key.is_empty() && !seen.contains(&key) {
@@ -1037,6 +1074,16 @@ impl Prefs {
         true
     }
 
+    pub fn service_enabled(&self, id: &str) -> bool {
+        self.network_services.iter().any(|enabled| enabled == id)
+    }
+
+    pub fn toggle_service(&mut self, id: &str) {
+        if SERVICES.iter().any(|service| service.id == id) {
+            toggle_vec(&mut self.network_services, id);
+        }
+    }
+
     pub fn shown(&self, key: &str) -> bool {
         if let Some(idx) = MONITOR_KEYS.iter().position(|&k| k == key) {
             return self.metrics.iter().any(|m| m == MONITOR_TABS[idx]);
@@ -1238,12 +1285,21 @@ impl Prefs {
         });
     }
 
+    const DEFAULT_BATTERY_STYLE: i32 = 2;
+
+    pub fn can_reset_all_styles(&self) -> bool {
+        self.all_style.is_some()
+            || self.gauges != GaugeDefaults::default()
+            || self.battery_style != Self::DEFAULT_BATTERY_STYLE
+            || self.styles.keys().chain(self.right_gaps.keys()).any(|key| !Self::is_readout(key))
+    }
+
     pub fn reset_all_styles(&mut self) {
         self.styles.retain(|key, _| Self::is_readout(key));
         self.right_gaps.retain(|key, _| Self::is_readout(key));
         self.all_style = None;
         self.gauges = GaugeDefaults::default();
-        self.battery_style = Self::default().battery_style;
+        self.battery_style = Self::DEFAULT_BATTERY_STYLE;
     }
 
     /// Count distinct, currently known ordinary instruments with a changed effective
@@ -1275,24 +1331,30 @@ impl Prefs {
         style
     }
 
+    pub fn can_revert_item(&self, key: &str) -> bool {
+        if self.styles.contains_key(key) || self.right_gaps.contains_key(key) {
+            return true;
+        }
+        if key != "system:NET" { return false; }
+        let defaults = Self::default();
+        self.network_arrow_weight != defaults.network_arrow_weight
+            || self.network_arrow_color_mode != defaults.network_arrow_color_mode
+            || self.network_up_palette != defaults.network_up_palette
+            || self.network_down_palette != defaults.network_down_palette
+    }
+
     pub fn revert_item(&mut self, key: &str) -> bool {
-        let style = self.styles.remove(key).is_some();
-        let gap = self.right_gaps.remove(key).is_some();
-        let net_arrows = if key == "system:NET" {
+        if !self.can_revert_item(key) { return false; }
+        self.styles.remove(key);
+        self.right_gaps.remove(key);
+        if key == "system:NET" {
             let defaults = Self::default();
-            let changed = self.network_arrow_weight != defaults.network_arrow_weight
-                || self.network_arrow_color_mode != defaults.network_arrow_color_mode
-                || self.network_up_palette != defaults.network_up_palette
-                || self.network_down_palette != defaults.network_down_palette;
             self.network_arrow_weight = defaults.network_arrow_weight;
             self.network_arrow_color_mode = defaults.network_arrow_color_mode;
             self.network_up_palette = defaults.network_up_palette;
             self.network_down_palette = defaults.network_down_palette;
-            changed
-        } else {
-            false
-        };
-        style || gap || net_arrows
+        }
+        true
     }
 }
 
@@ -1364,6 +1426,188 @@ fn toggle_vec(list: &mut Vec<String>, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_interval_defaults_off_and_round_trips_independently() {
+        let (mut prefs, invalid) = decode_settings(
+            br#"{"Interval":5,"NetworkAllInterfaces":true,"NetworkServices":["github"]}"#,
+        ).unwrap();
+        assert_eq!(invalid.count, 0);
+        assert_eq!(prefs.service_interval_secs, 0);
+        let dir = TestDir::new();
+        for secs in SERVICE_INTERVALS {
+            prefs.service_interval_secs = secs;
+            prefs.save_to(&dir.0).unwrap();
+            let saved = Prefs::load_from(&dir.0);
+            assert!(saved.load_warning().is_none());
+            assert_eq!(saved.service_interval_secs, secs);
+            assert_eq!(saved.interval, 5);
+            assert!(saved.network_all_interfaces);
+            assert!(saved.service_enabled("github"));
+        }
+    }
+
+    #[test]
+    fn invalid_service_interval_only_disables_periodic_service_checks() {
+        let bad_values = serde_json::json!([null, true, -1, 1, 10.5, 4_294_967_306_u64, "30"]);
+        for value in bad_values.as_array().unwrap() {
+            let raw = serde_json::json!({
+                "ServiceIntervalSecs": value, "Interval": 1, "NetworkAllInterfaces": true,
+                "NetworkServices": ["github"], "Alerts": {"CpuLoad": {"Enabled": true}}
+            });
+            let (prefs, invalid) = decode_settings(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(invalid.summary(), "ServiceIntervalSecs");
+            assert!(!invalid.paused_alert);
+            assert_eq!(prefs.service_interval_secs, 0);
+            assert_eq!(prefs.interval, 1);
+            assert!(prefs.network_all_interfaces);
+            assert!(prefs.service_enabled("github"));
+            assert!(prefs.alerts.rule(AlertKind::CpuLoad).enabled);
+        }
+        let mut prefs = Prefs { service_interval_secs: 7, ..Prefs::default() };
+        prefs.normalize();
+        assert_eq!(prefs.service_interval_secs, 0);
+    }
+
+    #[test]
+    fn service_checks_are_opt_in_and_independent_of_the_interval() {
+        let mut prefs: Prefs = serde_json::from_str(r#"{"ServiceIntervalSecs":30}"#).unwrap();
+        assert!(prefs.network_services.is_empty());
+        prefs.toggle_service("google");
+        prefs.toggle_service("github");
+        prefs.toggle_service("google");
+        prefs.toggle_service("other.example");
+        assert_eq!(prefs.network_services, ["github"]);
+        let (loaded, invalid) = decode_settings(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(invalid.count, 0);
+        assert_eq!(loaded.service_interval_secs, 30);
+        assert!(loaded.service_enabled("github"));
+    }
+
+    #[test]
+    fn each_preset_can_be_enabled_and_disabled_independently() {
+        let mut prefs = Prefs::default();
+        for service in SERVICES {
+            assert!(!prefs.service_enabled(service.id));
+            prefs.toggle_service(service.id);
+        }
+        let (mut loaded, invalid) = decode_settings(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(invalid.count, 0);
+        for service in SERVICES {
+            assert!(loaded.service_enabled(service.id));
+            loaded.toggle_service(service.id);
+        }
+        assert!(loaded.network_services.is_empty());
+    }
+
+    #[test]
+    fn retired_presets_are_ignored_without_warning_or_reordering_other_services() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.json");
+        let raw = br#"{
+            "NetworkServices":["retired","github"],
+            "ServiceOrder":["jd","retired","https://one.test/","github"],
+            "CustomServices":[{"Url":"https://one.test/","Enabled":true}],
+            "ServiceIntervalSecs":30
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let prefs = Prefs::load_from(&dir.0);
+        assert!(prefs.load_warning().is_none());
+        assert_eq!(prefs.network_services, ["github"]);
+        assert_eq!(prefs.service_order, ["jd", "https://one.test/", "github"]);
+        assert_eq!(prefs.service_interval_secs, 30);
+        let enabled: Vec<_> = prefs.ordered_services().into_iter()
+            .filter(|s| s.enabled(&prefs)).map(|s| s.key()).collect();
+        assert_eq!(enabled, ["https://one.test/", "github"]);
+        assert_eq!(fs::read(path).unwrap(), raw);
+    }
+
+    #[test]
+    fn malformed_service_entries_do_not_discard_other_settings() {
+        let raw = br#"{"NetworkServices":["github","unknown",7,"github"],"ServiceIntervalSecs":30}"#;
+        let (mut loaded, invalid) = decode_settings(raw).unwrap();
+        loaded.normalize();
+        assert_eq!(invalid.summary(), "NetworkServices");
+        assert_eq!(loaded.network_services, ["github"]);
+        assert_eq!(loaded.service_interval_secs, 30);
+        let (loaded, invalid) = decode_settings(br#"{"NetworkServices":false,"Interval":1}"#).unwrap();
+        assert_eq!(invalid.count, 1);
+        assert!(loaded.network_services.is_empty());
+        assert_eq!(loaded.interval, 1);
+    }
+
+    #[test]
+    fn service_names_round_trip_without_changing_legacy_or_duplicate_labels() {
+        let settings = r#"{"CustomServices":[
+            {"Url":"https://legacy.test/","Enabled":false},
+            {"Url":"https://home.test/","Name":"  家用网络  ","Enabled":true},
+            {"Url":"https://other.test/","Name":"家用网络","Enabled":false}
+        ]}"#;
+        let (prefs, invalid) = decode_settings(settings.as_bytes()).unwrap();
+        assert_eq!(invalid.count, 0);
+        assert_eq!(prefs.custom_services.len(), 3);
+        assert!(prefs.custom_services[0].name.is_empty());
+        assert_eq!(prefs.custom_services[1].name, "家用网络");
+        assert_eq!(prefs.custom_services[2].name, "家用网络");
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert!(saved["CustomServices"][0].get("Name").is_none());
+        assert_eq!(saved["CustomServices"][1]["Name"], "家用网络");
+        let (loaded, invalid) = decode_settings(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(invalid.count, 0);
+        assert_eq!(loaded.custom_services, prefs.custom_services);
+    }
+
+    #[test]
+    fn malformed_service_names_only_clear_the_label() {
+        for name in [serde_json::json!(42), serde_json::json!("bad\nname"), serde_json::json!("x".repeat(65))] {
+            let settings = serde_json::json!({"CustomServices":[
+                {"Url":"https://example.test/","Name":name,"Enabled":true},
+                {"Url":"https://other.test/","Name":"保留","Enabled":false}
+            ]});
+            let (prefs, invalid) = decode_settings(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(invalid.summary(), "CustomServices");
+            assert_eq!(prefs.custom_services, [
+                CustomService { url: "https://example.test/".into(), name: String::new(), enabled: true },
+                CustomService { url: "https://other.test/".into(), name: "保留".into(), enabled: false },
+            ]);
+        }
+    }
+
+    #[test]
+    fn custom_services_survive_save_and_repair_without_affecting_diagnostics() {
+        let dir = TestDir::new();
+        let old = br#"{
+            "ServiceIntervalSecs":30,"NetworkServices":["github"],
+            "Alerts":{"CpuLoad":{"Enabled":true,"Threshold":85}},
+            "CustomServices":[
+                {"Url":"ExAmple.test:443","Enabled":false},
+                {"Url":"https://example.test/","Enabled":true},
+                {"Url":"github.com","Enabled":true},
+                {"Url":"http://127.0.0.1:8000/Health","Enabled":true},
+                {"Url":"bad host","Enabled":true},
+                {"Url":"disabled.test"}, {"Url":"test","Enabled":"false"}, 42
+            ]
+        }"#;
+        fs::write(dir.0.join("settings.json"), old).unwrap();
+        let prefs = Prefs::load_from(&dir.0);
+        assert!(prefs.load_warning().unwrap().contains("CustomServices"));
+        assert_eq!(prefs.service_interval_secs, 30);
+        assert_eq!(prefs.network_services, ["github"]);
+        assert!(prefs.alerts.rule(AlertKind::CpuLoad).enabled);
+        assert_eq!(prefs.custom_services, [
+            CustomService { url: "https://example.test/".into(), name: String::new(), enabled: false },
+            CustomService { url: "http://127.0.0.1:8000/Health".into(), name: String::new(), enabled: true },
+        ]);
+        prefs.save_to(&dir.0).unwrap();
+        assert_eq!(fs::read(dir.0.join("settings.json.bak")).unwrap(), old);
+        let loaded = Prefs::load_from(&dir.0);
+        assert!(loaded.load_warning().is_none());
+        assert_eq!(loaded.custom_services, prefs.custom_services);
+        let (prefs, invalid) = decode_settings(br#"{"CustomServices":false,"Interval":1}"#).unwrap();
+        assert_eq!(invalid.count, 1);
+        assert_eq!(prefs.interval, 1);
+        assert!(prefs.custom_services.is_empty());
+    }
 
     #[test]
     fn ignores_legacy_disabled_and_order_fields() {
@@ -1639,7 +1883,7 @@ mod tests {
                 "MemoryLoad":{"Enabled":true,"Threshold":"80","DurationSecs":12},
                 "GpuLoad":{"Enabled":"true","Threshold":72},
                 "DiskFree":false,
-                "NetworkLatency":{"Enabled":true,"Threshold":500,"DurationSecs":15}
+                "AiGatewayUnavailable":{"Enabled":true,"DurationSecs":15}
             }
         }"#;
         fs::write(&path, original).unwrap();
@@ -1659,7 +1903,8 @@ mod tests {
         assert!(!prefs.alerts.rule(GpuLoad).enabled);
         assert_eq!(prefs.alerts.rule(GpuLoad).threshold, 72.0);
         assert!(!prefs.alerts.rule(DiskFree).enabled);
-        assert!(prefs.alerts.rule(NetworkLatency).enabled);
+        assert!(prefs.alerts.rule(AiGatewayUnavailable).enabled);
+        assert_eq!(prefs.alerts.rule(AiGatewayUnavailable).duration_secs, 15);
         assert!(!prefs.alerts.needs_monitor());
         assert_eq!(fs::read(&path).unwrap(), original);
 
@@ -1678,25 +1923,36 @@ mod tests {
     }
 
     #[test]
-    fn invalid_ping_target_and_legacy_latency_threshold_cannot_trigger_an_alert() {
-        use crate::alerts::AlertKind::NetworkLatency;
-        for (raw, field) in [
-            (br#"{"PingTarget":7,"Alerts":{"NetworkLatency":{"Enabled":true,"Threshold":500}}}"#.as_slice(), "PingTarget"),
-            (br#"{"PingTarget":"bad host", "Alerts":{"NetworkLatency":{"Enabled":true,"Threshold":500}}}"#, "PingTarget"),
-            (br#"{"PingTarget":"example.com","Alerts":{"NetworkLatency":{"Enabled":true,"Threshold":1500}}}"#, "Threshold"),
+    fn retired_ping_settings_are_ignored_without_enabling_services() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.json");
+        for raw in [
+            r#"{"PingTarget":"www.google.com","Alerts":{"NetworkLatency":{"Enabled":true,"Threshold":500}}}"#,
+            r#"{"PingTarget":"bad host","Alerts":{"NetworkLatency":{"Enabled":true,"Threshold":1500}}}"#,
+            r#"{"PingTarget":7,"Alerts":{"NetworkLatency":false}}"#,
         ] {
-            let (prefs, invalid) = decode_settings(raw).unwrap();
-            assert!(invalid.paused_alert);
-            assert!(invalid.summary().contains(field));
-            assert!(!prefs.alerts.rule(NetworkLatency).enabled);
-            if field == "PingTarget" {
-                assert!(prefs.ping_target.is_empty());
-                assert_eq!(prefs.alerts.rule(NetworkLatency).threshold, 500.0);
-            } else {
-                assert_eq!(prefs.ping_target, "example.com");
-                assert_eq!(prefs.alerts.rule(NetworkLatency).threshold, 200.0);
-            }
+            fs::write(&path, raw).unwrap();
+            let prefs = Prefs::load_from(&dir.0);
+            assert!(prefs.load_warning().is_none());
+            assert_eq!(prefs.alerts, AlertPrefs::default());
+            assert!(prefs.network_services.is_empty() && prefs.custom_services.is_empty());
+            assert_eq!(prefs.service_interval_secs, 0);
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            let saved = serde_json::to_value(&prefs).unwrap();
+            assert!(saved.get("PingTarget").is_none());
+            assert!(saved["Alerts"].get("NetworkLatency").is_none());
         }
+    }
+
+    #[test]
+    fn out_of_range_threshold_cannot_trigger_an_alert() {
+        let raw = br#"{"Alerts":{"GpuTemperature":{"Enabled":true,"Threshold":1500}}}"#;
+        let (prefs, invalid) = decode_settings(raw).unwrap();
+        assert!(invalid.paused_alert);
+        assert_eq!(invalid.summary(), "Alerts.GpuTemperature.Threshold");
+        let rule = prefs.alerts.rule(AlertKind::GpuTemperature);
+        assert!(!rule.enabled);
+        assert_eq!(rule.threshold, AlertPrefs::default().rule(AlertKind::GpuTemperature).threshold);
     }
 
     #[test]
@@ -1710,7 +1966,7 @@ mod tests {
         fs::write(&path, original).unwrap();
         fs::write(&backup, b"old backup").unwrap();
         let mut prefs = Prefs::load_from(&dir.0);
-        assert!(prefs.load_warning().unwrap().contains("无法解析"));
+        assert!(prefs.load_warning().unwrap().contains("格式有误"));
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
         let guard = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path).unwrap();
@@ -1740,7 +1996,7 @@ mod tests {
         assert!(prefs.load_warning().unwrap().contains("无法读取"));
         drop(guard);
         let error = prefs.update_and_save_to(&dir.0, |next| next.font_size = 10).unwrap_err();
-        assert!(error.to_string().contains("无法安全备份"));
+        assert!(error.to_string().contains("无法备份"));
         assert_eq!(prefs.font_size, 12);
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -1792,7 +2048,7 @@ mod tests {
         let prefs = Prefs::load_from(&dir.0);
         let replacement = br#"{"ThemeMode":2}"#;
         fs::write(&path, replacement).unwrap();
-        assert!(prefs.save_to(&dir.0).unwrap_err().to_string().contains("已被外部修改"));
+        assert!(prefs.save_to(&dir.0).unwrap_err().to_string().contains("已被其他程序修改"));
         assert_eq!(fs::read(&path).unwrap(), replacement);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
@@ -1816,6 +2072,28 @@ mod tests {
         assert_eq!(p.update_and_save_to(&dir.0, |next| { next.font_size = 10; 1 }).unwrap(), 1);
         assert_eq!(p.font_size, 10);
         assert_eq!(Prefs::load_from(&dir.0).font_size, 10);
+    }
+
+    #[test]
+    fn style_reset_availability_matches_what_each_action_restores() {
+        let mut prefs = Prefs::default();
+        assert!(!prefs.can_reset_all_styles());
+        assert!(!prefs.can_revert_item("system:CPU"));
+        prefs.right_gaps.insert("weather".into(), 1);
+        prefs.network_arrow_weight = 2;
+        assert!(prefs.can_revert_item("weather"));
+        assert!(prefs.can_revert_item("system:NET"));
+        assert!(!prefs.can_reset_all_styles());
+        prefs.set_meter_kind("system:CPU", MeterKind::Column);
+        assert!(prefs.can_revert_item("system:CPU"));
+        prefs.apply_all_style("system:CPU");
+        assert!(!prefs.can_revert_item("system:CPU"));
+        assert!(prefs.can_reset_all_styles());
+        prefs.reset_all_styles();
+        assert!(!prefs.can_reset_all_styles());
+        assert!(prefs.can_revert_item("weather"));
+        assert!(prefs.revert_item("system:NET"));
+        assert!(!prefs.can_revert_item("system:NET"));
     }
 
     #[test]

@@ -10,13 +10,14 @@ use windows::Win32::Graphics::Direct2D::{
 
 use crate::power::receiver::{KEYBOARD_RECEIVER, MOUSE_RECEIVER};
 use crate::power::Peripheral;
-use crate::theme::{hex_color, system_high_contrast};
+use crate::theme::{hex_color, system_high_contrast, Palette};
 use crate::ui::tray::{brand_colors, brand_rects};
 use crate::ui::Graphics;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     General,
+    Notifications,
     AiService,
     Devices,
     Cpu,
@@ -44,6 +45,54 @@ pub enum Icon {
     PinFilled,
     Close,
     AppDefault,
+    Google,
+    GitHub,
+    ChatGpt,
+    Claude,
+    Gemini,
+    Bilibili,
+    Baidu,
+    Taobao,
+    Jd,
+    Globe,
+    Server,
+}
+
+// Only use the normalized hostname, never a display name or a domain in the URL path.
+fn service_icon(key: &str) -> Icon {
+    let id = if let Some((_, url)) = key.split_once("://") {
+        let authority = url.split('/').next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        if authority.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() || host == "localhost" {
+            return Icon::Server;
+        }
+        // More specific hosts take precedence (gemini.google.com before google.com).
+        crate::monitor::network::SERVICES.iter().filter(|service| {
+            let domain = service.host.strip_prefix("www.").unwrap_or(service.host);
+            host.strip_suffix(domain).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        }).max_by_key(|s| s.host.len()).map_or("", |s| s.id)
+    } else {
+        key
+    };
+    match id {
+        "google" => Icon::Google,
+        "github" => Icon::GitHub,
+        "chatgpt" => Icon::ChatGpt,
+        "claude" => Icon::Claude,
+        "gemini" => Icon::Gemini,
+        "bilibili" => Icon::Bilibili,
+        "baidu" => Icon::Baidu,
+        "taobao" => Icon::Taobao,
+        "jd" => Icon::Jd,
+        _ => Icon::Globe,
+    }
+}
+
+pub fn draw_service_icon(g: &Graphics, pal: &Palette, key: &str, rect: D2D_RECT_F) {
+    let size = (rect.right - rect.left).min(rect.bottom - rect.top);
+    if size > 0.0 {
+        draw_vector_icon(g, service_icon(key), size, rect, hex_color(pal.ink));
+    }
 }
 
 fn peripheral_icon_from_text(name: &str, receiver: Option<&str>) -> Icon {
@@ -287,6 +336,17 @@ pub fn draw_vector_icon(
                     sw * 0.95,
                 );
             }
+        }
+        Icon::Notifications => {
+            line(8.0, 1.2, 8.0, 2.5, sw);
+            polyline(
+                &[(2.0, 11.6), (3.6, 9.1), (3.8, 6.1), (4.4, 4.4), (5.9, 3.0),
+                  (8.0, 2.5), (10.1, 3.0), (11.6, 4.4), (12.2, 6.1), (12.4, 9.1),
+                  (14.0, 11.6)],
+                true,
+                sw,
+            );
+            line(7.1, 14.4, 8.9, 14.4, sw);
         }
         Icon::AiService => {
             polyline(
@@ -581,5 +641,146 @@ pub fn draw_vector_icon(
             dot(4.6, 4.4, 0.55);
             dot(6.6, 4.4, 0.55);
         }
+        Icon::Google => {
+            let mut ring = [(0.0, 0.0); 66];
+            for i in 0..=32 {
+                let (sn, cs) = (-45.0 - i as f32 * 315.0 / 32.0).to_radians().sin_cos();
+                ring[i] = (8.0 + 7.3 * cs, 8.0 + 7.3 * sn);
+                ring[65 - i] = (8.0 + 4.3 * cs, 8.0 + 4.3 * sn);
+            }
+            polygon(&ring);
+            fill_rrect(8.0, 6.8, 15.3, 9.5, 0.15);
+        }
+        Icon::GitHub => {
+            // A single contour keeps the negative space transparent on the dragged row.
+            let mut outline = Vec::with_capacity(70);
+            for i in 0..=36 {
+                let (sn, cs) = (106.0 + i as f32 * 328.0 / 36.0).to_radians().sin_cos();
+                outline.push((8.0 + 7.35 * cs, 8.0 + 7.35 * sn));
+            }
+            outline.extend_from_slice(&[
+                (10.0, 12.4), (9.6, 11.4), (11.3, 10.9), (12.2, 10.1),
+                (12.7, 8.9), (12.8, 7.3), (12.5, 6.2), (11.9, 5.6),
+                (12.0, 4.2), (11.8, 3.3), (10.8, 3.5), (9.7, 4.1),
+                (8.0, 3.9), (6.3, 4.1), (5.2, 3.5), (4.2, 3.3),
+                (4.0, 4.2), (4.1, 5.6), (3.5, 6.2), (3.2, 7.3),
+                (3.3, 8.9), (3.8, 10.1), (4.7, 10.9), (6.4, 11.4),
+                (6.0, 12.1), (4.7, 12.2), (3.8, 11.1), (2.5, 10.6),
+                (3.5, 11.8), (4.1, 12.9), (5.0, 13.2), (6.0, 13.1),
+            ]);
+            polygon(&outline);
+        }
+        Icon::ChatGpt => {
+            // Each strand is the same elbow and circular arc, rotated by one sixth turn.
+            let mut strand = [(0.0, 0.0); 15];
+            for i in 0..6 {
+                let (sn, cs) = (i as f32 * std::f32::consts::FRAC_PI_3).sin_cos();
+                let rotate = |x: f32, y: f32| (8.0 + x * cs - y * sn, 8.0 + y * cs + x * sn);
+                strand[0] = rotate(-2.0, 1.155);
+                strand[1] = rotate(-2.0, -3.464);
+                for (j, point) in strand[2..].iter_mut().enumerate() {
+                    let (sin, cos) = (-120.0 + j as f32 * 10.5).to_radians().sin_cos();
+                    *point = rotate(2.546 + 3.55 * cos, -1.99 + 3.55 * sin);
+                }
+                polyline(&strand, false, 1.16 * s);
+            }
+        }
+        Icon::Claude => {
+            for (angle, r) in [
+                (6.0_f32, 6.9), (30.0, 6.4), (56.0, 7.1), (82.0, 6.5),
+                (105.0, 7.0), (126.0, 6.3), (151.0, 7.0), (174.0, 6.4),
+                (195.0, 6.8), (219.0, 6.0), (242.0, 7.0), (264.0, 6.2),
+                (289.0, 6.8), (320.0, 7.0), (343.0, 6.2),
+            ] {
+                let (sn, cs) = angle.to_radians().sin_cos();
+                line(8.0, 8.0, 8.0 + cs * r, 8.0 + sn * r, 1.48 * s);
+            }
+        }
+        Icon::Gemini => {
+            let mut sparkle = [(0.0, 0.0); 32];
+            for (i, p) in sparkle.iter_mut().enumerate() {
+                let (sn, cs) = ((i % 8) as f32 * std::f32::consts::TAU / 32.0).sin_cos();
+                let (u, v) = (1.0 - cs, 1.0 - sn);
+                let (x, y) = match i / 8 {
+                    0 => (u, -v),
+                    1 => (v, u),
+                    2 => (-u, v),
+                    _ => (-v, -u),
+                };
+                *p = (8.0 + x * 7.7, 8.0 + y * 7.7);
+            }
+            polygon(&sparkle);
+        }
+        Icon::Bilibili => {
+            rrect(1.2, 4.2, 14.8, 14.2, 2.4, 1.8 * s);
+            line(4.4, 1.6, 6.9, 4.1, 1.65 * s);
+            line(11.6, 1.6, 9.1, 4.1, 1.65 * s);
+            for x in [5.2, 10.8] {
+                line(x, 8.0, x, 10.0, 1.8 * s);
+            }
+        }
+        Icon::Baidu => {
+            for (x, y) in [(2.2, 6.1), (5.8, 3.1), (10.2, 3.0), (13.8, 6.0)] {
+                line(x - 0.2, y - 0.65, x + 0.2, y + 0.65, 3.05 * s);
+            }
+            polygon(&[
+                (2.4, 12.1), (3.0, 11.0), (6.3, 7.0), (7.2, 6.5), (8.4, 6.4),
+                (9.5, 6.9), (13.0, 11.0), (13.6, 12.1), (13.5, 13.6), (12.8, 14.5),
+                (11.6, 14.9), (8.0, 14.3), (4.4, 14.9), (3.2, 14.5), (2.5, 13.6),
+            ]);
+        }
+        Icon::Taobao => {
+            use windows::Win32::Graphics::DirectWrite::{
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+            };
+            if let Ok(fmt) = g.text_format(Some("Microsoft YaHei UI"), 14.3 * s,
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) {
+                g.draw_text("淘", &fmt, rect, color);
+            }
+        }
+        Icon::Jd => {
+            polyline(&[(5.7, 3.5), (5.7, 10.0), (5.4, 11.4), (4.5, 12.3),
+                (3.1, 12.5), (1.5, 11.9)], false, 2.0 * s);
+            polyline(&[(8.9, 3.5), (11.8, 3.5), (13.3, 4.1), (14.2, 5.4),
+                (14.6, 7.8), (14.2, 10.4), (13.3, 11.8), (11.8, 12.5),
+                (8.9, 12.5)], true, 1.95 * s);
+        }
+        Icon::Globe => unsafe {
+            circle(8.0, 8.0, 6.8, 1.35 * s);
+            line(1.5, 8.0, 14.5, 8.0, 1.25 * s);
+            g.dc_target.DrawEllipse(&D2D1_ELLIPSE {
+                point: pt(8.0, 8.0), radiusX: 3.0 * s, radiusY: 6.8 * s,
+            }, &brush, 1.25 * s, None);
+        },
+        Icon::Server => {
+            for y in [1.8, 9.0] {
+                rrect(1.6, y, 14.4, y + 5.2, 1.3, 1.4 * s);
+                dot(4.4, y + 2.6, 0.95);
+                line(9.0, y + 2.6, 11.7, y + 2.6, 1.2 * s);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_icons_match_host_boundaries_and_distinguish_all_presets() {
+        let mut icons = Vec::new();
+        for service in crate::monitor::network::SERVICES {
+            let icon = service_icon(service.id);
+            assert!(!matches!(icon, Icon::Globe | Icon::Server));
+            assert!(!icons.contains(&icon));
+            assert_eq!(service_icon(&format!("https://{}:8443/health", service.host)), icon);
+            icons.push(icon);
+        }
+        assert_eq!(service_icon("https://api.github.com/"), Icon::GitHub);
+        assert_eq!(service_icon("https://baidu.com/"), Icon::Baidu);
+        assert_eq!(service_icon("https://notgithub.com/"), Icon::Globe);
+        assert_eq!(service_icon("https://github.com.example.net/google.com"), Icon::Globe);
+        assert_eq!(service_icon("http://127.0.0.1:9000/status"), Icon::Server);
+        assert_eq!(service_icon("http://[::1]:8080/"), Icon::Server);
     }
 }

@@ -34,6 +34,7 @@ use crate::config::{
 };
 use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, Palette, BLUE, MINT, PURPLE};
 use crate::ui::fonts::{enumerate_system_fonts, FontChoice};
+use crate::ui::button::{self, ButtonStyle};
 use crate::ui::meter::{
     draw_band_cell_with_style, draw_strip_sample, draw_strip_item, gauge_cell_width, CellContent,
     StripItem,
@@ -50,11 +51,13 @@ const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETCUEBANNER: u32 = 0x1501;
-const FONT_LIST_MAX_H: f32 = 224.0;
-const FONT_ROW_H: f32 = 32.0;
+const FONT_ROW_H: f32 = button::HEIGHT + 6.0;
+const FONT_LIST_MAX_H: f32 = 7.0 * FONT_ROW_H;
 mod alert_settings;
 mod input;
 mod popup_cards;
+mod reorder;
+mod service_settings;
 
 pub use alert_settings::AlertField;
 
@@ -81,7 +84,14 @@ pub enum SettingsAction {
     EditAlert(AlertKind, AlertField),
     SaveAlert(AlertKind, AlertField),
     CancelAlertEdit,
-    SavePingTarget,
+    SetServiceInterval(u32),
+    ToggleService(&'static str),
+    ToggleCustomService(String),
+    MoveService(String, String, bool),
+    EditService(Option<String>),
+    SaveService,
+    CancelServiceEdit,
+    RemoveService,
     TogglePopupCard(String, &'static str),
     MovePopupCard(String, &'static str, &'static str, bool),
     StepPopupCard(String, &'static str, bool),
@@ -172,13 +182,13 @@ enum EditPurpose {
     FontSearch,
     CitySearch,
     PowerAlias,
-    PingTarget,
+    ServiceAddress,
+    ServiceName,
     AlertValue(AlertKind, AlertField),
 }
 
 const ALERTS_KEY: &str = "@alerts";
-const ALERTS_TITLE: &str = "通知与告警";
-const PING_TARGET_MAX: usize = 254;
+const ALERTS_TITLE: &str = "通知与提醒";
 
 struct StyleUndo {
     before: StyleSnapshot,
@@ -190,6 +200,7 @@ pub struct SettingsWindow {
     pub hwnd: HWND,
     class_name: Vec<u16>,
     edit_hwnd: HWND,
+    service_name_hwnd: HWND,
     edit_font: Option<(String, i32, HFONT)>,
     edit_purpose: EditPurpose,
     pub selected: Option<String>,
@@ -223,14 +234,13 @@ pub struct SettingsWindow {
     pending_exit_confirm: bool,
     city_query: String,
     alias_drafts: HashMap<String, String>,
-    ping_draft: Option<String>,
-    ping_feedback: Option<String>,
+    service_edit: Option<service_settings::Draft>,
     alert_ai: bool,
     alert_edit: Option<alert_settings::Draft>,
     parked_alert_edits: HashMap<(AlertKind, AlertField), alert_settings::Draft>,
     parked_alert_group: [Option<(AlertKind, AlertField)>; 2],
-    card_rows: Vec<popup_cards::Row>,
-    card_drag: Option<popup_cards::Drag>,
+    sort_rows: Vec<reorder::Row>,
+    row_drag: Option<reorder::Drag>,
     pub feedback: Option<String>,
     pub save_error: Option<String>,
     hits: Vec<HitRegion>,
@@ -259,6 +269,7 @@ impl SettingsWindow {
             preview_height: None,
             input: input::Interaction::default(),
             edit_hwnd: HWND::default(),
+            service_name_hwnd: HWND::default(),
             edit_font: None,
             edit_purpose: EditPurpose::None,
             selected: None,
@@ -292,14 +303,13 @@ impl SettingsWindow {
             pending_exit_confirm: false,
             city_query: String::new(),
             alias_drafts: HashMap::new(),
-            ping_draft: None,
-            ping_feedback: None,
+            service_edit: None,
             alert_ai: false,
             alert_edit: None,
             parked_alert_edits: HashMap::new(),
             parked_alert_group: [None; 2],
-            card_rows: Vec::new(),
-            card_drag: None,
+            sort_rows: Vec::new(),
+            row_drag: None,
             feedback: None,
             save_error: None,
             hits: Vec::new(),
@@ -352,6 +362,7 @@ impl SettingsWindow {
     }
 
     fn select_page(&mut self, page: Option<String>, prefs: &Prefs) {
+        self.service_edit = None;
         if self.selected != page {
             self.selected_title = None;
             self.unavailable_scroll = None;
@@ -373,8 +384,8 @@ impl SettingsWindow {
         self.pending_exit_confirm = false;
         self.feedback = None;
         self.style_feedback = None;
-        self.card_drag = None;
-        self.card_rows.clear();
+        self.row_drag = None;
+        self.sort_rows.clear();
         self.all_body_focus.clear();
         self.hits.retain(|hit| hit.rect.left < RAIL_W);
         self.sliders.clear();
@@ -388,12 +399,13 @@ impl SettingsWindow {
     }
 
     pub fn hide(&mut self) {
+        self.service_edit = None;
         self.input = input::Interaction::default();
         self.active_slider = None;
         self.rail_drag_key = None;
         self.rail_dragging = false;
         self.rail_insert_y = None;
-        self.card_drag = None;
+        self.row_drag = None;
         self.park_alert_edit();
 
         self.pending_exit_confirm = false;
@@ -409,12 +421,12 @@ impl SettingsWindow {
     }
 
     pub fn is_reordering(&self) -> bool {
-        self.rail_dragging || self.card_drag.as_ref().is_some_and(|drag| drag.active)
+        self.rail_dragging || self.row_drag.as_ref().is_some_and(|drag| drag.active)
     }
 
     pub fn step_reorder_autoscroll(&mut self) -> bool {
-        if self.card_drag.as_ref().is_some_and(|drag| drag.active) {
-            return self.step_card_autoscroll();
+        if self.row_drag.as_ref().is_some_and(|drag| drag.active) {
+            return self.step_row_autoscroll();
         }
         if !self.rail_dragging || self.rail_max_scroll <= 0.5 {
             return false;
@@ -531,6 +543,7 @@ impl SettingsWindow {
         rect_dip: D2D_RECT_F,
         initial_text: &str,
         font_dip: f32,
+        reset: bool,
     ) {
         if self.hwnd.0.is_null() {
             return;
@@ -547,9 +560,13 @@ impl SettingsWindow {
             .max(24.0) as i32;
         let h = (inner_h * scale).round().max(16.0) as i32;
 
-        if self.edit_hwnd.0.is_null() {
+        let is_name = purpose == EditPurpose::ServiceName;
+        let mut hwnd = if is_name { self.service_name_hwnd } else { self.edit_hwnd };
+        let created = hwnd.0.is_null();
+        if created {
             let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
             let cls = to_wide("EDIT");
+            let id = if is_name { 9002 } else { 9001 };
             if let Ok(eh) = unsafe {
                 CreateWindowExW(
                     Default::default(),
@@ -562,23 +579,32 @@ impl SettingsWindow {
                     w,
                     h,
                     self.hwnd,
-                    HMENU(9001 as *mut std::ffi::c_void),
+                    HMENU(id as *mut std::ffi::c_void),
                     hinst,
                     None,
                 )
             } {
-                self.edit_hwnd = eh;
+                hwnd = eh;
+                if is_name { self.service_name_hwnd = eh; } else { self.edit_hwnd = eh; }
+                if let Some((_, _, font)) = &self.edit_font {
+                    unsafe { SendMessageW(eh, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1)); }
+                }
             }
         }
-        if !self.edit_hwnd.0.is_null() {
-            if self.edit_purpose != purpose {
-                self.edit_purpose = purpose;
-                let wtxt = to_wide(initial_text);
+        if !hwnd.0.is_null() {
+            if created || reset {
+                let text = if is_name {
+                    self.service_edit.as_ref().map_or("", |draft| draft.name.as_str())
+                } else {
+                    initial_text
+                };
+                let wtxt = to_wide(text);
                 let cue = match purpose {
-                    EditPurpose::FontSearch => "输入中英文名称筛选字体…",
+                    EditPurpose::FontSearch => "输入中英文名搜索字体…",
                     EditPurpose::CitySearch => "输入城市名或拼音，如 厦门 / Shanghai",
                     EditPurpose::PowerAlias => "建议 3 个汉字或 6 个字母，留空恢复默认",
-                    EditPurpose::PingTarget => "IP 地址或域名，留空仅检测网关",
+                    EditPurpose::ServiceAddress => "例如 example.com",
+                    EditPurpose::ServiceName => "留空显示地址",
                     EditPurpose::AlertValue(..) | EditPurpose::None => "",
                 };
                 let wcue = to_wide(cue);
@@ -586,33 +612,35 @@ impl SettingsWindow {
                     EditPurpose::PowerAlias => 16,
                     EditPurpose::CitySearch => 64,
                     EditPurpose::FontSearch => 64,
-                    EditPurpose::PingTarget => PING_TARGET_MAX + 1,
+                    EditPurpose::ServiceAddress => crate::config::SERVICE_URL_MAX + 1,
+                    EditPurpose::ServiceName => crate::config::SERVICE_NAME_MAX * 2 + 1,
                     EditPurpose::AlertValue(..) => 32,
                     EditPurpose::None => 0,
                 };
                 unsafe {
                     SendMessageW(
-                        self.edit_hwnd,
+                        hwnd,
                         EM_SETLIMITTEXT,
                         windows::Win32::Foundation::WPARAM(limit),
                         windows::Win32::Foundation::LPARAM(0),
                     );
                     SendMessageW(
-                        self.edit_hwnd,
+                        hwnd,
                         EM_SETCUEBANNER,
                         windows::Win32::Foundation::WPARAM(1),
                         windows::Win32::Foundation::LPARAM(wcue.as_ptr() as isize),
                     );
-                    let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wtxt.as_ptr()));
+                    let _ = SetWindowTextW(hwnd, PCWSTR(wtxt.as_ptr()));
                 }
             }
             unsafe {
-                let _ = MoveWindow(self.edit_hwnd, x, y, w, h, true);
-                let _ = ShowWindow(self.edit_hwnd, SW_SHOW);
-                if self.focus_edit_pending {
+                let _ = MoveWindow(hwnd, x, y, w, h, true);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = InvalidateRect(hwnd, None, true);
+                if self.focus_edit_pending && is_name == (self.input.focus == Some(input::Target::ServiceName)) {
                     self.focus_edit_pending = false;
-                    self.input.focus = Some(input::Target::Edit);
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.edit_hwnd);
+                    self.input.focus = Some(if is_name { input::Target::ServiceName } else { input::Target::Edit });
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
                     self.invalidate();
                 }
             }
@@ -631,7 +659,11 @@ impl SettingsWindow {
         unsafe {
             let font = CreateFontIndirectW(&lf);
             if font.0.is_null() { return; }
-            SendMessageW(self.edit_hwnd, WM_SETFONT, windows::Win32::Foundation::WPARAM(font.0 as usize), windows::Win32::Foundation::LPARAM(1));
+            for hwnd in [self.edit_hwnd, self.service_name_hwnd] {
+                if !hwnd.0.is_null() {
+                    SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+                }
+            }
             if let Some((_, _, old)) = self.edit_font.replace((name.to_owned(), height, font)) {
                 let _ = DeleteObject(HGDIOBJ(old.0));
             }
@@ -639,28 +671,34 @@ impl SettingsWindow {
     }
 
     fn hide_edit(&mut self) {
-        if !self.edit_hwnd.0.is_null() {
+        for hwnd in [self.edit_hwnd, self.service_name_hwnd] {
+            if hwnd.0.is_null() { continue; }
             unsafe {
-                if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.edit_hwnd {
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
                 }
-                let _ = ShowWindow(self.edit_hwnd, SW_HIDE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
         self.edit_purpose = EditPurpose::None;
         self.input.edit_rect = None;
+        self.input.service_name_rect = None;
     }
 
     pub fn read_edit_text(&self) -> String {
-        if self.edit_hwnd.0.is_null() {
+        Self::control_text(self.edit_hwnd)
+    }
+
+    fn control_text(hwnd: HWND) -> String {
+        if hwnd.0.is_null() {
             return String::new();
         }
-        let len = unsafe { GetWindowTextLengthW(self.edit_hwnd) };
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
         if len <= 0 {
             return String::new();
         }
         let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = unsafe { GetWindowTextW(self.edit_hwnd, &mut buf) } as usize;
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
         OsString::from_wide(&buf[..copied])
             .to_string_lossy()
             .to_string()
@@ -683,10 +721,13 @@ impl SettingsWindow {
                     self.alias_drafts.insert(id.into(), text);
                 }
             }
-            EditPurpose::PingTarget => {
-                self.ping_draft = Some(text);
-                self.ping_feedback = None;
-                self.invalidate();
+            EditPurpose::ServiceAddress | EditPurpose::ServiceName => {
+                if let Some(draft) = &mut self.service_edit {
+                    draft.text = text;
+                    draft.name = Self::control_text(self.service_name_hwnd);
+                    draft.error = None;
+                    self.invalidate();
+                }
             }
             EditPurpose::AlertValue(..) => {
                 if let Some(draft) = &mut self.alert_edit {
@@ -744,11 +785,14 @@ impl SettingsWindow {
         self.input.hover = Some((x, y));
         self.invalidate();
         // Clicking anywhere inside the rounded edit frame (including padding) focuses the child EDIT.
-        if let Some(edit_rect) = self.input.edit_rect {
-            if inside(edit_rect, x, y) && !self.edit_hwnd.0.is_null() {
-                self.input.focus = Some(input::Target::Edit);
+        for (rect, target, hwnd) in [
+            (self.input.edit_rect, input::Target::Edit, self.edit_hwnd),
+            (self.input.service_name_rect, input::Target::ServiceName, self.service_name_hwnd),
+        ] {
+            if rect.is_some_and(|r| inside(r, x, y)) && !hwnd.0.is_null() {
+                self.input.focus = Some(target);
                 unsafe {
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.edit_hwnd);
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
                 }
                 return false;
             }
@@ -764,20 +808,14 @@ impl SettingsWindow {
             }
         }
 
-        if self.start_card_drag(x, y) {
+        if self.start_row_drag(x, y) {
             return false;
         }
 
-        // Check rail rows for drag-start (only on left 182px of row, leaving toggle switch clickable)
-        if x < RAIL_W - 52.0 {
-            for row in &self.rail_rows {
-                if inside(row.rect, x, y) {
-                    self.rail_drag_key = Some(row.key.clone());
-                    self.rail_drag_start_y = y;
-                    self.rail_dragging = false;
-                    return false;
-                }
-            }
+        if let Some(row) = self.rail_rows.iter().find(|r| inside(r.rect, x, y)) {
+            self.rail_drag_key = Some(row.key.clone());
+            self.rail_drag_start_y = y;
+            self.rail_dragging = false;
         }
 
         // Check hit buttons
@@ -806,15 +844,17 @@ impl SettingsWindow {
             apply_slider_value(sl, x, prefs);
             return true;
         }
-        if let Some(drag) = &mut self.card_drag {
+        if let Some(drag) = &mut self.row_drag {
             drag.pointer = (x, y);
             drag.active |= (y - drag.start_y).abs() >= 6.0;
+            if drag.active { self.input.hover = None; }
             self.invalidate();
         }
         if self.rail_drag_key.is_some() {
             self.rail_drag_last_y = y;
             if !self.rail_dragging && (y - self.rail_drag_start_y).abs() >= 6.0 {
                 self.rail_dragging = true;
+                self.input.pressed = None;
             }
             if self.rail_dragging {
                 self.rail_insert_y = self.find_rail_drop(y).map(|(_, _, iy)| iy);
@@ -848,6 +888,7 @@ impl SettingsWindow {
         }
 
         if let Some(drag_key) = self.rail_drag_key.take() {
+            self.input.pressed = None;
             let was_drag = self.rail_dragging;
             self.rail_dragging = false;
             self.rail_insert_y = None;
@@ -874,8 +915,8 @@ impl SettingsWindow {
             }
         }
 
-        if let Some(drag) = self.card_drag.take() {
-            return (false, self.card_drop_action(drag, x, y));
+        if let Some(drag) = self.row_drag.take() {
+            return (false, drag.action(&self.sort_rows, x, y, self.body_view_rect));
         }
 
         let action = self.input.pressed.take().filter(|down| {
@@ -883,28 +924,6 @@ impl SettingsWindow {
                 .is_some_and(|h| h.action == down.action)
         });
         (false, action.map(|hit| hit.action))
-    }
-
-    fn save_ping_target(&mut self, prefs: &mut Prefs) -> bool {
-        if !self.can_submit_edit(EditPurpose::PingTarget) { return false; }
-        let raw = self.read_edit_text();
-        let target = raw.trim();
-        if target.len() > PING_TARGET_MAX || !crate::monitor::network::valid_target(target) {
-            self.ping_feedback = Some("无效目标。请输入 IP 地址或 ASCII 域名，不含端口、网址路径或空格。".into());
-            self.focus_edit_pending = true;
-            return false;
-        }
-        let changed = prefs.ping_target != target;
-        if changed && !self.commit_setting(prefs, |p| p.ping_target = target.into()) {
-            return false;
-        }
-        self.ping_draft = None;
-        if raw != target {
-            let text = to_wide(target);
-            unsafe { let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(text.as_ptr())); }
-        }
-        self.ping_feedback = Some(if target.is_empty() { "已保存：仅检测默认网关。" } else { "已保存自定义目标。" }.into());
-        changed
     }
 
     fn commit_setting(&mut self, prefs: &mut Prefs, change: impl FnOnce(&mut Prefs)) -> bool {
@@ -984,7 +1003,37 @@ impl SettingsWindow {
             SettingsAction::EditAlert(kind, field) => self.begin_alert_edit(kind, field, prefs),
             SettingsAction::SaveAlert(kind, field) => strip_dirty = self.save_alert_edit(kind, field, prefs),
             SettingsAction::CancelAlertEdit => self.end_alert_edit(),
-            SettingsAction::SavePingTarget => strip_dirty = self.save_ping_target(prefs),
+            SettingsAction::SetServiceInterval(secs) => {
+                if secs != prefs.service_interval_secs && crate::config::SERVICE_INTERVALS.contains(&secs) {
+                    strip_dirty = self.commit_setting(prefs, |p| p.service_interval_secs = secs);
+                }
+            }
+            SettingsAction::ToggleService(id) => {
+                strip_dirty = self.commit_setting(prefs, |p| p.toggle_service(id));
+            }
+            SettingsAction::ToggleCustomService(url) => {
+                if let Some(i) = prefs.custom_services.iter().position(|s| s.url == url) {
+                    strip_dirty = self.commit_setting(prefs, |p| {
+                        let service = &mut p.custom_services[i];
+                        service.enabled = !service.enabled;
+                    });
+                }
+            }
+            SettingsAction::MoveService(key, target, after) => {
+                if self.service_edit.is_none() {
+                    match prefs.update_and_save(|p| p.move_service(&key, &target, after)) {
+                        Ok(moved) => {
+                            strip_dirty = moved;
+                            self.reveal_focus_pending = moved && self.input.focus.is_some();
+                        }
+                        Err(e) => self.save_error = Some(e.to_string()),
+                    }
+                }
+            }
+            SettingsAction::EditService(url) => self.begin_service_edit(url, prefs),
+            SettingsAction::SaveService => strip_dirty = self.save_service(prefs),
+            SettingsAction::CancelServiceEdit => self.cancel_service_edit(),
+            SettingsAction::RemoveService => strip_dirty = self.remove_service(prefs),
             SettingsAction::TogglePopupCard(key, card) => {
                 if popup_cards::optional_card(&key, card) {
                     strip_dirty = self.commit_setting(prefs, |p| p.toggle_card(&key, card));
@@ -1034,7 +1083,7 @@ impl SettingsWindow {
             SettingsAction::ToggleLogin => {
                 let next = !starts_on_login();
                 if !set_starts_on_login(next) {
-                    self.save_error = Some("无法修改开机启动项，请检查系统权限或安全软件拦截。".into());
+                    self.save_error = Some("无法修改开机自启，请检查系统权限或安全软件是否拦截。".into());
                 }
             }
             SettingsAction::SetInterval(sec) => {
@@ -1196,10 +1245,10 @@ impl SettingsWindow {
                     Ok(true) => {
                         if !Prefs::is_readout(&key) { self.undo = None; }
                         strip_dirty = true;
-                        "已还原 1 项的样式；采集设置不变。".into()
+                        "已恢复此项默认样式，监测设置不变。".into()
                     }
-                    Ok(false) => "此项没有样式覆盖；影响 0 项。".into(),
-                    Err(e) => format!("还原此项失败，已保留原设置：{e}"),
+                    Ok(false) => "此项已是默认样式，无需还原。".into(),
+                    Err(e) => format!("恢复样式失败，已保留原设置：{e}"),
                 });
             }
             batch @ (SettingsAction::ApplyAll(_) | SettingsAction::ResetAllStyles) => {
@@ -1219,10 +1268,10 @@ impl SettingsWindow {
                             self.undo = Some(StyleUndo { before });
                             strip_dirty = true;
                         }
-                        if reset { format!("已恢复仪表默认样式；影响 {count} 项。") }
-                        else { format!("已应用仪表样式；影响 {count} 项。") }
+                        if reset { format!("已恢复 {count} 项的默认样式。") }
+                        else { format!("已将样式应用到 {count} 项。") }
                     }
-                    Err(e) => format!("保存批量样式失败，已保留原设置：{e}"),
+                    Err(e) => format!("保存失败，已保留原设置：{e}"),
                 });
             }
             SettingsAction::UndoStyles => {
@@ -1236,9 +1285,9 @@ impl SettingsWindow {
                         Ok(count) => {
                             self.undo = None;
                             strip_dirty = true;
-                            format!("已撤销批量样式；影响 {count} 项。")
+                            format!("已撤销上次修改，恢复 {count} 项。")
                         }
-                        Err(e) => format!("撤销保存失败，已保留原设置，可重试：{e}"),
+                        Err(e) => format!("撤销失败，已保留原设置，可重试：{e}"),
                     });
                 }
             }
@@ -1283,6 +1332,7 @@ impl SettingsWindow {
         (strip_dirty, open_detail, exit, send_test_alert)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         hdc: HDC,
@@ -1322,7 +1372,7 @@ impl SettingsWindow {
         let mut hits = Vec::new();
         let mut sliders = Vec::new();
         let mut rail_rows = Vec::new();
-        let mut card_rows = Vec::new();
+        let mut sort_rows = Vec::new();
         let mut tooltips: Vec<(D2D_RECT_F, String)> = Vec::new();
         let mut all_body_focus: Vec<(D2D_RECT_F, input::Target)> = Vec::new();
         let mut content_max_scroll = 0.0f32;
@@ -1403,8 +1453,7 @@ impl SettingsWindow {
             );
             let ver_text = concat!("v", env!("CARGO_PKG_VERSION"));
             let ver_w = (text_width(g, family, ver_text, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 14.0).clamp(40.0, 60.0);
-            let ver_pill = D2D_RECT_F { left: RAIL_W - 16.0 - ver_w, top: 24.0, right: RAIL_W - 16.0, bottom: 42.0 };
-            fill_round(g, ver_pill, 9.0, hex_with_alpha(pal.accent, 0.14));
+            let version_rect = D2D_RECT_F { left: RAIL_W - 16.0 - ver_w, top: 24.0, right: RAIL_W - 16.0, bottom: 42.0 };
             draw_text_line(
                 g,
                 family,
@@ -1412,8 +1461,8 @@ impl SettingsWindow {
                 10.5,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                ver_pill,
-                hex_color(pal.accent),
+                version_rect,
+                hex_color(pal.muted),
             );
 
             // At short/high-DPI sizes, scroll categories, indicators and footer together below the brand.
@@ -1440,7 +1489,6 @@ impl SettingsWindow {
                 &pal,
                 cat_general,
                 Icon::General,
-                pal.accent,
                 "通用设置",
                 selected.is_none(),
             );
@@ -1453,7 +1501,6 @@ impl SettingsWindow {
                 &pal,
                 cat_sources,
                 Icon::AiService,
-                pal.accent,
                 SOURCES_TITLE,
                 selected.as_deref() == Some(SOURCES_KEY),
             );
@@ -1466,7 +1513,6 @@ impl SettingsWindow {
                 &pal,
                 cat_devices,
                 Icon::Devices,
-                pal.accent,
                 DEVICES_TITLE,
                 selected.as_deref() == Some(DEVICES_KEY),
             );
@@ -1474,7 +1520,7 @@ impl SettingsWindow {
 
             let is_alerts = selected.as_deref() == Some(ALERTS_KEY);
             let cat_alerts = D2D_RECT_F { top: 180.0 - offset, bottom: 216.0 - offset, ..cat_general };
-            draw_rail_cat(g, family, &pal, cat_alerts, Icon::General, pal.accent, ALERTS_TITLE, is_alerts);
+            draw_rail_cat(g, family, &pal, cat_alerts, Icon::Notifications, ALERTS_TITLE, is_alerts);
             add_rail_control(cat_alerts, SettingsAction::SelectPage(Some(ALERTS_KEY.into())), compact, rail_view_rect, &mut all_rail_focus, &mut hits);
 
             fill_rect(
@@ -1495,8 +1541,7 @@ impl SettingsWindow {
                 D2D_RECT_F { left: 17.0, top: label_top, right: RAIL_W - 64.0, bottom: label_top + 18.0 },
                 hex_color(pal.muted),
             );
-            let cnt_pill = D2D_RECT_F { left: RAIL_W - 56.0, top: label_top, right: RAIL_W - 16.0, bottom: label_top + 18.0 };
-            fill_round(g, cnt_pill, 9.0, hex_color(pal.tile));
+            let count_rect = D2D_RECT_F { left: RAIL_W - 56.0, top: label_top, right: RAIL_W - 16.0, bottom: label_top + 18.0 };
             draw_text_line(
                 g,
                 family,
@@ -1504,7 +1549,7 @@ impl SettingsWindow {
                 11.0,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                cnt_pill,
+                count_rect,
                 hex_color(pal.muted),
             );
 
@@ -1526,35 +1571,21 @@ impl SettingsWindow {
                 );
             }
             for (idx, item) in all_items.iter().enumerate() {
-                let ry = list_top + idx as f32 * row_h;
-                let row_rect = D2D_RECT_F { left: 10.0, top: ry, right: RAIL_W - 10.0, bottom: ry + 34.0 };
-                let select_rect = D2D_RECT_F { right: RAIL_W - 54.0, ..row_rect };
+                let ry = list_top + idx as f32 * row_h + 2.0;
+                let select_rect = D2D_RECT_F { left: 10.0, top: ry, right: RAIL_W - 58.0, bottom: ry + 34.0 };
                 let tog_rect = D2D_RECT_F { left: RAIL_W - 50.0, top: ry + 7.0, right: RAIL_W - 16.0, bottom: ry + 27.0 };
+                let toggle_hit = expand_y(tog_rect, 5.0);
                 let reveal_clip = if compact { rail_view_rect } else { list_clip };
                 all_rail_focus.push((select_rect, input::Target::Button(SettingsAction::SelectPage(Some(item.key.clone()))), Some(reveal_clip)));
-                all_rail_focus.push((tog_rect, input::Target::Button(SettingsAction::ToggleItem(item.key.clone())), Some(reveal_clip)));
+                all_rail_focus.push((toggle_hit, input::Target::Button(SettingsAction::ToggleItem(item.key.clone())), Some(reveal_clip)));
                 let Some(visible_row) = clip_rect(select_rect, list_clip) else { continue; };
                 rail_rows.push(RailRowHit { rect: visible_row, key: item.key.clone() });
                 hits.push(HitRegion { rect: visible_row, action: SettingsAction::SelectPage(Some(item.key.clone())) });
                 let chosen = selected.as_deref() == Some(item.key.as_str());
                 let shown = prefs.shown(&item.key);
                 let icon = item_icon(&item.key, &item.title);
-                let (selected_bg, selected_fg) = selected_colors(&pal);
+                let selected_fg = button::segment(g, &pal, select_rect, chosen);
                 let badge_hex = if chosen { selected_fg } else { pal.muted };
-                if chosen {
-                    fill_round(g, row_rect, 8.0, hex_color(selected_bg));
-                    fill_round(
-                        g,
-                        D2D_RECT_F {
-                            left: row_rect.left,
-                            top: row_rect.top + 7.0,
-                            right: row_rect.left + 3.0,
-                            bottom: row_rect.bottom - 7.0,
-                        },
-                        1.5,
-                        hex_color(badge_hex),
-                    );
-                }
                 // Subtle 6-dot drag grip indicating vertical reorderability
                 let grip_col = hex_with_alpha(if chosen { selected_fg } else { pal.dim }, 0.65);
                 for dy in [12.0, 16.0, 20.0] {
@@ -1566,14 +1597,12 @@ impl SettingsWindow {
                         );
                     }
                 }
-                // Unified 24x24 rounded icon badge
                 let icon_box = D2D_RECT_F {
                     left: 23.0,
                     top: ry + 5.0,
                     right: 47.0,
                     bottom: ry + 29.0,
                 };
-                fill_round(g, icon_box, 6.0, hex_color(if chosen { selected_bg } else { pal.card }));
                 draw_vector_icon(g, icon, 14.0, icon_box, hex_color(badge_hex));
                 let caption = rail_item_caption(&item.key, &item.title);
                 draw_text_line(
@@ -1583,13 +1612,13 @@ impl SettingsWindow {
                     13.0,
                     if chosen { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
                     DWRITE_TEXT_ALIGNMENT_LEADING,
-                    D2D_RECT_F { left: 53.0, top: ry, right: RAIL_W - 56.0, bottom: ry + 34.0 },
+                    D2D_RECT_F { left: 53.0, top: ry, right: select_rect.right - 6.0, bottom: ry + 34.0 },
                     hex_color(if chosen { selected_fg } else if shown { pal.ink } else { pal.muted }),
                 );
 
                 // Toggle switch on right
                 draw_toggle(g, &pal, tog_rect, shown);
-                if let Some(rect) = clip_rect(tog_rect, list_clip) {
+                if let Some(rect) = clip_rect(toggle_hit, list_clip) {
                     hits.push(HitRegion { rect, action: SettingsAction::ToggleItem(item.key.clone()) });
                 }
             }
@@ -1618,9 +1647,9 @@ impl SettingsWindow {
             );
             let reset_ord = D2D_RECT_F { left: 14.0, top: footer_end - 42.0, right: RAIL_W - 14.0, bottom: footer_end - 12.0 };
             if prefs.item_order.is_empty() {
-                draw_disabled_button(g, family, &pal, reset_ord, "恢复默认顺序");
+                button::text(g, family, &pal, reset_ord, "恢复默认顺序", ButtonStyle::Disabled);
             } else {
-                draw_button(g, family, &pal, reset_ord, "恢复默认顺序", pal.card, pal.ink);
+                button::text(g, family, &pal, reset_ord, "恢复默认顺序", ButtonStyle::Normal);
                 add_rail_control(reset_ord, SettingsAction::ResetOrder, compact, rail_view_rect, &mut all_rail_focus, &mut hits);
             }
             if rail_max > 0.5 {
@@ -1644,9 +1673,9 @@ impl SettingsWindow {
             } else if is_devices {
                 (DEVICES_TITLE.to_string(), Icon::Devices)
             } else if is_alerts {
-                (ALERTS_TITLE.to_string(), Icon::General)
+                (ALERTS_TITLE.to_string(), Icon::Notifications)
             } else if is_pc_layout_only {
-                ("电脑电源".into(), Icon::PowerPc)
+                (crate::power::BATTERY_TITLE.into(), Icon::PowerPc)
             } else if let Some(it) = sel_item {
                 (page_item_title(&it.key, &it.title), item_icon(&it.key, &it.title))
             } else if let Some(key) = selected.as_deref() {
@@ -1658,9 +1687,7 @@ impl SettingsWindow {
             };
 
             let head_badge = D2D_RECT_F { left: mx, top: 18.0, right: mx + 30.0, bottom: 48.0 };
-            let (selected_bg, selected_fg) = selected_colors(&pal);
-            fill_round(g, head_badge, 6.0, hex_color(selected_bg));
-            draw_vector_icon(g, head_icon, 16.5, head_badge, hex_color(selected_fg));
+            draw_vector_icon(g, head_icon, 17.0, head_badge, hex_color(pal.accent));
 
             let detail = if is_sources {
                 Some(("用量总览", "ai:@overview"))
@@ -1675,11 +1702,11 @@ impl SettingsWindow {
                 let label = if popup_cards::configurable(key) { "预览详情" } else { label };
                 let det_w = (text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 38.0).clamp(92.0, 140.0);
                 let det_btn = D2D_RECT_F { left: mx + mw - det_w, top: 18.0, right: mx + mw, bottom: 48.0 };
-                draw_detail_button(g, family, &pal, det_btn, label);
+                button::text(g, family, &pal, det_btn, label, ButtonStyle::Link);
                 hits.push(HitRegion { rect: det_btn, action: SettingsAction::ViewDetail(key.into()) });
                 if key.starts_with("ai:") {
                     let alerts = D2D_RECT_F { left: det_btn.left - 90.0, right: det_btn.left - 8.0, ..det_btn };
-                    draw_button(g, family, &pal, alerts, "AI 告警", pal.card, pal.accent);
+                    button::text(g, family, &pal, alerts, "AI 提醒", ButtonStyle::Normal);
                     hits.push(HitRegion { rect: alerts, action: SettingsAction::OpenAiAlerts });
                     alerts.left - 12.0
                 } else {
@@ -1687,23 +1714,11 @@ impl SettingsWindow {
                 }
             } else if selected.is_none() {
                 let rect = D2D_RECT_F { left: mx + mw - 118.0, top: 18.0, right: mx + mw, bottom: 48.0 };
-                draw_button(g, family, &pal, rect, ALERTS_TITLE, pal.card, pal.accent);
+                button::text(g, family, &pal, rect, ALERTS_TITLE, ButtonStyle::Normal);
                 hits.push(HitRegion { rect, action: SettingsAction::SelectPage(Some(ALERTS_KEY.into())) });
                 rect.left - 12.0
-            } else if unavailable {
-                mx + mw
             } else {
-                draw_text_line(
-                    g,
-                    family,
-                    "Native Rust · Direct2D",
-                    11.0,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    D2D_RECT_F { left: mx + mw - 160.0, top: 18.0, right: mx + mw, bottom: 48.0 },
-                    hex_color(pal.dim),
-                );
-                mx + mw - 166.0
+                mx + mw
             };
 
             draw_text_line(
@@ -1735,15 +1750,15 @@ impl SettingsWindow {
                 let (selected_bg, selected_fg) = selected_colors(&pal);
                 fill_round(g, banner, 7.0, hex_color(selected_bg));
                 stroke_round(g, banner, 7.0, hex_color(pal.accent));
-                let undo_w = (text_width(g, family, "撤销批量操作", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(102.0);
+                let undo_w = (text_width(g, family, "撤销批量修改", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(102.0);
                 let undo_btn = D2D_RECT_F { left: banner.right - 8.0 - undo_w, top: banner.top + 5.0, right: banner.right - 8.0, bottom: banner.bottom - 5.0 };
-                let msg = style_feedback.unwrap_or("已执行批量样式操作，可随时撤销");
+                let msg = style_feedback.unwrap_or("已批量修改样式，可随时撤销");
                 draw_text_line(
                     g, family, msg, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
                     D2D_RECT_F { left: banner.left + 12.0, top: banner.top, right: undo_btn.left - 8.0, bottom: banner.bottom },
                     hex_color(selected_fg),
                 );
-                draw_button(g, family, &pal, undo_btn, "撤销批量操作", pal.card, pal.accent);
+                button::text(g, family, &pal, undo_btn, "撤销批量修改", ButtonStyle::Normal);
                 hits.push(HitRegion { rect: undo_btn, action: SettingsAction::UndoStyles });
                 body_top = banner.bottom + 14.0;
             }
@@ -1769,17 +1784,17 @@ impl SettingsWindow {
 
             if let Some((_, key)) = detail {
                 if key == "system:NET" {
-                    cy = draw_ping_settings(g, family, &pal, mx, mw, cy, self.ping_draft.as_deref().unwrap_or(&prefs.ping_target),
-                        self.ping_feedback.as_deref(), &mut hits, &mut desired_edit);
+                    cy = service_settings::draw(g, family, &pal, prefs, mx, mw, cy, view_rect,
+                        self.service_edit.as_ref(), &mut hits, &mut tooltips, &mut desired_edit, &mut sort_rows);
                 }
                 cy = popup_cards::draw(g, family, &pal, prefs, key, mx, mw, cy,
-                    &mut hits, &mut card_rows, &mut tooltips);
-                popup_cards::draw_drop_indicator(g, &pal, &card_rows, self.card_drag.as_ref(), view_rect);
+                    &mut hits, &mut sort_rows, &mut tooltips);
+                reorder::draw_indicator(g, &pal, &sort_rows, self.row_drag.as_ref(), view_rect);
             }
 
             if is_alerts {
                 cy = alert_settings::draw(g, family, &pal, prefs, self.alert_ai, self.alert_edit.as_ref(),
-                    mx, mw, cy, feedback, &mut hits, &mut desired_edit);
+                    mx, mw, cy, view_rect, feedback, &mut hits, &mut desired_edit);
             } else if is_sources {
                 cy = draw_ai_sources_page(
                     g, family, &pal, prefs, ai, mx, mw, cy, &mut hits, &mut tooltips,
@@ -1812,11 +1827,11 @@ impl SettingsWindow {
             } else if unavailable {
                 let key = selected.as_deref().unwrap_or_default();
                 let (message, hint) = if key.starts_with("power:") {
-                    ("设备已离线", "设备重新连接并返回电量数据后，可以继续编辑。未提交的简称会保留。")
+                    ("设备已离线", "设备重新连上并读到电量后可继续设置，已输入的简称会保留。")
                 } else if key.starts_with("ai:") {
-                    ("AI 指标暂不可用", "服务或指标可能已停用，或暂时没有数据。指标恢复时，此页会自动恢复。")
+                    ("AI 数据暂不可用", "服务可能已关闭或暂无数据，恢复后会自动显示。")
                 } else {
-                    ("指标暂不可用", "指标重新出现时，此页会自动恢复。")
+                    ("此项暂不可用", "数据恢复后会自动显示。")
                 };
                 let status = D2D_RECT_F { left: mx, top: cy, right: mx + mw, bottom: cy + 104.0 };
                 draw_card(g, &pal, status);
@@ -1856,24 +1871,31 @@ impl SettingsWindow {
                 }
             }
 
-            if let Some((_, rect, _)) = &desired_edit {
-                all_body_focus.push((*rect, input::Target::Edit));
+            self.input.edit_rect = None;
+            self.input.service_name_rect = None;
+            if let Some((purpose, bounds, _)) = &desired_edit {
+                let (primary, name) = if *purpose == EditPurpose::ServiceAddress {
+                    let (address, name) = service_settings::fields(*bounds);
+                    (address, Some(name))
+                } else {
+                    (*bounds, None)
+                };
+                let visible = rect_fits(*bounds, view_rect);
+                for (rect, target) in [(Some(primary), input::Target::Edit), (name, input::Target::ServiceName)] {
+                    let Some(rect) = rect else { continue };
+                    all_body_focus.push((rect, target.clone()));
+                    if !visible { continue; }
+                    fill_round(g, rect, button::radius(), hex_color(pal.input));
+                    if self.input.focus.as_ref() != Some(&target) {
+                        stroke_round(g, rect, button::radius(), hex_color(pal.input_border));
+                    }
+                }
+                if visible {
+                    self.input.edit_rect = Some(primary);
+                    self.input.service_name_rect = name;
+                }
             }
-            let edit_visible = desired_edit.as_ref().is_some_and(|(_, rect, _)| rect_fits(*rect, view_rect));
-            if !edit_visible {
-                desired_edit = None;
-            } else if let Some((_, rect, _)) = desired_edit {
-                let focused = !self.edit_hwnd.0.is_null()
-                    && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.edit_hwnd };
-                fill_round(g, rect, 6.0, hex_color(pal.input));
-                stroke_round_w(
-                    g,
-                    rect,
-                    6.0,
-                    hex_color(if focused { pal.accent } else { pal.input_border }),
-                    if focused { 1.5 } else { 1.0 },
-                );
-            }
+            let edit_visible = self.input.edit_rect.is_some();
             // Capture unclipped body targets before clipping so keyboard Tab can auto-scroll to offscreen controls.
             for hit in &hits[fixed_hits..] {
                 if font_list_layout.is_some_and(|list| rect_fits(hit.rect, list))
@@ -1938,7 +1960,7 @@ impl SettingsWindow {
                     hex_with_alpha(pal.muted, 0.45),
                 );
             }
-            self.input.draw(g, &pal, &hits, &sliders, desired_edit.as_ref().map(|(_, r, _)| *r));
+            self.input.draw(g, &pal, &hits, &sliders, &all_rail_focus);
             // Floating hover tooltip bar for icon buttons and long truncated hints
             if let Some((hx, hy)) = hover_pt {
                 if let Some((tr, tip)) = tooltips.iter().rev().find(|(r, _)| inside(*r, hx, hy)) {
@@ -1962,7 +1984,7 @@ impl SettingsWindow {
         self.hits = hits;
         self.sliders = sliders;
         self.rail_rows = rail_rows;
-        self.card_rows = card_rows;
+        self.sort_rows = sort_rows;
         self.tooltips = tooltips;
         self.all_body_focus = all_body_focus;
         self.rail_list_clip = rail_list_clip;
@@ -1997,25 +2019,32 @@ impl SettingsWindow {
             }
         }
         if std::mem::take(&mut self.reveal_edit_pending) {
-            if let Some((rect, _)) = self.all_body_focus.iter().find(|(_, t)| *t == input::Target::Edit) {
+            if let Some((_, rect, _)) = &desired_edit {
                 let before = self.scroll_y;
-                let extra = if self.alert_edit.is_some() {
+                let extra = if let Some(draft) = &self.service_edit {
+                    draft.extra_height(gfx, prefs.typeface.as_deref(), rect.right - rect.left)
+                } else if self.alert_edit.is_some() {
                     alert_settings::edit_feedback_height(self.body_view_rect.right - self.body_view_rect.left)
                 } else if self.font_dropdown_open { FONT_ROW_H + 6.0 } else { 0.0 };
-                self.reveal_body_rect(D2D_RECT_F { bottom: rect.bottom + extra, ..*rect });
+                let top = if self.service_edit.is_some() { rect.top - service_settings::FIELD_LABEL_H } else { rect.top };
+                self.reveal_body_rect(D2D_RECT_F { top, bottom: rect.bottom + extra, ..*rect });
                 self.focus_edit_pending = true;
                 if self.scroll_y != before { self.invalidate(); }
             }
         }
 
-        // Position or hide the native Win32 EDIT control outside D2D BeginDraw/EndDraw
-        if let Some((purpose, rect, init_text)) = desired_edit.filter(|_| self.scroll_y == scroll_y) {
+        // Move native controls only after the D2D paint and any scroll adjustment.
+        if let (Some((purpose, _, init_text)), Some(rect)) =
+            (desired_edit.filter(|_| self.scroll_y == scroll_y), self.input.edit_rect)
+        {
             let font_dip = gfx.ui_size(13.0, rect.bottom - rect.top);
-            self.ensure_edit(purpose, rect, &init_text, font_dip);
-            self.sync_edit_font(prefs.typeface.as_deref(), font_dip);
-            if !self.edit_hwnd.0.is_null() {
-                unsafe { let _ = InvalidateRect(self.edit_hwnd, None, true); }
+            let reset = self.edit_purpose != purpose;
+            self.edit_purpose = purpose;
+            self.ensure_edit(purpose, rect, &init_text, font_dip, reset);
+            if let Some(name_rect) = self.input.service_name_rect {
+                self.ensure_edit(EditPurpose::ServiceName, name_rect, "", font_dip, reset);
             }
+            self.sync_edit_font(prefs.typeface.as_deref(), font_dip);
         } else {
             self.hide_edit();
         }
@@ -2074,7 +2103,7 @@ fn draw_taskbar_preview(
     preview_scroll_x: f32,
     hits: &mut Vec<HitRegion>,
 ) -> (f32, D2D_RECT_F, f32, f32) {
-    let pad_y = 3.0;
+    let pad_y = 4.0;
     let dock = D2D_RECT_F { left: x + 12.0, top: y + 36.0, right: x + w - 12.0, bottom: y + 36.0 + bar_h + pad_y * 2.0 };
     draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: dock.bottom + 12.0 });
     let title_rect = D2D_RECT_F { top: y + 8.0, bottom: dock.top - 4.0, ..dock };
@@ -2098,7 +2127,7 @@ fn draw_taskbar_preview(
         pos += width + prefs.gap_after(&item.key) as f32;
     }
     let total_w = cells.last().map_or(0.0, |(_, p, width, _)| p + width);
-    let avail = (clip.right - clip.left).max(1.0);
+    let avail = (clip.right - clip.left - 6.0).max(1.0);
     let max_scroll = (total_w - avail).max(0.0);
     let eff_offset = if preview_scroll_x < 0.0 {
         preview_offset(selected_cell, avail).min(max_scroll)
@@ -2111,51 +2140,44 @@ fn draw_taskbar_preview(
         let btn_w = 24.0;
         let next_btn = D2D_RECT_F { left: dock.right - btn_w, top: y + 7.0, right: dock.right, bottom: dock.top - 5.0 };
         let prev_btn = D2D_RECT_F { left: next_btn.left - 4.0 - btn_w, top: next_btn.top, right: next_btn.left - 4.0, bottom: next_btn.bottom };
-        if eff_offset > 0.5 {
-            draw_button(g, family, pal, prev_btn, "‹", pal.tile, pal.ink);
-            hits.push(HitRegion { rect: prev_btn, action: SettingsAction::ScrollPreview(-1) });
-        } else {
-            draw_disabled_button(g, family, pal, prev_btn, "‹");
-        }
-        if eff_offset + 0.5 < max_scroll {
-            draw_button(g, family, pal, next_btn, "›", pal.tile, pal.ink);
-            hits.push(HitRegion { rect: next_btn, action: SettingsAction::ScrollPreview(1) });
-        } else {
-            draw_disabled_button(g, family, pal, next_btn, "›");
+        for (rect, icon, dir, enabled) in [
+            (prev_btn, Icon::ChevronLeft, -1, eff_offset > 0.5),
+            (next_btn, Icon::ChevronRight, 1, eff_offset + 0.5 < max_scroll),
+        ] {
+            button::icon(g, pal, rect, icon, if enabled { ButtonStyle::Normal } else { ButtonStyle::Disabled });
+            if enabled {
+                hits.push(HitRegion { rect, action: SettingsAction::ScrollPreview(dir) });
+            }
         }
         header_right = prev_btn.left - 8.0;
     }
 
-    draw_text_line(g, family, title, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING, D2D_RECT_F { right: header_right.max(title_rect.left + 80.0), ..title_rect }, hex_color(pal.ink));
-    if selected.is_some_and(|key| !prefs.shown(key)) {
-        draw_text_line(g, family, "此项已隐藏", 11.5, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_TRAILING, D2D_RECT_F { left: (header_right - 96.0).max(x + w * 0.45), right: header_right, ..title_rect }, hex_color(pal.warning));
+    let hidden = selected.is_some_and(|key| !prefs.shown(key));
+    let hint = if hidden { "此项已隐藏" } else { "点击指标可设置" };
+    let hint_w = text_width(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL) + 4.0;
+    if hidden || (!cells.is_empty() && header_right - title_rect.left > hint_w + 120.0) {
+        draw_text_line(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
+            D2D_RECT_F { left: header_right - hint_w, right: header_right, ..title_rect },
+            hex_color(if hidden { pal.warning } else { pal.muted }));
+        header_right -= hint_w + 8.0;
     }
+    draw_text_line(g, family, title, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING, D2D_RECT_F { right: header_right, ..title_rect }, hex_color(pal.ink));
 
-    let start = clip.left - eff_offset;
+    let start = clip.left + 3.0 - eff_offset;
     unsafe {
         g.dc_target.PushAxisAlignedClip(&clip, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
     let cell_top = dock.top + pad_y;
+    let mut left_pad = 2.0;
     for (item, pos, width, chosen) in cells {
         let px = start + pos;
-        let cell = D2D_RECT_F { left: px, top: cell_top, right: px + width, bottom: cell_top + bar_h };
+        // Extend the hit area into the gap without shifting the preview.
+        let right_pad = (prefs.gap_after(&item.key) as f32 * 0.5 - 1.0).clamp(0.0, 2.0);
+        let cell = D2D_RECT_F { left: px - left_pad, top: cell_top, right: px + width + right_pad, bottom: cell_top + bar_h };
+        left_pad = right_pad;
         if let Some(rect) = clip_rect(cell, clip) {
-            draw_strip_item(g, item, prefs, px, cell_top, width, bar_h, light, false, false, 0.0);
-            if chosen {
-                fill_round(
-                    g,
-                    D2D_RECT_F {
-                        left: cell.left + 2.0,
-                        top: dock.bottom - 2.5,
-                        right: (cell.right - 2.0).max(cell.left + 4.0),
-                        bottom: dock.bottom - 0.5,
-                    },
-                    1.0,
-                    hex_color(bar_pal.accent),
-                );
-            }
+            draw_strip_item(g, item, prefs, px, cell_top, width, bar_h, light, false, chosen, 0.0);
             hits.push(HitRegion { rect, action: SettingsAction::SelectPage(Some(item.key.clone())) });
         }
     }
@@ -2234,13 +2256,13 @@ fn draw_general_settings_page(
     );
     draw_row_divider(g, pal, x + 14.0, y + 196.0, w - 28.0);
     draw_toggle_setting(
-        g, family, pal, "登录 Windows 时自动启动", starts_on_login(),
+        g, family, pal, "开机自动启动", starts_on_login(),
         x + 14.0, y + 202.0, w - 28.0, hits, SettingsAction::ToggleLogin,
     );
     draw_row_divider(g, pal, x + 14.0, y + 244.0, w - 28.0);
     let iv_idx = match prefs.interval { 1 => 0, 5 => 2, _ => 1 };
     draw_choice_setting(
-        g, family, pal, "系统采样间隔", &["1 秒", "2 秒", "5 秒"], iv_idx,
+        g, family, pal, "刷新间隔", &["1 秒", "2 秒", "5 秒"], iv_idx,
         x + 14.0, y + 250.0, w - 28.0, hits, |i| SettingsAction::SetInterval([1, 2, 5][i]),
     );
     y += card1_h + 16.0;
@@ -2271,17 +2293,16 @@ fn draw_general_settings_page(
         .and_then(|k| fonts.iter().find(|f| f.key == k).map(|f| f.display.as_str()))
         .unwrap_or("系统默认");
     let picker_rect = D2D_RECT_F { left: (x + w - 270.0).max(x + 128.0), top: y + 10.0, right: x + w - 50.0, bottom: y + 42.0 };
-    draw_button_face(g, picker_rect, pal.input,
-        if dropdown_open { pal.accent } else { pal.input_border });
+    let picker_fg = button::face(g, pal, picker_rect, ButtonStyle::choice(dropdown_open));
     draw_text_line(
         g, family, chosen_label, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
         D2D_RECT_F { left: picker_rect.left + 10.0, right: picker_rect.right - 26.0, ..picker_rect },
-        hex_color(pal.ink),
+        hex_color(picker_fg),
     );
     draw_vector_icon(
-        g, Icon::ChevronDown, 12.0,
+        g, if dropdown_open { Icon::ChevronUp } else { Icon::ChevronDown }, 12.0,
         D2D_RECT_F { left: picker_rect.right - 24.0, right: picker_rect.right - 4.0, ..picker_rect },
-        hex_color(pal.muted),
+        hex_color(picker_fg),
     );
     hits.push(HitRegion { rect: picker_rect, action: SettingsAction::ToggleFontDropdown });
 
@@ -2330,31 +2351,27 @@ fn draw_general_settings_page(
                 hex_color(pal.muted),
             );
         } else {
-            let (selected_bg, selected_fg) = selected_colors(pal);
             let mut draw_font_row = |idx: usize, key: Option<&str>, display: &str, preview_txt: &str, is_sel: bool| {
-                let fy = list_rect.top + idx as f32 * FONT_ROW_H - clamped_scroll;
-                let row = D2D_RECT_F { left: list_rect.left + 4.0, top: fy, right: list_rect.right - row_right_pad, bottom: fy + 30.0 };
+                let fy = list_rect.top + idx as f32 * FONT_ROW_H - clamped_scroll + 3.0;
+                let row = D2D_RECT_F { left: list_rect.left + 4.0, top: fy, right: list_rect.right - row_right_pad, bottom: fy + button::HEIGHT };
                 if row.bottom <= list_rect.top || row.top >= list_rect.bottom
                     || row.bottom <= viewport.top || row.top >= viewport.bottom
                 {
                     return;
                 }
-                if is_sel {
-                    fill_round(g, row, 6.0, hex_color(selected_bg));
-                }
+                let fg = button::segment(g, pal, row, is_sel);
                 draw_text_line(
                     g, key, display, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
                     D2D_RECT_F { left: row.left + 8.0, top: row.top, right: row.right - 120.0, bottom: row.bottom },
-                    hex_color(if is_sel { selected_fg } else { pal.ink }),
+                    hex_color(fg),
                 );
                 draw_text_line(
                     g, key, preview_txt, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
                     D2D_RECT_F { left: row.right - 118.0, right: row.right - 8.0, ..row },
-                    hex_color(if is_sel { selected_fg } else { pal.muted }),
+                    hex_color(if is_sel { fg } else { pal.muted }),
                 );
                 if font_cursor == Some(idx) {
-                    stroke_round_w(g, D2D_RECT_F { top: row.top + 1.0, bottom: row.bottom - 1.0, ..row },
-                        6.0, hex_color(pal.accent), 2.0);
+                    button::draw_feedback(g, pal, row, button::Feedback::Focus, None);
                 }
                 if let Some(clipped) = clip_rect(row, list_rect) {
                     hits.push(HitRegion {
@@ -2397,12 +2414,12 @@ fn draw_general_settings_page(
     let fy = y + 48.0 + drop_h;
     draw_row_divider(g, pal, x + 14.0, fy, w - 28.0);
     draw_choice_setting(
-        g, family, pal, "任务栏字重", &["常规", "半粗", "粗体"], prefs.strip_weight as usize,
+        g, family, pal, "任务栏字体粗细", &["常规", "半粗", "粗体"], prefs.strip_weight as usize,
         x + 14.0, fy + 6.0, w - 28.0, hits, |i| SettingsAction::SetStripWeight(i as i32),
     );
     draw_row_divider(g, pal, x + 14.0, fy + 48.0, w - 28.0);
     draw_toggle_setting(
-        g, family, pal, "统一任务栏字号（保留单项设置）", prefs.uniform_strip_font,
+        g, family, pal, "统一任务栏字号（保留单独设置）", prefs.uniform_strip_font,
         x + 14.0, fy + 54.0, w - 28.0, hits, SettingsAction::ToggleUniformFont,
     );
     draw_row_divider(g, pal, x + 14.0, fy + 96.0, w - 28.0);
@@ -2473,56 +2490,28 @@ fn draw_general_settings_page(
     y += card4_h + 16.0;
 
     if pending_exit_confirm {
-        let cancel_w = (text_width(g, family, "取消", 12.0, DWRITE_FONT_WEIGHT_NORMAL) + 26.0).max(66.0);
+        let cancel_w = (text_width(g, family, "取消", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(66.0);
         let confirm_w = (text_width(g, family, "确认退出", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(88.0);
         let cancel_btn = D2D_RECT_F { left: x + w - cancel_w, top: y + 5.0, right: x + w, bottom: y + 35.0 };
         let confirm_btn = D2D_RECT_F { left: cancel_btn.left - 8.0 - confirm_w, top: y + 5.0, right: cancel_btn.left - 8.0, bottom: y + 35.0 };
         draw_wrapped_text(
-            g, family, "确认退出 StatBar？退出后任务栏监控将停止。", 11.5,
+            g, family, "确定退出 StatBar？退出后任务栏不再显示监控。", 11.5,
             D2D_RECT_F { left: x, top: y, right: (confirm_btn.left - 10.0).max(x + 80.0), bottom: y + 40.0 },
             pal.danger,
         );
-        draw_button(g, family, pal, confirm_btn, "确认退出", pal.card, pal.danger);
-        draw_button(g, family, pal, cancel_btn, "取消", pal.tile, pal.ink);
+        button::text(g, family, pal, confirm_btn, "确认退出", ButtonStyle::Danger);
+        button::text(g, family, pal, cancel_btn, "取消", ButtonStyle::Normal);
         hits.push(HitRegion { rect: confirm_btn, action: SettingsAction::ExitApp });
         hits.push(HitRegion { rect: cancel_btn, action: SettingsAction::CancelExitApp });
     } else {
-        let exit_w = (text_width(g, family, "退出程序", 12.0, DWRITE_FONT_WEIGHT_NORMAL) + 28.0).max(90.0);
-        draw_wrapped_text(g, family, "关闭设置窗口后继续后台运行。所有指标隐藏时暂停常规采集，已启用告警所需的数据仍按需采集。", 11.5,
+        let exit_w = (text_width(g, family, "退出程序", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(90.0);
+        draw_wrapped_text(g, family, "关闭窗口后仍在后台运行。全部隐藏时暂停监测，已开启的提醒除外。", 11.5,
             D2D_RECT_F { left: x, top: y, right: x + w - exit_w - 8.0, bottom: y + 40.0 }, pal.muted);
         let exit_btn = D2D_RECT_F { left: x + w - exit_w, top: y + 5.0, right: x + w, bottom: y + 35.0 };
-        draw_button(g, family, pal, exit_btn, "退出程序", pal.card, pal.danger);
+        button::text(g, family, pal, exit_btn, "退出程序", ButtonStyle::Danger);
         hits.push(HitRegion { rect: exit_btn, action: SettingsAction::RequestExitApp });
     }
     (y + 48.0, font_list_rect, font_max_scroll, total_rows)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_ping_settings(
-    g: &Graphics, family: Option<&str>, pal: &Palette, x: f32, w: f32, mut y: f32,
-    draft: &str, feedback: Option<&str>, hits: &mut Vec<HitRegion>,
-    desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
-) -> f32 {
-    y = section_label(g, family, pal, "网络延迟检测目标", x, y);
-    let hint_bottom = if w < 400.0 { 112.0 } else { 94.0 };
-    let card = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + hint_bottom + 48.0 };
-    draw_card(g, pal, card);
-    let left = x + 14.0;
-    let right = card.right - 14.0;
-    let save = D2D_RECT_F { left: right - 76.0, top: y + 10.0, right, bottom: y + 42.0 };
-    let input = D2D_RECT_F { left, top: save.top, right: save.left - 8.0, bottom: save.bottom };
-    *desired_edit = Some((EditPurpose::PingTarget, input, draft.into()));
-    draw_button(g, family, pal, save, "保存目标", pal.tile, pal.accent);
-    hits.push(HitRegion { rect: save, action: SettingsAction::SavePingTarget });
-    draw_wrapped_text(g, family,
-        "仅在网络详情打开或启用延迟告警时检测。留空仅检测默认网关；自定义域名使用系统 DNS 解析，并向所设目标发送 ICMP 请求。",
-        11.5, D2D_RECT_F { left, top: y + 46.0, right, bottom: y + hint_bottom - 4.0 }, pal.muted);
-    if let Some(message) = feedback {
-        draw_wrapped_text(g, family, message, 11.5,
-            D2D_RECT_F { left, top: y + hint_bottom, right, bottom: card.bottom - 4.0 },
-            if message.starts_with("无效") { pal.danger } else { pal.accent });
-    }
-    card.bottom + 16.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2550,7 +2539,7 @@ fn draw_item_settings_page(
 ) -> f32 {
     // 1. Network item
     if item.key == "system:NET" {
-        y = section_label(g, family, pal, "任务栏读数", x, y);
+        y = section_label(g, family, pal, "任务栏显示", x, y);
         let inner_w = w - 28.0;
         let show_arrows = !prefs.hide_network_arrows;
         let custom_colors = show_arrows && prefs.network_arrow_color_mode == 2;
@@ -2651,12 +2640,12 @@ fn draw_item_settings_page(
         y += 112.0;
 
         y = draw_history_card(g, family, pal, prefs, &item.key, x, w, y, hits);
-        return draw_style_actions(g, family, pal, &item.key, x, w, y, has_undo, style_feedback, hits);
+        return draw_style_actions(g, family, pal, prefs, &item.key, x, w, y, has_undo, style_feedback, hits);
     }
 
     // 2. Weather item
     if item.key == "weather" {
-        y = section_label(g, family, pal, "任务栏读数", x, y);
+        y = section_label(g, family, pal, "任务栏显示", x, y);
         draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 104.0 });
         draw_choice_setting(
             g, family, pal, "天气图标", &["关闭", "静态", "动态"], prefs.weather_icon_mode as usize,
@@ -2691,14 +2680,8 @@ fn draw_item_settings_page(
         y += sh + 16.0;
 
         y = section_label(g, family, pal, "天气位置", x, y);
-        let res_count = weather.search_results.len();
-        let extra_h = if res_count > 0 {
-            res_count as f32 * 32.0 + 10.0
-        } else if weather.search_status.is_some() {
-            28.0
-        } else {
-            0.0
-        };
+        let extra_h = weather.search_results.len() as f32 * 34.0
+            + if weather.search_status.is_some() { 28.0 } else { 0.0 };
         let loc_h = 54.0 + extra_h;
         draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + loc_h });
         let search_lbl = if weather.searching { "搜索中…" } else { "搜索" };
@@ -2706,10 +2689,9 @@ fn draw_item_settings_page(
         let edit_rect = D2D_RECT_F { left: x + 14.0, top: y + 12.0, right: x + w - 24.0 - search_w, bottom: y + 42.0 };
         *desired_edit = Some((EditPurpose::CitySearch, edit_rect, city_query.to_string()));
         let search_btn = D2D_RECT_F { left: x + w - 14.0 - search_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
-        if weather.searching || !rect_fits(edit_rect, view_rect) {
-            draw_disabled_button(g, family, pal, search_btn, search_lbl);
-        } else {
-            draw_primary_button(g, family, pal, search_btn, search_lbl);
+        let enabled = !weather.searching && rect_fits(edit_rect, view_rect);
+        button::text(g, family, pal, search_btn, search_lbl, ButtonStyle::submit(enabled));
+        if !weather.searching {
             hits.push(HitRegion { rect: search_btn, action: SettingsAction::SearchCity });
         }
 
@@ -2720,19 +2702,20 @@ fn draw_item_settings_page(
                 D2D_RECT_F { left: x + 16.0, top: ry, right: x + w - 16.0, bottom: ry + 22.0 },
                 hex_color(pal.muted),
             );
+            ry += 28.0;
         }
         for city in &weather.search_results {
-            let crow = D2D_RECT_F { left: x + 14.0, top: ry, right: x + w - 14.0, bottom: ry + 28.0 };
-            fill_round(g, crow, 5.0, hex_color(pal.tile));
+            let crow = D2D_RECT_F { left: x + 14.0, top: ry, right: x + w - 14.0, bottom: ry + 30.0 };
             draw_text_line(
                 g, family, &city.display_label(), 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: crow.left + 10.0, top: crow.top, right: crow.right - 10.0, bottom: crow.bottom },
+                D2D_RECT_F { left: crow.left + 6.0, right: crow.right - 28.0, ..crow },
                 hex_color(pal.ink),
             );
+            draw_vector_icon(g, Icon::ChevronRight, 13.0, D2D_RECT_F { left: crow.right - 24.0, ..crow }, hex_color(pal.muted));
             hits.push(HitRegion { rect: crow, action: SettingsAction::PickCity(city.clone()) });
-            ry += 32.0;
+            ry += 34.0;
         }
-        return draw_style_actions(g, family, pal, &item.key, x, w, y + loc_h + 14.0, has_undo, style_feedback, hits);
+        return draw_style_actions(g, family, pal, prefs, &item.key, x, w, y + loc_h + 14.0, has_undo, style_feedback, hits);
     }
 
     if let Some(dev_id) = item.key.strip_prefix("power:") {
@@ -2742,11 +2725,7 @@ fn draw_item_settings_page(
         let edit_rect = D2D_RECT_F { left: x + 14.0, top: y + 12.0, right: x + w - 24.0 - save_w, bottom: y + 42.0 };
         *desired_edit = Some((EditPurpose::PowerAlias, edit_rect, alias_draft.to_string()));
         let save_btn = D2D_RECT_F { left: x + w - 14.0 - save_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
-        if rect_fits(edit_rect, view_rect) {
-            draw_primary_button(g, family, pal, save_btn, "保存简称");
-        } else {
-            draw_disabled_button(g, family, pal, save_btn, "保存简称");
-        }
+        button::text(g, family, pal, save_btn, "保存简称", ButtonStyle::submit(rect_fits(edit_rect, view_rect)));
         hits.push(HitRegion { rect: save_btn, action: SettingsAction::SavePowerAlias(dev_id.into()) });
         draw_wrapped_text(
             g, family, feedback.unwrap_or("建议 3 个汉字或 6 个英文字母；留空保存可恢复默认名称。"), 11.5,
@@ -2756,7 +2735,7 @@ fn draw_item_settings_page(
         let manage_lbl = "管理电池与外设";
         let manage_w = (text_width(g, family, manage_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(124.0);
         let manage_btn = D2D_RECT_F { left: x + 14.0, top: y + 80.0, right: x + 14.0 + manage_w, bottom: y + 110.0 };
-        draw_button(g, family, pal, manage_btn, manage_lbl, pal.card, pal.accent);
+        button::text(g, family, pal, manage_btn, manage_lbl, ButtonStyle::Normal);
         hits.push(HitRegion { rect: manage_btn, action: SettingsAction::SelectPage(Some(DEVICES_KEY.into())) });
         y += 138.0;
     }
@@ -2796,7 +2775,7 @@ fn draw_item_settings_page(
 
     if is_token {
         draw_text_line(
-            g, family, "Token 数量用文字显示。接入订阅额度后，每个周期都可配置独立图形。", 12.0,
+            g, family, "Token 用量仅用文字显示；接入订阅额度后，各周期可单独设置图形。", 12.0,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
             D2D_RECT_F { left: x + 14.0, top: ay, right: x + w - 14.0, bottom: ay + 24.0 },
             hex_color(pal.muted),
@@ -2813,11 +2792,7 @@ fn draw_item_settings_page(
             let sy = ay + (i / columns) as f32 * 72.0;
             let srect = D2D_RECT_F { left: sx, top: sy, right: sx + card_w, bottom: sy + 64.0 };
             let active = k == kind;
-            let (selected_bg, selected_fg) = selected_colors(pal);
-            let bg = if active { selected_bg } else { pal.tile };
-            let edge = if active { pal.accent } else { pal.input_border };
-            fill_round(g, srect, 6.0, hex_color(bg));
-            stroke_round_w(g, srect, 6.0, hex_color(edge), if active { 1.5 } else { 1.0 });
+            let fg = button::choice_surface(g, pal, srect, active);
             let sample_rect = D2D_RECT_F { left: sx + 4.0, top: sy + 4.0, right: sx + card_w - 4.0, bottom: sy + 38.0 };
             fill_round(g, sample_rect, 6.0, hex_color(bar_pal.preview_bg));
             unsafe {
@@ -2837,7 +2812,7 @@ fn draw_item_settings_page(
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 D2D_RECT_F { top: srect.top + 39.0, bottom: srect.top + 63.0, ..srect },
-                hex_color(if active { selected_fg } else { pal.ink }),
+                hex_color(fg),
             );
             hits.push(HitRegion { rect: srect, action: SettingsAction::SetShape(item.key.clone(), k) });
         }
@@ -2948,25 +2923,25 @@ fn draw_item_settings_page(
             D2D_RECT_F { left: x + 14.0, top: y + 10.0, right: manage_btn.left - 10.0, bottom: y + 44.0 },
             hex_color(pal.muted),
         );
-        draw_button(g, family, pal, manage_btn, manage_lbl, pal.card, pal.accent);
+        button::text(g, family, pal, manage_btn, manage_lbl, ButtonStyle::Normal);
         hits.push(HitRegion { rect: manage_btn, action: SettingsAction::SelectPage(Some(SOURCES_KEY.into())) });
         y += 70.0;
     }
 
-    draw_style_actions(g, family, pal, &item.key, x, w, y, has_undo, style_feedback, hits)
+    draw_style_actions(g, family, pal, prefs, &item.key, x, w, y, has_undo, style_feedback, hits)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_style_actions(
-    g: &Graphics, family: Option<&str>, pal: &Palette, key: &str,
+    g: &Graphics, family: Option<&str>, pal: &Palette, prefs: &Prefs, key: &str,
     x: f32, w: f32, mut y: f32, has_undo: bool, feedback: Option<&str>,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
     if !Prefs::is_readout(key) {
         for hint in [
-            "批量操作包含隐藏仪表，不含网络、天气和 Token 读数。",
-            "应用时保留右侧间距、其他形状尺寸和统一字号下的单项字号。",
-            "恢复默认会清除仪表覆盖和公共尺寸，不改变采集与显隐。",
+            "批量修改也会同步到已隐藏的图形项，不影响网络、天气和 Token 文字。",
+            "应用到全部时会保留右侧间距、其他图形尺寸，以及统一字号下的单独字号。",
+            "恢复默认会重置各图形样式和默认尺寸，不影响监测设置和显示状态。",
         ] {
             let lines = (text_width(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL) / (w - 12.0).max(1.0)).ceil().max(1.0);
             let height = 20.0 * lines;
@@ -2978,18 +2953,26 @@ fn draw_style_actions(
     }
     let rev_w = (text_width(g, family, "还原此项样式", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(108.0);
     let rev_btn = D2D_RECT_F { left: x, top: y, right: x + rev_w, bottom: y + 30.0 };
-    draw_button(g, family, pal, rev_btn, "还原此项样式", pal.card, pal.ink);
-    hits.push(HitRegion { rect: rev_btn, action: SettingsAction::RevertItem(key.into()) });
+    if prefs.can_revert_item(key) {
+        button::text(g, family, pal, rev_btn, "还原此项样式", ButtonStyle::Normal);
+        hits.push(HitRegion { rect: rev_btn, action: SettingsAction::RevertItem(key.into()) });
+    } else {
+        button::text(g, family, pal, rev_btn, "还原此项样式", ButtonStyle::Disabled);
+    }
     if !Prefs::is_readout(key) {
-        let all_w = (text_width(g, family, "应用到全部仪表", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(118.0);
-        let rst_w = (text_width(g, family, "恢复全部仪表默认", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(126.0);
+        let all_w = (text_width(g, family, "应用到全部", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(96.0);
+        let rst_w = (text_width(g, family, "全部恢复默认", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(108.0);
         if rev_w + 12.0 + rst_w + 8.0 + all_w > w { y += 38.0; }
         let all_btn = D2D_RECT_F { left: x + w - all_w, top: y, right: x + w, bottom: y + 30.0 };
-        draw_primary_button(g, family, pal, all_btn, "应用到全部仪表");
+        button::text(g, family, pal, all_btn, "应用到全部", ButtonStyle::Primary);
         hits.push(HitRegion { rect: all_btn, action: SettingsAction::ApplyAll(key.into()) });
         let rst_btn = D2D_RECT_F { left: all_btn.left - 8.0 - rst_w, top: y, right: all_btn.left - 8.0, bottom: y + 30.0 };
-        draw_button(g, family, pal, rst_btn, "恢复全部仪表默认", pal.card, pal.ink);
-        hits.push(HitRegion { rect: rst_btn, action: SettingsAction::ResetAllStyles });
+        if prefs.can_reset_all_styles() {
+            button::text(g, family, pal, rst_btn, "全部恢复默认", ButtonStyle::Normal);
+            hits.push(HitRegion { rect: rst_btn, action: SettingsAction::ResetAllStyles });
+        } else {
+            button::text(g, family, pal, rst_btn, "全部恢复默认", ButtonStyle::Disabled);
+        }
     }
     y += 38.0;
     if let Some(text) = feedback {
@@ -3001,9 +2984,9 @@ fn draw_style_actions(
         y += 28.0;
     }
     if has_undo {
-        let undo_w = (text_width(g, family, "撤销批量操作", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(112.0);
+        let undo_w = (text_width(g, family, "撤销批量修改", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(112.0);
         let undo_btn = D2D_RECT_F { left: x + w - undo_w, top: y, right: x + w, bottom: y + 30.0 };
-        draw_button(g, family, pal, undo_btn, "撤销批量操作", pal.card, pal.accent);
+        button::text(g, family, pal, undo_btn, "撤销批量修改", ButtonStyle::Normal);
         hits.push(HitRegion { rect: undo_btn, action: SettingsAction::UndoStyles });
         y += 34.0;
     }
@@ -3038,7 +3021,7 @@ fn draw_devices_page(
     let header = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + header_h };
     draw_card(g, pal, header);
     let restore_lbl = format!("恢复已移除 ({removed})");
-    let restore_w = (text_width(g, family, &restore_lbl, 12.0, DWRITE_FONT_WEIGHT_NORMAL) + 24.0).max(118.0);
+    let restore_w = (text_width(g, family, &restore_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 24.0).max(118.0);
     let restore = D2D_RECT_F { left: x + w - 14.0 - restore_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
     draw_text_line(
         g, family, &status, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3046,7 +3029,7 @@ fn draw_devices_page(
         hex_color(pal.ink),
     );
     if removed > 0 {
-        draw_button(g, family, pal, restore, &restore_lbl, pal.tile, pal.accent);
+        button::text(g, family, pal, restore, &restore_lbl, ButtonStyle::Normal);
         hits.push(HitRegion { rect: restore, action: SettingsAction::RestoreRemovedBatteries });
     }
     if let Some(msg) = feedback {
@@ -3057,7 +3040,7 @@ fn draw_devices_page(
     }
     y = draw_low_battery_card(g, family, pal, prefs, x, w, y + header_h + 16.0, hits);
     let rect = D2D_RECT_F { left: x, top: y, right: x + 158.0, bottom: y + 34.0 };
-    draw_button(g, family, pal, rect, "电脑电源弹窗设置", pal.card, pal.ink);
+    button::text(g, family, pal, rect, "电池弹窗设置", ButtonStyle::Normal);
     hits.push(HitRegion { rect, action: SettingsAction::SelectPage(Some("power:pc".into())) });
     y += 48.0;
     y = section_label(g, family, pal, "设备列表 · 隐藏仅影响任务栏", x, y);
@@ -3073,13 +3056,12 @@ fn draw_devices_page(
         draw_card(g, pal, row);
         let icon = item_icon(&src.key, &src.name);
         let badge = D2D_RECT_F { left: x + 14.0, top: y + 16.0, right: x + 42.0, bottom: y + 44.0 };
-        fill_round(g, badge, 6.0, hex_color(pal.tile));
-        draw_vector_icon(g, icon, 15.0, badge, hex_color(pal.muted));
+        draw_vector_icon(g, icon, 17.0, badge, hex_color(pal.accent));
         let shown = prefs.shown(&src.key);
         let show_lbl = if shown { "隐藏" } else { "显示" };
         let detail_w = (text_width(g, family, "详情", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 34.0).max(66.0);
-        let alias_w = (text_width(g, family, "改简称", 12.0, DWRITE_FONT_WEIGHT_NORMAL) + 22.0).max(62.0);
-        let show_w = (text_width(g, family, show_lbl, 12.0, DWRITE_FONT_WEIGHT_NORMAL) + 22.0).max(52.0);
+        let alias_w = (text_width(g, family, "改简称", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(62.0);
+        let show_w = (text_width(g, family, show_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(52.0);
         let detail = D2D_RECT_F { left: x + w - 14.0 - detail_w, top: y + 15.0, right: x + w - 14.0, bottom: y + 45.0 };
         let alias = D2D_RECT_F { left: detail.left - 6.0 - alias_w, right: detail.left - 6.0, ..detail };
         let show = D2D_RECT_F { left: alias.left - 6.0 - show_w, right: alias.left - 6.0, ..detail };
@@ -3101,9 +3083,9 @@ fn draw_devices_page(
         if text_width(g, family, &reading, 11.5, DWRITE_FONT_WEIGHT_NORMAL) > (reading_rect.right - reading_rect.left) {
             tooltips.push((reading_rect, reading));
         }
-        draw_button(g, family, pal, show, show_lbl, pal.tile, pal.ink);
-        draw_button(g, family, pal, alias, "改简称", pal.tile, pal.ink);
-        draw_detail_button(g, family, pal, detail, "详情");
+        button::text(g, family, pal, show, show_lbl, ButtonStyle::Normal);
+        button::text(g, family, pal, alias, "改简称", ButtonStyle::Normal);
+        button::text(g, family, pal, detail, "详情", ButtonStyle::Link);
         hits.extend([
             HitRegion { rect: show, action: SettingsAction::ToggleItem(src.key.clone()) },
             HitRegion { rect: alias, action: SettingsAction::SelectPage(Some(src.key.clone())) },
@@ -3127,10 +3109,10 @@ fn draw_ai_sources_page(
     hits: &mut Vec<HitRegion>,
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
 ) -> f32 {
-    y = section_label(g, family, pal, "Magpie 本机网关", x, y);
+    y = section_label(g, family, pal, "本机 Magpie 服务", x, y);
     let loading = ai.is_loading();
     let (status, status_color) = if loading {
-        ("正在读取 Magpie…".into(), pal.muted)
+        ("正在连接 Magpie…".into(), pal.muted)
     } else if ai.connected {
         (format!("已连接 · {} 个账号有额度或余额", ai.services.len()), pal.success)
     } else if ai.gateway_reachable() {
@@ -3140,7 +3122,7 @@ fn draw_ai_sources_page(
     };
     let text_w = (w - 28.0).max(80.0);
     let mut info_lines: Vec<(String, &str, f32)> = Vec::new();
-    let hint = "仅显示 Magpie 返回的账号和网关用量。若缺少 Antigravity 等服务，请先在 Magpie 添加对应账号，再刷新。";
+    let hint = "只显示有可用额度或余额的订阅账号，没有数据或出错的账号会自动隐藏。";
     info_lines.push((hint.into(), pal.muted, wrapped_height(g, family, hint, 11.5, text_w)));
     for msg in &ai.warnings {
         info_lines.push((msg.clone(), pal.warning, wrapped_height(g, family, msg, 11.5, text_w)));
@@ -3152,9 +3134,9 @@ fn draw_ai_sources_page(
     let refresh_w = (text_width(g, family, refresh_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 24.0).max(82.0);
     let refresh = D2D_RECT_F { left: x + w - 14.0 - refresh_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
     if loading {
-        draw_disabled_button(g, family, pal, refresh, refresh_lbl);
+        button::text(g, family, pal, refresh, refresh_lbl, ButtonStyle::Disabled);
     } else {
-        draw_button(g, family, pal, refresh, refresh_lbl, pal.card, pal.accent);
+        button::text(g, family, pal, refresh, refresh_lbl, ButtonStyle::Primary);
         hits.push(HitRegion { rect: refresh, action: SettingsAction::RefreshAi });
     }
     let status_rect = D2D_RECT_F { left: x + 14.0, right: (refresh.left - 10.0).max(x + 80.0), ..refresh };
@@ -3176,7 +3158,7 @@ fn draw_ai_sources_page(
     }
     draw_row_divider(g, pal, x + 14.0, row_y + 2.0, w - 28.0);
     draw_toggle_setting(
-        g, family, pal, "额度显示已用百分比（关闭时显示剩余）", prefs.show_used_quota,
+        g, family, pal, "显示已用比例（关闭则显示剩余）", prefs.show_used_quota,
         x + 14.0, row_y + 8.0, w - 28.0, hits, SettingsAction::ToggleShowUsedQuota,
     );
     draw_row_divider(g, pal, x + 14.0, row_y + 50.0, w - 28.0);
@@ -3205,23 +3187,24 @@ fn draw_history_card(
     let has_axis = matches!(key, "system:CPU" | "system:MEM" | "system:GPU");
     let h = if has_axis { 104.0 } else { 56.0 };
     draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h });
-    let period_idx = match prefs.period_seconds(key) {
-        30 => 0,
-        300 => 2,
-        _ => 1,
-    };
+    let current_secs = prefs.period_seconds(key);
+    let period_idx = crate::config::HISTORY_PERIODS
+        .iter()
+        .position(|p| p.secs == current_secs)
+        .unwrap_or(2);
+    let labels: [&str; 6] = crate::config::HISTORY_PERIODS.map(|p| p.short_label);
     let key_owned = key.to_string();
     draw_choice_setting(
-        g, family, pal, "趋势范围", &["30 秒", "2 分钟", "5 分钟"], period_idx,
+        g, family, pal, "趋势范围", &labels, period_idx,
         x + 14.0, y + 10.0, w - 28.0, hits,
-        |i| SettingsAction::SetHistoryPeriod(key_owned.clone(), [30, 120, 300][i]),
+        |i| SettingsAction::SetHistoryPeriod(key_owned.clone(), crate::config::HISTORY_PERIODS[i].secs as i32),
     );
     if has_axis {
         draw_row_divider(g, pal, x + 14.0, y + 52.0, w - 28.0);
         let fixed = prefs.fixed_scale.iter().any(|k| k == key);
         let key2 = key.to_string();
         draw_choice_setting(
-            g, family, pal, "纵轴上限", &["自动", "100%"], usize::from(fixed),
+            g, family, pal, "图表上限", &["自动", "100%"], usize::from(fixed),
             x + 14.0, y + 58.0, w - 28.0, hits,
             |i| SettingsAction::SetFixedScale(key2.clone(), i == 1),
         );
@@ -3360,9 +3343,6 @@ fn draw_row_divider(g: &Graphics, pal: &Palette, x: f32, y: f32, w: f32) {
 }
 
 fn rail_item_caption(key: &str, title: &str) -> String {
-    if key == "power:pc" {
-        return title.strip_prefix("电源 · ").unwrap_or(title).to_string();
-    }
     if key.starts_with("power:") {
         return title.strip_prefix("设备电量 · ").unwrap_or(title).to_string();
     }
@@ -3461,7 +3441,7 @@ fn draw_low_battery_card(
             g,
             family,
             pal,
-            "提醒阈值",
+            "提醒电量",
             &["10%", "15%", "20%", "25%", "30%"],
             sel,
             x + 14.0,
@@ -3471,10 +3451,10 @@ fn draw_low_battery_card(
             |i| SettingsAction::SetLowBatteryThreshold(thresholds[i]),
         );
         draw_row_divider(g, pal, x + 14.0, y + 100.0, w - 28.0);
-        draw_wrapped_text(g, family, "充电时不提醒；降至 10% 时可再次提醒。", 11.5,
+        draw_wrapped_text(g, family, "充电时不提醒；降到 10% 时会再提醒一次。", 11.5,
             D2D_RECT_F { left: x + 14.0, top: y + 106.0, right: x + w - 104.0, bottom: y + 138.0 }, pal.muted);
         let test_btn = D2D_RECT_F { left: x + w - 94.0, top: y + 107.0, right: x + w - 14.0, bottom: y + 137.0 };
-        draw_button(g, family, pal, test_btn, "测试通知", pal.card, pal.accent);
+        button::text(g, family, pal, test_btn, "测试通知", ButtonStyle::Normal);
         hits.push(HitRegion {
             rect: test_btn,
             action: SettingsAction::TestLowBatteryAlert,
@@ -3520,6 +3500,24 @@ fn wrapped_height(g: &Graphics, family: Option<&str>, text: &str, size: f32, max
     lines * (size * g.ui_font_scale + 7.5).max(19.0)
 }
 
+fn multiline_wrapped_height(g: &Graphics, family: Option<&str>, text: &str, size: f32, max_w: f32) -> f32 {
+    let line_h = (size * g.ui_font_scale + 7.5).max(19.0);
+    let lines: f32 = text
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                1.0
+            } else {
+                (text_width(g, family, line, size, DWRITE_FONT_WEIGHT_NORMAL) / max_w.max(1.0))
+                    .ceil()
+                    .max(1.0)
+            }
+        })
+        .sum::<f32>()
+        .max(1.0);
+    lines * line_h
+}
+
 fn text_width(g: &Graphics, family: Option<&str>, text: &str, size: f32,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT) -> f32 {
     let size = size * g.ui_font_scale;
@@ -3534,7 +3532,7 @@ fn grid_columns(width: f32, card_width: f32, gap: f32, count: usize) -> usize {
 
 
 fn feedback_color<'a>(pal: &'a Palette, text: &str) -> &'a str {
-    if text.contains("失败") || text.contains("无法") {
+    if text.contains("失败") || text.contains("无法") || text.starts_with("无效") {
         pal.danger
     } else if text.starts_with('已') {
         pal.success
@@ -3552,45 +3550,23 @@ fn section_label(g: &Graphics, family: Option<&str>, pal: &Palette, text: &str, 
     y + 32.0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_rail_cat(
     g: &Graphics,
     family: Option<&str>,
     pal: &Palette,
     rect: D2D_RECT_F,
     icon: Icon,
-    badge_hex: &str,
     name: &str,
     selected: bool,
 ) {
-    let (selected_bg, selected_fg) = selected_colors(pal);
-    let badge_hex = if selected { selected_fg } else { badge_hex };
-    if selected {
-        fill_round(g, rect, 8.0, hex_color(selected_bg));
-        fill_round(
-            g,
-            D2D_RECT_F {
-                left: rect.left,
-                top: rect.top + 8.0,
-                right: rect.left + 3.0,
-                bottom: rect.bottom - 8.0,
-            },
-            1.5,
-            hex_color(badge_hex),
-        );
-    }
+    let fg = button::segment(g, pal, rect, selected);
+    let badge_hex = if selected { fg } else { pal.accent };
     let badge = D2D_RECT_F {
         left: rect.left + 7.0,
         top: rect.top + 6.0,
         right: rect.left + 31.0,
         bottom: rect.bottom - 6.0,
     };
-    fill_round(
-        g,
-        badge,
-        6.0,
-        hex_color(if selected { selected_bg } else { pal.card }),
-    );
     draw_vector_icon(g, icon, 14.5, badge, hex_color(badge_hex));
     draw_text_line(
         g,
@@ -3600,74 +3576,8 @@ fn draw_rail_cat(
         if selected { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
         DWRITE_TEXT_ALIGNMENT_LEADING,
         D2D_RECT_F { left: rect.left + 38.0, top: rect.top, right: rect.right - 8.0, bottom: rect.bottom },
-        hex_color(if selected { selected_fg } else { pal.ink }),
+        hex_color(fg),
     );
-}
-
-fn draw_button_face(g: &Graphics, rect: D2D_RECT_F, bg: &str, edge: &str) {
-    fill_round(g, rect, 6.0, hex_color(bg));
-    stroke_round(g, rect, 6.0, hex_color(edge));
-}
-
-fn draw_button(
-    g: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    label: &str,
-    bg_hex: &str,
-    fg_hex: &str,
-) {
-    draw_button_face(g, rect, bg_hex, pal.input_border);
-    draw_text_line(
-        g, family, label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-        D2D_RECT_F { left: rect.left + 4.0, right: rect.right - 4.0, ..rect }, hex_color(fg_hex),
-    );
-}
-
-fn draw_disabled_button(
-    g: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    label: &str,
-) {
-    draw_button_face(g, rect, pal.tile, pal.card_border);
-    draw_text_line(
-        g, family, label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-        D2D_RECT_F { left: rect.left + 4.0, right: rect.right - 4.0, ..rect }, hex_color(pal.dim),
-    );
-}
-
-fn draw_primary_button(g: &Graphics, family: Option<&str>, pal: &Palette, rect: D2D_RECT_F, label: &str) {
-    let (bg, fg) = selected_colors(pal);
-    draw_button_face(g, rect, bg, fg);
-    draw_text_line(
-        g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
-        D2D_RECT_F { left: rect.left + 4.0, right: rect.right - 4.0, ..rect }, hex_color(fg),
-    );
-}
-
-fn draw_detail_button(g: &Graphics, family: Option<&str>, pal: &Palette, rect: D2D_RECT_F, label: &str) {
-    draw_button_face(g, rect, pal.card, pal.input_border);
-    let label_w = text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    let icon_sz = 11.5;
-    let gap = 5.0;
-    let group_w = (label_w + gap + icon_sz).min((rect.right - rect.left - 10.0).max(12.0));
-    let start_x = ((rect.left + rect.right - group_w) * 0.5).max(rect.left + 6.0);
-    let text_right = (start_x + label_w + 1.0).min(rect.right - icon_sz - 6.0);
-    draw_text_line(
-        g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: start_x, top: rect.top, right: text_right, bottom: rect.bottom },
-        hex_color(pal.accent),
-    );
-    let icon_rect = D2D_RECT_F {
-        left: text_right + gap - 1.0,
-        top: rect.top,
-        right: (text_right + gap - 1.0 + icon_sz).min(rect.right - 4.0),
-        bottom: rect.bottom,
-    };
-    draw_vector_icon(g, Icon::ArrowUpRight, icon_sz, icon_rect, hex_color(pal.accent));
 }
 
 fn draw_reset_button(
@@ -3677,25 +3587,16 @@ fn draw_reset_button(
     modified: bool,
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
 ) {
-    draw_button_face(g, rect,
-        if modified { pal.card } else { pal.tile },
-        if modified { pal.accent } else { pal.card_border });
-    draw_vector_icon(
-        g,
-        Icon::Reset,
-        13.5,
-        rect,
-        hex_color(if modified { pal.accent } else { pal.dim }),
-    );
+    button::icon(g, pal, rect, Icon::Reset, if modified { ButtonStyle::Normal } else { ButtonStyle::Disabled });
     if modified {
         tooltips.push((rect, "恢复默认值".into()));
     }
 }
 
 pub(super) fn draw_toggle(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, on: bool) {
+    let (selected_bg, selected_fg) = selected_colors(pal);
     let h = rect.bottom - rect.top;
     let r = h * 0.5;
-    let (selected_bg, selected_fg) = selected_colors(pal);
     fill_round(g, rect, r, hex_color(if on { selected_bg } else { pal.input }));
     let edge = if on { selected_fg } else { pal.muted };
     stroke_round(g, rect, r, hex_color(edge));
@@ -3741,7 +3642,6 @@ where
         },
         hex_color(pal.ink),
     );
-    let (selected_bg, selected_fg) = selected_colors(pal);
     for (i, col_opt) in PALETTE_COLORS.iter().enumerate() {
         let r = D2D_RECT_F {
             left: sw_x0 + i as f32 * sw_w + 2.0,
@@ -3750,10 +3650,7 @@ where
             bottom: sw_y + 30.0,
         };
         let active = selected == i as i32;
-        let bg = if active { selected_bg } else { pal.tile };
-        let edge = if active { pal.accent } else { pal.input_border };
-        fill_round(g, r, 6.0, hex_color(bg));
-        stroke_round_w(g, r, 6.0, hex_color(edge), if active { 1.5 } else { 1.0 });
+        let fg = if active || col_opt.is_none() { button::choice_surface(g, pal, r, active) } else { pal.ink };
         if let Some(hex) = col_opt {
             let cx = (r.left + r.right) * 0.5;
             let cy = (r.top + r.bottom) * 0.5;
@@ -3769,7 +3666,7 @@ where
                 if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 r,
-                hex_color(if active { selected_fg } else { pal.muted }),
+                hex_color(fg),
             );
         }
         hits.push(HitRegion {
@@ -3795,8 +3692,8 @@ fn draw_toggle_setting(
 ) {
     draw_wrapped_text(g, family, name, 13.0,
         D2D_RECT_F { left: x, top: y, right: x + w - 50.0, bottom: y + 36.0 }, pal.ink);
-    let tog = D2D_RECT_F { left: x + w - 38.0, top: y + 8.0, right: x + w, bottom: y + 28.0 };
-    let hit = D2D_RECT_F { top: y + 3.0, bottom: y + 33.0, ..tog };
+    let tog = D2D_RECT_F { left: x + w - 34.0, top: y + 8.0, right: x + w, bottom: y + 28.0 };
+    let hit = expand_y(tog, 5.0);
     draw_toggle(g, pal, tog, on);
     hits.push(HitRegion { rect: hit, action });
 }
@@ -3820,36 +3717,20 @@ fn draw_choice_setting<F>(
     let widths: Vec<_> = options.iter().map(|opt|
         (text_width(g, family, opt, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 16.0).max(44.0)
     ).collect();
-    let natural_width = widths.iter().sum::<f32>() + 4.0 * (options.len() + 1) as f32;
+    let natural_width = widths.iter().sum::<f32>();
     let label_width = text_width(g, family, name, 13.0, DWRITE_FONT_WEIGHT_NORMAL);
     let group_w = natural_width.min((w - (label_width + 8.0).min(w * 0.44)).max(1.0));
     let gx = x + w - group_w;
     draw_wrapped_text(g, family, name, 13.0,
         D2D_RECT_F { left: x, top: y, right: gx - 8.0, bottom: y + 36.0 }, pal.ink);
-    let outer = D2D_RECT_F { left: gx, top: y, right: gx + group_w, bottom: y + 36.0 };
-    draw_button_face(g, outer, pal.tile, pal.input_border);
     let fit = group_w / natural_width;
-    let mut sx = gx + 4.0 * fit;
-    let (selected_bg, selected_fg) = selected_colors(pal);
+    let mut group = button::Segments::new(g, family, pal,
+        D2D_RECT_F { left: gx, top: y + 3.0, right: x + w, bottom: y + 33.0 });
+    let mut right = gx;
     for (i, (opt, width)) in options.iter().zip(widths).enumerate() {
-        let r = D2D_RECT_F { left: sx, top: y + 3.0, right: sx + width * fit, bottom: y + 33.0 };
-        let active = i == selected;
-        if active {
-            fill_round(g, r, 6.0, hex_color(selected_bg));
-            stroke_round(g, r, 6.0, hex_color(pal.accent));
-        }
-        draw_text_line(
-            g,
-            family,
-            opt,
-            12.0,
-            if active { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            r,
-            hex_color(if active { selected_fg } else { pal.ink }),
-        );
-        hits.push(HitRegion { rect: r, action: make_action(i) });
-        sx = r.right + 4.0 * fit;
+        right += width * fit;
+        let rect = group.item(right, opt, i == selected);
+        hits.push(HitRegion { rect, action: make_action(i) });
     }
 }
 
@@ -3865,7 +3746,7 @@ fn draw_item_font(g: &Graphics, family: Option<&str>, pal: &Palette, prefs: &Pre
             hex_color(pal.ink),
         );
         draw_text_line(
-            g, family, &format!("{} DIP · 跟随通用设置", prefs.font_size), 12.0,
+            g, family, &format!("{} px · 跟随通用设置", prefs.font_size), 12.0,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
             D2D_RECT_F { left: x + 14.0 + left_w, top: y, right: x + w - 14.0, bottom: y + 32.0 },
             hex_color(pal.muted),
@@ -3920,9 +3801,8 @@ fn draw_slider_row(
     fill_round(g, knob, 6.5, hex_color(pal.card));
     stroke_round_w(g, knob, 6.5, hex_color(pal.accent), 1.8);
 
-    fill_round(g, val_rect, 5.0, hex_color(pal.tile));
     draw_text_line(
-        g, family, &format!("{value} DIP"), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+        g, family, &format!("{value} px"), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
         val_rect, hex_color(pal.ink),
     );
     let modified = slider_is_modified(&id, prefs);
@@ -4022,7 +3902,7 @@ mod tests {
 
     #[test]
     fn rail_and_page_titles_shorten_verbose_names_while_preserving_meaning() {
-        assert_eq!(rail_item_caption("power:pc", "电源 · 电脑电池"), "电脑电池");
+        assert_eq!(rail_item_caption("power:pc", crate::power::BATTERY_TITLE), "电池");
         assert_eq!(rail_item_caption("power:pc", "电源"), "电源");
         assert_eq!(rail_item_caption("power:kbd", "设备电量 · Node 75 HP"), "Node 75 HP");
         assert_eq!(rail_item_caption("power:mouse", "设备电量 · VXE 鼠标"), "VXE 鼠标");
@@ -4039,7 +3919,7 @@ mod tests {
     fn item_icon_maps_metrics_and_peripherals() {
         assert_eq!(item_icon("system:CPU", "CPU"), Icon::Cpu);
         assert_eq!(item_icon("system:NET", "网络"), Icon::Network);
-        assert_eq!(item_icon("power:pc", "电源 · 电脑电池"), Icon::PowerPc);
+        assert_eq!(item_icon("power:pc", crate::power::BATTERY_TITLE), Icon::PowerPc);
         assert_eq!(item_icon("power:m1", "设备电量 · VXE 鼠标"), Icon::Mouse);
         assert_eq!(item_icon("power:k1", "设备电量 · Node 75 HP"), Icon::Keyboard);
         assert_eq!(item_icon("power:h1", "AirPods Pro"), Icon::Headphones);
@@ -4212,9 +4092,8 @@ mod tests {
                     assert!(win.all_body_focus.iter().any(|(_, target)| *target == input::Target::Button(action.clone())), "{action:?}");
                 }
             }
-            let body_hits: Vec<_> = win.hits.iter().filter(|h| h.rect.left >= RAIL_W).collect();
-            for (i, a) in body_hits.iter().enumerate() {
-                for b in &body_hits[i + 1..] {
+            for (i, a) in win.hits.iter().enumerate() {
+                for b in &win.hits[i + 1..] {
                     let overlap_x = a.rect.left.max(b.rect.left) < a.rect.right.min(b.rect.right);
                     let overlap_y = a.rect.top.max(b.rect.top) < a.rect.bottom.min(b.rect.bottom);
                     assert!(

@@ -293,16 +293,20 @@ impl AppState {
         let open = self.popup.active_key.as_deref() == Some("system:NET");
         let details = open && self.prefs.card_visible("system:NET", "interfaces");
         let quality = open && self.prefs.card_visible("system:NET", "quality");
-        let probes = quality || self.prefs.alerts.needs_network();
         let network = &mut self.monitor.network;
-        if !details && !probes {
+        if !details && !quality {
             network.clear();
             return;
         }
         network.set_details_enabled(details);
-        network.set_probes_enabled(probes);
-        if !quality { network.clear_private(); }
-        network.poll(self.host_hwnd, &self.prefs.ping_target, force, quality && public_ip);
+        if quality {
+            network.sync_services(self.host_hwnd, &self.prefs.network_services,
+                &self.prefs.custom_services, force && !public_ip, self.prefs.service_interval_secs);
+        } else {
+            network.clear_private();
+        }
+        let query_public = quality && (public_ip || network.needs_auto_public());
+        network.poll(self.host_hwnd, force, query_public);
     }
 
     fn tick_background_modules(&mut self) {
@@ -767,8 +771,8 @@ fn run_app(show_settings_msg: u32) -> windows::core::Result<()> {
         } else if first_run {
             if let Some(ref mut tray) = s.tray {
                 tray.notify(
-                    "StatBar 已在任务栏就绪",
-                    "左键点击任务栏指标查看详情，右键指标或托盘图标调整设置与排序。",
+                    "StatBar 已就绪",
+                    "左键点任务栏图标看详情，右键可调整设置和排序。",
                     false,
                 );
             }
@@ -876,8 +880,8 @@ unsafe extern "system" fn host_wnd_proc(
                     app.startup_space_notified = true;
                     if let Some(ref mut tray) = app.tray {
                         tray.notify(
-                            "StatBar 任务栏空间不足",
-                            "当前任务栏空隙不足，暂未显示监控条。右键托盘图标可精简指标或切换到副屏任务栏。",
+                            "任务栏空间不足",
+                            "任务栏剩余空间不够，暂未显示。右键托盘图标可隐藏部分项目，或移到副屏任务栏。",
                             true,
                         );
                     }
@@ -902,7 +906,6 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == monitor::network::WM_NETWORK_DONE {
         with_app(|app| {
             app.monitor.network.on_done();
-            app.check_alerts();
             if app.popup.active_key.as_deref() == Some("system:NET") {
                 app.redraw_popup();
             }
@@ -973,7 +976,7 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Some(luid) = key.strip_prefix("system:GPU:") {
                     if !app.monitor.select_gpu_by_luid(luid) {
                         if let Some(tray) = &mut app.tray {
-                            tray.notify("显卡已不可用", "无法定位触发通知的显卡，请检查设备连接。", false);
+                            tray.notify("找不到对应显卡", "未能找到发出提醒的显卡，请检查设备连接。", false);
                         }
                         return;
                     }
@@ -1497,6 +1500,10 @@ unsafe extern "system" fn popup_wnd_proc(
                     PopupAction::RefreshCurrent => {
                         match app.popup.active_key.as_deref() {
                             Some("weather") => app.weather.poll_if_due(app.host_hwnd, &app.prefs, true),
+                            Some("system:NET") => {
+                                app.sync_network(true, false);
+                                app.redraw_popup();
+                            }
                             Some(k) if k.starts_with("power:") => app.power.poll_if_due(app.host_hwnd, true),
                             Some(k) if k.starts_with("ai:") => app.ai.poll_if_due(app.host_hwnd, true),
                             _ => return,
@@ -1511,7 +1518,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     PopupAction::ToggleItem(key) => {
                         if let Err(e) = app.prefs.update_and_save(|p| p.toggle_item(&key)) {
                             if let Some(ref mut tray) = app.tray {
-                                tray.notify("未保存显隐状态", &e.to_string(), true);
+                                tray.notify("未保存显示设置", &e.to_string(), true);
                             }
                         } else {
                             app.sync_ui();
@@ -1576,6 +1583,22 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     PopupAction::RefreshNetwork(public_ip) => {
                         app.sync_network(true, public_ip);
+                        app.redraw_popup();
+                    }
+                    PopupAction::SelectAdapter(luid) => {
+                        if app.monitor.network.active_adapter != Some(luid) {
+                            app.monitor.network.active_adapter = Some(luid);
+                            app.monitor.network.show_all_addresses = false;
+                        }
+                        app.redraw_popup();
+                    }
+                    PopupAction::ToggleAdapterAddresses => {
+                        app.monitor.network.show_all_addresses =
+                            !app.monitor.network.show_all_addresses;
+                        app.redraw_popup();
+                    }
+                    PopupAction::ToggleDisconnectedAdapters => {
+                        app.monitor.network.show_disconnected = !app.monitor.network.show_disconnected;
                         app.redraw_popup();
                     }
                     PopupAction::OpenUrl(_) | PopupAction::Copy(_) | PopupAction::OpenVolume(_) | PopupAction::Process(..) => {
@@ -1665,7 +1688,6 @@ fn dispatch_settings(hwnd: HWND, changed: bool, action: Option<ui::settings::Set
         let prev_interval = app.prefs.interval;
         let prev_target = app.prefs.taskbar_target;
         let prev_theme = app.prefs.theme_mode;
-        let update_ping = matches!(act, ui::settings::SettingsAction::SavePingTarget);
         let update_alerts = matches!(act, ui::settings::SettingsAction::ToggleAlert(_) | ui::settings::SettingsAction::SaveAlert(..));
         let update_battery = matches!(act, ui::settings::SettingsAction::ToggleLowBatteryAlert | ui::settings::SettingsAction::SetLowBatteryThreshold(_));
         let devices_page = matches!(&act, ui::settings::SettingsAction::SelectPage(Some(k)) if k == ui::settings::DEVICES_KEY);
@@ -1710,11 +1732,11 @@ fn dispatch_settings(hwnd: HWND, changed: bool, action: Option<ui::settings::Set
             sync_menu_theme(app.prefs.theme_mode);
         }
         if dirty {
-            app.sync_network(update_ping, false);
-            if update_alerts || update_ping {
+            app.sync_network(false, false);
+            if update_alerts {
                 app.ai.poll_if_due(app.host_hwnd, false);
             }
-            if update_alerts || update_ping || update_battery {
+            if update_alerts || update_battery {
                 app.check_alerts();
             }
             app.sync_ui();
@@ -1739,6 +1761,7 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_SETCURSOR if set_client_cursor(hwnd, wparam, lparam, |app, x, y| app.settings.cursor_at(x, y)) => LRESULT(1),
         WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLOREDIT => {
             use windows::Win32::Graphics::Gdi::{GetStockObject, SetBkColor, SetDCBrushColor, SetTextColor, DC_BRUSH, HDC};
@@ -1858,14 +1881,15 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            let id = (wparam.0 & 0xFFFF) as u32;
-            if id == 9001 {
-                with_app(|app| match code {
+            let sender = HWND(lparam.0 as _);
+            with_app(|app| {
+                if !app.settings.edit_owns(sender) { return; }
+                match code {
                     EN_CHANGE => app.settings.on_edit_changed(),
-                    windows::Win32::UI::WindowsAndMessaging::EN_SETFOCUS => app.settings.edit_focused(),
+                    windows::Win32::UI::WindowsAndMessaging::EN_SETFOCUS => app.settings.edit_focused(sender),
                     _ => {}
-                });
-            }
+                }
+            });
             LRESULT(0)
         }
         WM_KEYDOWN => {

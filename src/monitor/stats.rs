@@ -11,7 +11,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Networking::WinSock::AF_UNSPEC;
+use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_UNSPEC};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
@@ -612,15 +612,17 @@ fn read_adapters_by_luid() -> HashMap<u64, (String, Option<String>, bool)> {
             let mut has_ip = false;
             let mut ua = (*cur).FirstUnicastAddress;
             while let Some(node) = ua.as_ref() {
-                if let Some(address) = socket_address(node.Address) {
-                    has_ip |= !address.ip().is_unspecified();
-                    if let std::net::IpAddr::V4(ip) = address.ip() {
-                        if !ip.is_unspecified() && !ip.is_link_local() {
-                            ipv4 = Some(ip.to_string());
-                            break;
-                        }
-                        if ipv4.is_none() {
-                            ipv4 = Some(ip.to_string());
+                if node.DadState == IpDadStatePreferred {
+                    if let Some(address) = socket_address(node.Address) {
+                        has_ip |= !address.ip().is_unspecified();
+                        if let std::net::IpAddr::V4(ip) = address.ip() {
+                            if !ip.is_unspecified() && !ip.is_link_local() {
+                                ipv4 = Some(ip.to_string());
+                                break;
+                            }
+                            if ipv4.is_none() {
+                                ipv4 = Some(ip.to_string());
+                            }
                         }
                     }
                 }

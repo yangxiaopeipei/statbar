@@ -1,23 +1,9 @@
+use super::reorder::{self, Item, Row};
 use super::*;
 use crate::config::popup_cards;
 
 pub(super) const PROCESS_COUNTS: [usize; 5] = [3, 5, 6, 8, 10];
 const ROW_HEIGHT: f32 = 40.0;
-
-pub(super) struct Row {
-    key: String,
-    id: &'static str,
-    rect: D2D_RECT_F,
-    grip: Option<D2D_RECT_F>,
-}
-
-pub(super) struct Drag {
-    key: String,
-    id: &'static str,
-    pub(super) start_y: f32,
-    pub(super) pointer: (f32, f32),
-    pub(super) active: bool,
-}
 
 pub(super) fn configurable(key: &str) -> bool {
     let cards = popup_cards(key);
@@ -31,6 +17,12 @@ pub(super) fn optional_card(key: &str, id: &str) -> bool {
         .any(|&(other, _)| id == other)
 }
 
+fn can_reset(prefs: &Prefs, key: &str, order: &[&str]) -> bool {
+    order.iter().copied().ne(popup_cards(key).iter().map(|c| c.0))
+        || order.iter().any(|id| !prefs.card_visible(key, id))
+        || (order.contains(&"processes") && prefs.process_count(key) != Prefs::DEFAULT_PROCESS_COUNT)
+}
+
 pub(super) fn move_neighbor<'a>(order: &[&'a str], id: &str, down: bool) -> Option<&'a str> {
     let index = order.iter().position(|&other| other == id)?;
     let target = index.checked_add_signed(if down { 1 } else { -1 })?;
@@ -40,93 +32,7 @@ pub(super) fn move_neighbor<'a>(order: &[&'a str], id: &str, down: bool) -> Opti
     order.get(target).copied()
 }
 
-fn drop_target(
-    rows: &[Row],
-    drag: &Drag,
-    x: f32,
-    y: f32,
-    view: D2D_RECT_F,
-) -> Option<(&'static str, bool, f32)> {
-    let first = rows.first()?;
-    let last = rows.last()?;
-    if !drag.active
-        || first.key != drag.key
-        || !inside(view, x, y)
-        || x < first.rect.left
-        || x > first.rect.right
-        || y < first.rect.top - 4.0
-        || y > last.rect.bottom + 4.0
-    {
-        return None;
-    }
-    // The first card is always fixed; even a drop on it goes immediately after it.
-    let (target, after, line) = rows
-        .iter()
-        .skip(1)
-        .find(|row| y < (row.rect.top + row.rect.bottom) * 0.5)
-        .map_or((last.id, true, last.rect.bottom), |row| {
-            (row.id, false, row.rect.top)
-        });
-    (target != drag.id).then_some((target, after, line))
-}
-
 impl SettingsWindow {
-    pub(super) fn start_card_drag(&mut self, x: f32, y: f32) -> bool {
-        if !inside(self.body_view_rect, x, y) {
-            return false;
-        }
-        let Some(row) = self
-            .card_rows
-            .iter()
-            .find(|row| row.grip.is_some_and(|grip| inside(grip, x, y)))
-        else {
-            return false;
-        };
-        self.card_drag = Some(Drag {
-            key: row.key.clone(),
-            id: row.id,
-            start_y: y,
-            pointer: (x, y),
-            active: false,
-        });
-        true
-    }
-
-    pub(super) fn card_drop_action(&self, drag: Drag, x: f32, y: f32) -> Option<SettingsAction> {
-        let (target, after, _) = drop_target(&self.card_rows, &drag, x, y, self.body_view_rect)?;
-        Some(SettingsAction::MovePopupCard(
-            drag.key, drag.id, target, after,
-        ))
-    }
-
-    pub(super) fn step_card_autoscroll(&mut self) -> bool {
-        let Some(drag) = self.card_drag.as_ref() else {
-            return false;
-        };
-        let (x, y) = drag.pointer;
-        let view = self.body_view_rect;
-        if x < view.left || x > view.right {
-            return false;
-        }
-        let (Some(first), Some(last)) = (self.card_rows.first(), self.card_rows.last()) else {
-            return false;
-        };
-        let delta = if y < view.top + 24.0 && first.rect.top < view.top {
-            -16.0
-        } else if y > view.bottom - 24.0 && last.rect.bottom > view.bottom {
-            16.0
-        } else {
-            return false;
-        };
-        let next = (self.scroll_y + delta).clamp(0.0, self.max_scroll);
-        if next == self.scroll_y {
-            return false;
-        }
-        self.scroll_y = next;
-        self.invalidate();
-        true
-    }
-
     pub(super) fn move_popup_card(
         &mut self,
         key: &str,
@@ -169,7 +75,9 @@ impl SettingsWindow {
                 id,
             )));
         }
-        if let Some(row) = self.card_rows.iter().find(|r| r.key == key && r.id == id) {
+        if let Some(row) = self.sort_rows.iter().find(|r| {
+            matches!(&r.item, Item::Card(page, card) if page == key && *card == id)
+        }) {
             let dy = if down { ROW_HEIGHT } else { -ROW_HEIGHT };
             self.reveal_body_rect(D2D_RECT_F {
                 top: row.rect.top + dy,
@@ -178,31 +86,6 @@ impl SettingsWindow {
             });
         }
     }
-}
-
-pub(super) fn draw_drop_indicator(
-    g: &Graphics,
-    pal: &Palette,
-    rows: &[Row],
-    drag: Option<&Drag>,
-    view: D2D_RECT_F,
-) {
-    let Some(drag) = drag else {
-        return;
-    };
-    let Some((_, _, y)) = drop_target(rows, drag, drag.pointer.0, drag.pointer.1, view) else {
-        return;
-    };
-    fill_rect(
-        g,
-        D2D_RECT_F {
-            left: view.left + 14.0,
-            top: y - 1.0,
-            right: view.right - 14.0,
-            bottom: y + 1.0,
-        },
-        hex_color(pal.accent),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,15 +128,16 @@ pub(super) fn draw(
         right,
         bottom: y + 46.0,
     };
-    draw_button(g, family, pal, reset, "恢复默认", pal.tile, pal.ink);
-    hits.push(HitRegion {
-        rect: reset,
-        action: SettingsAction::ResetPopupCards(key.into()),
-    });
-    let hint = if order.len() > 2 {
-        "拖动把手或使用 ↑ ↓；键盘也可按 Ctrl + ↑ / ↓。"
+    if can_reset(prefs, key, &order) {
+        button::text(g, family, pal, reset, "恢复默认", ButtonStyle::Normal);
+        hits.push(HitRegion { rect: reset, action: SettingsAction::ResetPopupCards(key.into()) });
     } else {
-        "核心卡片始终显示；更改后可在右上角预览。"
+        button::text(g, family, pal, reset, "恢复默认", ButtonStyle::Disabled);
+    }
+    let hint = if order.len() > 2 {
+        "拖动左侧手柄、点击上下箭头或按 Ctrl + ↑ / ↓ 排序。"
+    } else {
+        "第一张卡片固定显示，调整后可点右上角预览。"
     };
     draw_wrapped_text(
         g,
@@ -282,25 +166,8 @@ pub(super) fn draw(
         };
         let fixed = idx == 0;
         let visible = fixed || prefs.card_visible(key, id);
-        let grip = (!fixed && order.len() > 2).then_some(D2D_RECT_F {
-            right: left + 24.0,
-            ..rect
-        });
+        let grip = (!fixed && order.len() > 2).then(|| reorder::draw_grip(g, pal, rect));
         if let Some(grip) = grip {
-            for dy in [14.0, 18.0, 22.0] {
-                for dx in [6.0, 10.0] {
-                    fill_rect(
-                        g,
-                        D2D_RECT_F {
-                            left: left + dx,
-                            top: ry + dy,
-                            right: left + dx + 2.0,
-                            bottom: ry + dy + 2.0,
-                        },
-                        hex_color(pal.muted),
-                    );
-                }
-            }
             tooltips.push((grip, "拖动排序".into()));
         }
         let title_rect = D2D_RECT_F {
@@ -322,7 +189,7 @@ pub(super) fn draw(
             draw_text_line(
                 g,
                 family,
-                "固定 · 始终显示",
+                "固定显示",
                 11.0,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -341,7 +208,7 @@ pub(super) fn draw(
             };
             draw_toggle(g, pal, toggle, visible);
             hits.push(HitRegion {
-                rect: toggle,
+                rect: expand_y(toggle, 5.0),
                 action: SettingsAction::TogglePopupCard(key.into(), id),
             });
             tooltips.push((
@@ -353,9 +220,9 @@ pub(super) fn draw(
                 }
                 .into(),
             ));
-            for (down, label, tip, left) in [
-                (false, "↑", "上移", right - 105.0),
-                (true, "↓", "下移", right - 71.0),
+            for (down, icon, tip, left) in [
+                (false, Icon::ChevronUp, "上移", right - 105.0),
+                (true, Icon::ChevronDown, "下移", right - 71.0),
             ] {
                 let button = D2D_RECT_F {
                     left,
@@ -364,20 +231,19 @@ pub(super) fn draw(
                     bottom: ry + 34.0,
                 };
                 if move_neighbor(&order, id, down).is_some() {
-                    draw_button(g, family, pal, button, label, pal.tile, pal.ink);
+                    button::icon(g, pal, button, icon, ButtonStyle::Normal);
                     hits.push(HitRegion {
                         rect: button,
                         action: SettingsAction::StepPopupCard(key.into(), id, down),
                     });
                     tooltips.push((button, tip.into()));
                 } else if order.len() > 2 {
-                    draw_disabled_button(g, family, pal, button, label);
+                    button::icon(g, pal, button, icon, ButtonStyle::Disabled);
                 }
             }
         }
         rows.push(Row {
-            key: key.into(),
-            id,
+            item: Item::Card(key.into(), id),
             rect,
             grip,
         });
@@ -411,6 +277,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_tracks_effective_order_visibility_and_process_count() {
+        let key = "system:CPU";
+        let enabled = |p: &Prefs| can_reset(p, key, &p.card_order(key));
+        let mut prefs = Prefs::default();
+        assert!(!enabled(&prefs));
+        prefs.toggle_card(key, "cores");
+        assert!(enabled(&prefs));
+        prefs.toggle_card(key, "cores");
+        assert!(!enabled(&prefs));
+        prefs.set_process_count(key, 10);
+        assert!(enabled(&prefs));
+        prefs.set_process_count(key, Prefs::DEFAULT_PROCESS_COUNT);
+        assert!(!enabled(&prefs));
+        prefs.move_card(key, "hardware", "cores", false);
+        assert!(enabled(&prefs));
+        prefs.reset_cards(key);
+        assert!(!enabled(&prefs));
+    }
+
+    #[test]
     fn reorder_steps_cannot_cross_fixed_card() {
         let order = ["core", "a", "b", "c"];
         assert_eq!(move_neighbor(&order, "core", true), None);
@@ -418,41 +304,5 @@ mod tests {
         assert_eq!(move_neighbor(&order, "a", true), Some("b"));
         assert_eq!(move_neighbor(&order, "c", false), Some("b"));
         assert_eq!(move_neighbor(&order, "c", true), None);
-    }
-
-    #[test]
-    fn dropping_on_fixed_card_inserts_after_it_and_outside_does_nothing() {
-        let rect = |top| D2D_RECT_F {
-            left: 290.0,
-            top,
-            right: 600.0,
-            bottom: top + ROW_HEIGHT,
-        };
-        let rows: Vec<_> = ["core", "a", "b"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, id)| Row {
-                key: "test".into(),
-                id,
-                rect: rect(100.0 + i as f32 * ROW_HEIGHT),
-                grip: None,
-            })
-            .collect();
-        let view = D2D_RECT_F {
-            bottom: 300.0,
-            ..rect(88.0)
-        };
-        let drag = Drag {
-            key: "test".into(),
-            id: "b",
-            start_y: 185.0,
-            pointer: (300.0, 110.0),
-            active: true,
-        };
-        assert_eq!(
-            drop_target(&rows, &drag, 300.0, 110.0, view),
-            Some(("a", false, 140.0))
-        );
-        assert_eq!(drop_target(&rows, &drag, 280.0, 110.0, view), None);
     }
 }
