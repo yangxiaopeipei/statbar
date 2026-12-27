@@ -31,6 +31,7 @@ const BALLOON_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, PartialEq, Eq)]
 pub enum BalloonTarget {
     Settings,
+    Updates,
     Detail(String),
     Quota(AlertId),
 }
@@ -55,6 +56,7 @@ pub const CMD_REFRESH_ALL: u32 = 1402;
 pub const CMD_OPEN_CONFIG: u32 = 1403;
 pub const CMD_PREV_PAGE: u32 = 1405;
 pub const CMD_NEXT_PAGE: u32 = 1406;
+pub const CMD_CHECK_UPDATE: u32 = 1407;
 pub const CMD_BAND_DETAIL: u32 = 1410;
 pub const CMD_BAND_SETTINGS: u32 = 1411;
 pub const CMD_BAND_HIDE: u32 = 1412;
@@ -143,6 +145,13 @@ impl TrayIcon {
         });
     }
 
+    pub fn notify_update(&mut self, title: &str, body: &str) {
+        self.queue(Balloon {
+            queued: Instant::now(), alert: None, target: Some("@update".into()),
+            title: title.into(), body: body.into(), warning: false,
+        });
+    }
+
     pub fn notify_alert(&mut self, alert: Notice) {
         self.queue(Balloon {
             queued: Instant::now(), alert: Some(alert.id), target: Some(alert.key),
@@ -188,7 +197,11 @@ impl TrayIcon {
                 return Some(BalloonTarget::Quota(id));
             }
         }
-        Some(balloon.target.map_or(BalloonTarget::Settings, BalloonTarget::Detail))
+        match balloon.target.as_deref() {
+            Some("@update") => Some(BalloonTarget::Updates),
+            Some(_) => Some(BalloonTarget::Detail(balloon.target.unwrap())),
+            None => Some(BalloonTarget::Settings),
+        }
     }
 
     pub fn pump(&mut self) {
@@ -351,7 +364,7 @@ fn menu_vertical_flag(pt: POINT) -> windows::Win32::UI::WindowsAndMessaging::TRA
     TPM_BOTTOMALIGN
 }
 
-pub fn show_tray_menu(owner: HWND, paged: bool) -> u32 {
+pub fn show_tray_menu(owner: HWND, paged: bool, update_label: Option<&str>) -> u32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return 0;
@@ -371,11 +384,13 @@ pub fn show_tray_menu(owner: HWND, paged: bool) -> u32 {
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
+        let update_text = update_label.unwrap_or("检查更新");
         let items = [
             (CMD_OPEN_SETTINGS, "通用设置"),
             (CMD_OPEN_AI, "AI 用量"),
             (CMD_OPEN_DEVICES, "设备电量"),
-            (CMD_REFRESH_ALL, "刷新全部数据与任务栏"),
+            (CMD_REFRESH_ALL, "刷新全部数据"),
+            (CMD_CHECK_UPDATE, update_text),
             (CMD_OPEN_CONFIG, "打开配置目录"),
         ];
         for (cmd, label) in items {
@@ -410,7 +425,7 @@ pub fn show_band_menu(owner: HWND, item_title: Option<&str>, paged: bool) -> u32
         };
         if let Some(title) = item_title {
             let detail_lbl = to_wide("查看详情");
-            let cfg_lbl = to_wide(&format!("配置「{title}」…"));
+            let cfg_lbl = to_wide(&format!("设置「{title}」…"));
             let hide_lbl = to_wide("在任务栏隐藏此项");
             let _ = AppendMenuW(menu, MF_STRING, CMD_BAND_DETAIL as usize, PCWSTR(detail_lbl.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_BAND_SETTINGS as usize, PCWSTR(cfg_lbl.as_ptr()));
@@ -424,7 +439,7 @@ pub fn show_band_menu(owner: HWND, item_title: Option<&str>, paged: bool) -> u32
         }
         for (cmd, label) in [
             (CMD_OPEN_SETTINGS, "通用设置"),
-            (CMD_REFRESH_ALL, "刷新全部数据与任务栏"),
+            (CMD_REFRESH_ALL, "刷新全部数据"),
         ] {
             let w = to_wide(label);
             let _ = AppendMenuW(menu, MF_STRING, cmd as usize, PCWSTR(w.as_ptr()));
@@ -715,13 +730,20 @@ mod tests {
         let mut tray = offline_tray();
         tray.notify_detail("system:MEM".into(), "内存", "");
         tray.notify("设置", "", false);
+        tray.notify_update("发现新版本", "点击查看");
         tray.notify_detail("power:mouse".into(), "电量", "");
         tray.notify_detail("ai:@overview".into(), "用量", "");
+        tray.discard_resolved(&Alerts::default(), |_| true);
         assert_eq!(tray.finish_balloon(), None); // No send, no callback to consume.
-        for expected in [Some("system:MEM"), None, Some("power:mouse"), Some("ai:@overview")] {
+        for expected in [
+            BalloonTarget::Detail("system:MEM".into()),
+            BalloonTarget::Settings,
+            BalloonTarget::Updates,
+            BalloonTarget::Detail("power:mouse".into()),
+            BalloonTarget::Detail("ai:@overview".into()),
+        ] {
             tray.sent_at = Some(Instant::now());
-            let target = expected.map_or(BalloonTarget::Settings, |key| BalloonTarget::Detail(key.into()));
-            assert_eq!(tray.finish_balloon(), Some(target));
+            assert_eq!(tray.finish_balloon(), Some(expected));
             assert_eq!(tray.finish_balloon(), None);
         }
         assert!(tray.balloons.is_empty());

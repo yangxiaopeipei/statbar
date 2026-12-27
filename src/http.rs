@@ -1,6 +1,9 @@
 use std::ffi::{c_void, OsString};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use windows::core::PCWSTR;
@@ -357,6 +360,95 @@ fn get_text_internal(
 
     String::from_utf8(body)
         .map_err(|_| HttpRequestError::Message("响应不是有效的 UTF-8 文本".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn download_to_file(
+    url: &str,
+    dest: &Path,
+    headers: &str,
+    connect_timeout_ms: i32,
+    recv_timeout_ms: i32,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    allow_final_url: impl FnOnce(&str) -> bool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, HttpRequestError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HttpRequestError::Cancelled);
+    }
+    let opened = open_request(Method::Get, url, headers, connect_timeout_ms, recv_timeout_ms, false)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HttpRequestError::Cancelled);
+    }
+    if !allow_final_url(&opened.final_url) {
+        return Err(HttpRequestError::Message("下载重定向至不受信任的地址".into()));
+    }
+    let total = opened.content_length;
+    if total.is_some_and(|n| n > max_bytes) {
+        return Err(HttpRequestError::Message("下载文件超出大小限制".into()));
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| HttpRequestError::Message(format!("无法创建临时目录: {e}")))?;
+    }
+    let mut file = File::create(dest)
+        .map_err(|e| HttpRequestError::Message(format!("无法创建临时文件: {e}")))?;
+
+    let mut downloaded: u64 = 0;
+    on_progress(0, total);
+    let mut chunk = [0u8; 32768];
+    let result = (|| -> Result<u64, HttpRequestError> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(HttpRequestError::Cancelled);
+            }
+            let mut avail: u32 = 0;
+            unsafe {
+                WinHttpQueryDataAvailable(opened.request.0, &mut avail)
+                    .map_err(|e| HttpRequestError::Message(format!("查询可读数据失败: {e}")))?;
+            }
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(chunk.len());
+            let mut read: u32 = 0;
+            unsafe {
+                WinHttpReadData(
+                    opened.request.0,
+                    chunk.as_mut_ptr().cast(),
+                    to_read as u32,
+                    &mut read,
+                )
+                .map_err(|e| HttpRequestError::Message(format!("读取数据失败: {e}")))?;
+            }
+            if read == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(read as u64);
+            if downloaded > max_bytes {
+                return Err(HttpRequestError::Message("下载文件超出大小限制".into()));
+            }
+            file.write_all(&chunk[..read as usize])
+                .map_err(|e| HttpRequestError::Message(format!("写入临时文件失败: {e}")))?;
+            on_progress(downloaded, total);
+        }
+        if let Some(expected) = total {
+            if downloaded != expected {
+                return Err(HttpRequestError::Message("下载未完整结束，请重试".into()));
+            }
+        }
+        file.sync_all()
+            .map_err(|e| HttpRequestError::Message(format!("刷新临时文件失败: {e}")))?;
+        Ok(downloaded)
+    })();
+
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
 }
 
 pub fn percent_encode(input: &str) -> String {

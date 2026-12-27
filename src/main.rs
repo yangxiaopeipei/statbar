@@ -9,15 +9,16 @@ mod monitor;
 mod power;
 mod theme;
 mod ui;
+mod update;
 mod weather;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    COLORREF, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, COLORREF, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -56,10 +57,11 @@ use ui::settings::SettingsWindow;
 use ui::taskbar::{BandTooltip, HitTarget, TaskbarBand, WM_SCAN_DONE};
 use ui::tray::{
     show_band_menu, show_tray_menu, sync_menu_theme, BalloonTarget, TrayIcon, CMD_BAND_DETAIL, CMD_BAND_HIDE,
-    CMD_BAND_SETTINGS, CMD_EXIT, CMD_NEXT_PAGE, CMD_OPEN_AI, CMD_OPEN_CONFIG, CMD_OPEN_DEVICES,
+    CMD_BAND_SETTINGS, CMD_CHECK_UPDATE, CMD_EXIT, CMD_NEXT_PAGE, CMD_OPEN_AI, CMD_OPEN_CONFIG, CMD_OPEN_DEVICES,
     CMD_OPEN_SETTINGS, CMD_PREV_PAGE, CMD_REFRESH_ALL, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, WM_TRAY_ICON,
 };
 use ui::{to_wide, Graphics};
+use update::{apply, UpdateModule, WM_UPDATE_APPLY_DONE, WM_UPDATE_DONE, WM_UPDATE_PROGRESS};
 use weather::{describe_code, WeatherModule, WM_CITY_SEARCH_DONE, WM_WEATHER_DONE};
 
 const HOST_CLASS: &str = "StatBarRustHost";
@@ -86,6 +88,7 @@ struct AppState {
     weather: WeatherModule,
     power: PowerModule,
     ai: AiModule,
+    update: UpdateModule,
     gfx: Graphics,
     host_hwnd: HWND,
     band: TaskbarBand,
@@ -312,6 +315,7 @@ impl AppState {
     fn tick_background_modules(&mut self) {
         self.sync_network(false, false);
         if let Some(tray) = &mut self.tray { tray.pump(); }
+        self.update.poll_if_due(self.host_hwnd, &self.prefs);
         // Weather polling (paused if hidden and popup/settings closed)
         if self.prefs.shown("weather")
             || self.popup.active_key.as_deref() == Some("weather")
@@ -559,6 +563,12 @@ impl AppState {
                 self.sync_network(true, false);
                 self.tick_sample();
             }
+            CMD_CHECK_UPDATE => {
+                self.settings.open_updates(&self.gfx, &self.prefs);
+                if !self.update.is_busy() && self.update.unskipped_available(&self.prefs).is_none() {
+                    self.update.check_now(self.host_hwnd, &self.prefs, true);
+                }
+            }
             CMD_OPEN_CONFIG => {
                 let dir = Prefs::config_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -623,25 +633,55 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    let after_update_pid = apply::parse_after_update_pid(std::env::args());
     let show_msg_name = to_wide("StatBarRust_ShowSettings");
     let show_settings_msg = unsafe { RegisterWindowMessageW(PCWSTR(show_msg_name.as_ptr())) };
 
     let mutex_name = to_wide("Local\\StatBarRust_SingleInstance");
-    let _mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let cls = to_wide(HOST_CLASS);
-        if let Ok(existing) = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) } {
-            if !existing.0.is_null() {
+    let mutex = {
+        let mut acquired = None;
+        let max_attempts = if after_update_pid.is_some() { 40 } else { 1 };
+        for attempt in 0..max_attempts {
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) };
+            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already {
+                acquired = handle.ok();
+                break;
+            }
+            if let Ok(h) = handle {
                 unsafe {
-                    let _ = PostMessageW(existing, show_settings_msg, WPARAM(0), LPARAM(0));
+                    let _ = CloseHandle(h);
                 }
             }
+            if let Some(old_pid) = after_update_pid {
+                if attempt + 1 < max_attempts {
+                    apply::wait_for_process_exit(old_pid, Duration::from_millis(150));
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            }
+            let cls = to_wide(HOST_CLASS);
+            if let Ok(existing) = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) } {
+                if !existing.0.is_null() {
+                    unsafe {
+                        let _ = PostMessageW(existing, show_settings_msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            return;
         }
-        return;
+        acquired
+    };
+
+    if let Some(old_pid) = after_update_pid {
+        apply::wait_for_process_exit(old_pid, Duration::from_secs(2));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        apply::cleanup_stale_files(&exe, &Prefs::config_dir());
     }
 
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let _ = run_app(show_settings_msg);
+    let _ = run_app(show_settings_msg, after_update_pid.is_some());
 
     // DestroyWindow can synchronously send focus and edit notifications during teardown.
     let state = APP.with(|cell| cell.borrow_mut().take());
@@ -649,9 +689,14 @@ fn main() {
     if com_ok {
         unsafe { CoUninitialize() };
     }
+    if let Some(handle) = mutex {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
 }
 
-fn run_app(show_settings_msg: u32) -> windows::core::Result<()> {
+fn run_app(show_settings_msg: u32, just_updated: bool) -> windows::core::Result<()> {
     let hinst = unsafe { GetModuleHandleW(None)? };
     let arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
     let app_icon = unsafe {
@@ -731,6 +776,7 @@ fn run_app(show_settings_msg: u32) -> windows::core::Result<()> {
         weather,
         power: PowerModule::new(),
         ai: AiModule::new(),
+        update: UpdateModule::new(),
         gfx,
         host_hwnd,
         band,
@@ -767,6 +813,13 @@ fn run_app(show_settings_msg: u32) -> windows::core::Result<()> {
         if let Some(warning) = s.prefs.load_warning().map(str::to_owned) {
             if let Some(tray) = &mut s.tray {
                 tray.notify("StatBar 配置读取异常", &warning, true);
+            }
+        } else if just_updated {
+            if let Some(ref mut tray) = s.tray {
+                tray.notify_update(
+                    concat!("StatBar 已更新至 v", env!("CARGO_PKG_VERSION")),
+                    "新版本已启动，点击查看更新设置。",
+                );
             }
         } else if first_run {
             if let Some(ref mut tray) = s.tray {
@@ -945,6 +998,63 @@ unsafe extern "system" fn host_wnd_proc(
         });
         return LRESULT(0);
     }
+    if msg == WM_UPDATE_DONE {
+        with_app(|app| {
+            if let Some(notice) = app.update.on_check_done(&app.prefs) {
+                if let Some(ref mut tray) = app.tray {
+                    tray.notify_update(&notice.title, &notice.body);
+                }
+            }
+            if app.settings.is_open() {
+                app.settings.invalidate();
+            }
+        });
+        return LRESULT(0);
+    }
+    if msg == WM_UPDATE_PROGRESS {
+        with_app(|app| {
+            app.update.on_progress();
+            if app.settings.is_open() {
+                app.settings.invalidate();
+            }
+        });
+        return LRESULT(0);
+    }
+    if msg == WM_UPDATE_APPLY_DONE {
+        with_app(|app| {
+            let Some(staged_exe) = app.update.on_download_done() else {
+                if app.settings.is_open() {
+                    app.settings.invalidate();
+                }
+                return;
+            };
+            if app.settings.is_open() {
+                app.settings.invalidate();
+            }
+            let Ok(current_exe) = std::env::current_exe() else {
+                let _ = std::fs::remove_file(&staged_exe);
+                app.update.mark_apply_failed(
+                    "找不到当前程序位置，请前往下载页手动替换。".into(),
+                );
+                if app.settings.is_open() {
+                    app.settings.invalidate();
+                }
+                return;
+            };
+            match apply::swap_executables(&current_exe, &staged_exe)
+                .and_then(apply::spawn_updated_and_handoff)
+            {
+                Ok(()) => app.quit(),
+                Err(err) => {
+                    app.update.mark_apply_failed(err);
+                    if app.settings.is_open() {
+                        app.settings.invalidate();
+                    }
+                }
+            }
+        });
+        return LRESULT(0);
+    }
     if msg == WM_TRAY_ICON {
         let ev = (lparam.0 & 0xFFFF) as u32;
         if ev == WM_LBUTTONUP {
@@ -952,8 +1062,15 @@ unsafe extern "system" fn host_wnd_proc(
                 app.settings.open(None, &app.gfx, &app.prefs);
             });
         } else if ev == WM_RBUTTONUP {
-            let paged = with_app(|app| app.band.show_more).unwrap_or(false);
-            let cmd = show_tray_menu(hwnd, paged);
+            let (paged, update_label) = with_app(|app| {
+                let lbl = app
+                    .update
+                    .unskipped_available(&app.prefs)
+                    .map(|r| format!("发现新版本 v{}…", r.version));
+                (app.band.show_more, lbl)
+            })
+            .unwrap_or((false, None));
+            let cmd = show_tray_menu(hwnd, paged, update_label.as_deref());
             with_app(|app| {
                 app.handle_tray_cmd(cmd);
             });
@@ -964,6 +1081,10 @@ unsafe extern "system" fn host_wnd_proc(
                 let mut key = match target {
                     BalloonTarget::Settings => {
                         app.settings.open(None, &app.gfx, &app.prefs);
+                        return;
+                    }
+                    BalloonTarget::Updates => {
+                        app.settings.open_updates(&app.gfx, &app.prefs);
                         return;
                     }
                     BalloonTarget::Quota(id) => {
@@ -1703,6 +1824,7 @@ fn dispatch_settings(hwnd: HWND, changed: bool, action: Option<ui::settings::Set
             &mut app.prefs,
             &mut app.weather,
             &mut app.ai,
+            &mut app.update,
             app.host_hwnd,
         );
         if exit {
@@ -1821,6 +1943,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     &app.weather,
                     &app.ai,
                     &app.power,
+                    &app.update,
                 );
             });
             let _ = EndPaint(hwnd, &ps);

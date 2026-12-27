@@ -593,6 +593,10 @@ pub struct Prefs {
     pub city: String,
     pub latitude: f64,
     pub longitude: f64,
+    pub auto_check_updates: bool,
+    pub include_prerelease: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_version: Option<String>,
     #[serde(skip)]
     load_issue: Option<Arc<LoadIssue>>,
 }
@@ -653,6 +657,9 @@ impl Default for Prefs {
             city: "上海".into(),
             latitude: 31.2304,
             longitude: 121.4737,
+            auto_check_updates: true,
+            include_prerelease: false,
+            skipped_version: None,
             load_issue: None,
         }
     }
@@ -900,6 +907,26 @@ impl Prefs {
         }
         if !matches!(self.interval, 1 | 2 | 5) {
             self.interval = 2;
+        }
+        let current_ver = crate::update::version::current_version();
+        self.skipped_version = self
+            .skipped_version
+            .as_deref()
+            .and_then(crate::update::version::SemVer::parse)
+            .filter(|v| *v > current_ver)
+            .map(|v| v.to_string());
+    }
+
+    pub fn is_version_skipped(&self, version: &str) -> bool {
+        let Some(skipped) = self.skipped_version.as_deref() else {
+            return false;
+        };
+        match (
+            crate::update::version::SemVer::parse(skipped),
+            crate::update::version::SemVer::parse(version),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => skipped.trim_start_matches(['v', 'V']) == version.trim_start_matches(['v', 'V']),
         }
     }
 
@@ -2187,6 +2214,31 @@ mod tests {
         assert_eq!(prefs.style_for("system:CPU").text_mode, 0);
         prefs.set_meter_kind("system:CPU", MeterKind::Pie);
         assert_eq!(prefs.style_for("system:CPU").text_mode, 0);
+    }
+
+    #[test]
+    fn update_prefs_default_and_normalize_skipped_version() {
+        let mut legacy: Prefs = serde_json::from_str(r#"{"Interval":2}"#).unwrap();
+        legacy.normalize();
+        assert!(legacy.auto_check_updates);
+        assert!(!legacy.include_prerelease);
+        assert_eq!(legacy.skipped_version, None);
+
+        legacy.skipped_version = Some("v9.9.9".into());
+        legacy.normalize();
+        assert_eq!(legacy.skipped_version.as_deref(), Some("9.9.9"));
+        assert!(legacy.is_version_skipped("9.9.9"));
+        assert!(legacy.is_version_skipped("v9.9.9"));
+        assert!(!legacy.is_version_skipped("9.9.8"));
+
+        // Versions <= current or invalid are cleared on normalize.
+        legacy.skipped_version = Some(env!("CARGO_PKG_VERSION").into());
+        legacy.normalize();
+        assert_eq!(legacy.skipped_version, None);
+
+        legacy.skipped_version = Some("not-a-semver".into());
+        legacy.normalize();
+        assert_eq!(legacy.skipped_version, None);
     }
 
     #[test]

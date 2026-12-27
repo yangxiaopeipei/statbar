@@ -569,6 +569,7 @@ mod tests {
         let weather = WeatherModule::new(&prefs);
         let ai = AiModule::new();
         let power = crate::power::PowerModule::new();
+        let update = UpdateModule::new();
         let mut win = SettingsWindow::new("StatBarThemeTest");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(test_proc),
@@ -621,7 +622,7 @@ mod tests {
             for page in [None, Some("system:CPU".to_owned())] {
                 win.selected = page;
                 win.scroll_y = 0.0;
-                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                 assert!(!win.hits.is_empty());
                 assert!(win
                     .hits
@@ -629,7 +630,7 @@ mod tests {
                     .all(|h| h.rect.left < h.rect.right && h.rect.top < h.rect.bottom));
                 if win.selected.is_some() {
                     win.scroll_y = win.max_scroll;
-                    win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                    win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                     assert!(win
                         .hits
                         .iter()
@@ -648,7 +649,7 @@ mod tests {
                 assert!(!prefs.shown(&net));
                 win.select_page(None, &prefs);
                 win.rail_scroll_y = 0.0;
-                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                 assert!(win.rail_list_clip.bottom > win.rail_list_clip.top);
                 assert!(!win.hits.iter().any(|h| h.action == SettingsAction::ToggleItem(net.clone())));
                 let mut expected = vec![SettingsAction::SelectPage(None)];
@@ -659,14 +660,14 @@ mod tests {
                 ]));
                 for action in &expected {
                     win.key_down(VK_TAB, &mut prefs, &items);
-                    win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                    win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                     assert!(win.input.focus == Some(Target::Button(action.clone())));
                     assert!(win.hits.iter().any(|h| h.rect.left < RAIL_W && h.action == *action));
                 }
                 assert_eq!(win.key_down(VK_SPACE, &mut prefs, &items).1, Some(SettingsAction::ToggleItem(net)));
                 for action in expected.iter().rev().skip(1) {
                     win.tab(true);
-                    win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                    win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                     assert!(win.input.focus == Some(Target::Button(action.clone())));
                     assert!(win.hits.iter().any(|h| h.rect.left < RAIL_W && h.action == *action));
                 }
@@ -674,13 +675,13 @@ mod tests {
 
             win.select_page(Some("system:NET".into()), &prefs);
             win.scroll_y = 400.0;
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(win.edit_purpose, EditPurpose::None);
             assert!(!win.all_body_focus.iter().any(|(_, target)| *target == Target::Edit));
             // Shift+Tab from the interval selector reveals the Add action above the viewport.
             win.input.focus = Some(Target::Button(SettingsAction::SetServiceInterval(0)));
             win.tab(true);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             let type_draft = |win: &mut SettingsWindow, text: &str| {
                 let text = to_wide(text);
                 unsafe { SetWindowTextW(win.edit_hwnd, PCWSTR(text.as_ptr())).unwrap(); }
@@ -689,18 +690,18 @@ mod tests {
             assert_eq!(win.key_down(VK_RETURN, &mut prefs, &items).1, Some(SettingsAction::EditService(None)));
             for interval in crate::config::SERVICE_INTERVALS {
                 win.tab(false);
-                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                 assert_eq!(win.key_down(VK_SPACE, &mut prefs, &items).1, Some(SettingsAction::SetServiceInterval(interval)));
             }
             for service in &crate::monitor::network::SERVICES {
                 win.tab(false);
-                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                 let action = SettingsAction::ToggleService(service.id);
                 assert_eq!(win.key_down(VK_SPACE, &mut prefs, &items).1, Some(action));
             }
             win.begin_service_edit(None, &prefs);
             for _ in 0..2 {
-                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             }
             assert_eq!(win.edit_purpose, EditPurpose::ServiceAddress);
             assert!(!win.service_name_hwnd.0.is_null());
@@ -717,15 +718,15 @@ mod tests {
             assert_eq!(win.key_down(VK_RETURN, &mut prefs, &items).1, Some(SettingsAction::SaveService));
             assert!(!win.save_service(&mut prefs));
             assert!(win.service_edit.as_ref().unwrap().error.is_some());
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(SettingsWindow::control_text(win.service_name_hwnd), "家里 NAS");
             win.on_mouse_wheel(win.client_w, win.client_h / 2, -120);
             assert!(win.key_down(VK_RETURN, &mut prefs, &items).1.is_none());
             win.scroll_y = 0.0;
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             win.reveal_edit_pending = true;
             for _ in 0..2 {
-                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             }
             assert_eq!(SettingsWindow::control_text(win.service_name_hwnd), "家里 NAS");
             assert_eq!(win.read_edit_text(), "not a hostname");
@@ -742,7 +743,7 @@ mod tests {
             assert!(prefs.custom_services.is_empty());
             win.select_page(Some(ALERTS_KEY.into()), &prefs);
             win.select_alert_group(true);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert!(win.all_body_focus.iter().any(|(_, target)| *target == Target::Button(
                 SettingsAction::ToggleAlert(AlertKind::AiDailyTokens)
             )));
@@ -756,8 +757,8 @@ mod tests {
             }
             win.begin_alert_edit(AlertKind::AiDailyTokens, AlertField::Threshold, &prefs);
             // The editor scrolls into view after the expanded row is measured.
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(win.edit_purpose, EditPurpose::AlertValue(AlertKind::AiDailyTokens, AlertField::Threshold));
             type_draft(&mut win, "bad draft");
             assert!(!win.save_alert_edit(AlertKind::AiDailyTokens, AlertField::Threshold, &mut prefs));
@@ -765,39 +766,39 @@ mod tests {
             assert!(error.is_some());
             let edit_action = SettingsAction::EditAlert(AlertKind::AiDailyTokens, AlertField::Threshold);
             win.scroll_y = (win.scroll_y - 40.0).max(0.0);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             let button = win.hits.iter().find(|hit| hit.action == edit_action).unwrap().rect;
             let x = ((button.left + button.right) * 0.5 * scale) as i32;
             let y = ((button.top + button.bottom) * 0.5 * scale) as i32;
             win.on_lbutton_down(x, y, &mut prefs);
             assert_eq!(win.on_lbutton_up(x, y, &[], &mut prefs).1, Some(edit_action));
             win.begin_alert_edit(AlertKind::AiDailyTokens, AlertField::Threshold, &prefs);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(win.edit_purpose, EditPurpose::AlertValue(AlertKind::AiDailyTokens, AlertField::Threshold));
             assert_eq!(win.read_edit_text(), "bad draft");
             assert_eq!(win.alert_edit.as_ref().unwrap().error, error);
             win.select_alert_group(false);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(win.edit_purpose, EditPurpose::None);
             assert!(win.key_down(VK_RETURN, &mut prefs, &items).1.is_none_or(|a| !matches!(a, SettingsAction::SaveAlert(..))));
             win.select_alert_group(true);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(win.read_edit_text(), "bad draft");
             assert_eq!(win.alert_edit.as_ref().unwrap().error, error);
             win.select_page(Some("system:NET".into()), &prefs);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert_eq!(win.edit_purpose, EditPurpose::None);
             assert!(win.input.edit_rect.is_none());
 
             win.select_page(Some(DEVICES_KEY.into()), &prefs);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert!(win.all_body_focus.iter().any(|(_, target)| *target == Target::Button(
                 SettingsAction::SelectPage(Some("power:pc".into()))
             )));
             win.select_page(Some("power:pc".into()), &prefs);
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             assert!(win.all_body_focus.iter().any(|(_, target)| *target == Target::Button(
                 SettingsAction::TogglePopupCard("power:pc".into(), "watts")
             )));
@@ -812,30 +813,30 @@ mod tests {
         }).collect();
         win.font_dropdown_open = true;
         win.reveal_edit_pending = true;
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
         assert!(win.font_edit_owns(win.edit_hwnd));
         let last = SettingsAction::ChooseFont(Some("Test Face 23".into()));
         assert!(!win.hits.iter().any(|h| h.action == last));
         win.key_down(VK_DOWN, &mut prefs, &items);
         assert!(win.input.focus == Some(Target::FontList));
         for _ in 0..24 { win.key_down(VK_NEXT, &mut prefs, &items); }
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
         assert!(win.font_scroll_y > 0.0);
         assert_eq!(win.key_down(VK_RETURN, &mut prefs, &items).1, Some(last));
         win.key_down(VK_PRIOR, &mut prefs, &items);
         assert!(win.font_cursor.unwrap() < 24);
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
         win.tab_from_font(true); // Shift+Tab from candidate list.
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
         assert!(win.font_dropdown_open && win.input.focus == Some(Target::Edit));
         assert_eq!(win.edit_purpose, EditPurpose::FontSearch);
         win.key_down(VK_DOWN, &mut prefs, &items);
         assert!(win.input.focus == Some(Target::FontList));
         win.key_down(VK_TAB, &mut prefs, &items);
         assert!(!win.font_dropdown_open && win.input.focus != Some(Target::FontList));
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
         assert!(matches!(win.input.focus, Some(Target::Button(SettingsAction::SetStripWeight(_)))));
         assert!(win.hits.iter().any(|h| matches!(h.action, SettingsAction::SetStripWeight(_))));
 
@@ -844,33 +845,33 @@ mod tests {
         };
         let online = [item("power:bedroom", "设备电量 · Keyboard")];
         win.select_page(Some("power:bedroom".into()), &prefs);
-        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power, &update);
         win.reveal_edit_pending = true;
-        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power);
-        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power, &update);
+        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power, &update);
         assert_eq!(win.edit_purpose, EditPurpose::PowerAlias);
         let type_text = to_wide("Board");
         unsafe { SetWindowTextW(win.edit_hwnd, PCWSTR(type_text.as_ptr())).unwrap(); }
         win.on_edit_changed();
-        win.paint(dc, &gfx, &[], &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &[], &prefs, &weather, &ai, &power, &update);
         assert_eq!(win.selected.as_deref(), Some("power:bedroom"));
         assert_eq!(win.selected_title.as_deref(), Some("Keyboard"));
         assert!(win.unavailable_scroll.is_some());
         assert!(win.all_body_focus.is_empty());
         assert_eq!(win.edit_purpose, EditPurpose::None);
         assert!(win.key_down(VK_RETURN, &mut prefs, &[]).1.is_none());
-        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power, &update);
         assert!(win.unavailable_scroll.is_none());
         assert_eq!(win.edit_purpose, EditPurpose::PowerAlias);
         assert_eq!(win.read_edit_text(), "Board");
 
         let online = [item("ai:test", "Test AI")];
         win.select_page(Some("ai:test".into()), &prefs);
-        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power);
-        win.paint(dc, &gfx, &[], &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power, &update);
+        win.paint(dc, &gfx, &[], &prefs, &weather, &ai, &power, &update);
         assert_eq!(win.selected_title.as_deref(), Some("Test AI"));
         assert!(win.unavailable_scroll.is_some() && win.all_body_focus.is_empty());
-        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &online, &prefs, &weather, &ai, &power, &update);
         assert!(win.unavailable_scroll.is_none() && !win.all_body_focus.is_empty());
 
         unsafe {

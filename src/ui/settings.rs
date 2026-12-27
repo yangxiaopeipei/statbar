@@ -40,6 +40,7 @@ use crate::ui::meter::{
     StripItem,
 };
 use crate::ui::{to_wide, Graphics};
+use crate::update::{format_bytes, UpdateModule, UpdateState};
 use crate::weather::{City, WeatherModule};
 
 pub const SOURCES_KEY: &str = "@sources";
@@ -127,6 +128,14 @@ pub enum SettingsAction {
     ToggleShowUsedQuota,
     SetTokenFallback(i32),
     RefreshAi,
+    CheckForUpdates,
+    StartUpdate,
+    CancelUpdate,
+    OpenReleasePage,
+    SkipUpdateVersion(String),
+    ClearSkippedVersion,
+    ToggleAutoCheckUpdates,
+    ToggleIncludePrerelease,
     ResetSlider(SliderId),
     ScrollPreview(i32),
     RequestExitApp,
@@ -231,6 +240,7 @@ pub struct SettingsWindow {
     focus_edit_pending: bool,
     reveal_edit_pending: bool,
     reveal_focus_pending: bool,
+    reveal_updates_pending: bool,
     pending_exit_confirm: bool,
     city_query: String,
     alias_drafts: HashMap<String, String>,
@@ -300,6 +310,7 @@ impl SettingsWindow {
             focus_edit_pending: false,
             reveal_edit_pending: false,
             reveal_focus_pending: false,
+            reveal_updates_pending: false,
             pending_exit_confirm: false,
             city_query: String::new(),
             alias_drafts: HashMap::new(),
@@ -361,6 +372,12 @@ impl SettingsWindow {
         self.invalidate();
     }
 
+    pub fn open_updates(&mut self, gfx: &Graphics, prefs: &Prefs) {
+        self.open(None, gfx, prefs);
+        self.reveal_updates_pending = true;
+        self.invalidate();
+    }
+
     fn select_page(&mut self, page: Option<String>, prefs: &Prefs) {
         self.service_edit = None;
         if self.selected != page {
@@ -381,6 +398,7 @@ impl SettingsWindow {
         self.focus_edit_pending = false;
         self.reveal_edit_pending = false;
         self.reveal_focus_pending = false;
+        self.reveal_updates_pending = false;
         self.pending_exit_confirm = false;
         self.feedback = None;
         self.style_feedback = None;
@@ -412,6 +430,7 @@ impl SettingsWindow {
         self.focus_edit_pending = false;
         self.reveal_edit_pending = false;
         self.reveal_focus_pending = false;
+        self.reveal_updates_pending = false;
         self.hide_edit();
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -980,6 +999,7 @@ impl SettingsWindow {
         prefs: &mut Prefs,
         weather: &mut WeatherModule,
         ai: &mut AiModule,
+        update: &mut UpdateModule,
         host_hwnd: HWND,
     ) -> (bool, Option<String>, bool, bool) {
         let mut strip_dirty = false;
@@ -1300,6 +1320,34 @@ impl SettingsWindow {
             SettingsAction::RefreshAi => {
                 ai.poll_if_due(host_hwnd, true);
             }
+            SettingsAction::CheckForUpdates => {
+                update.check_now(host_hwnd, prefs, true);
+            }
+            SettingsAction::StartUpdate => {
+                update.start_download(host_hwnd);
+            }
+            SettingsAction::CancelUpdate => {
+                update.cancel_download();
+            }
+            SettingsAction::OpenReleasePage => {
+                if !crate::update::open_release_page(update.release_page_url()) {
+                    self.save_error = Some("无法打开浏览器，请手动访问发布页下载。".into());
+                }
+            }
+            SettingsAction::SkipUpdateVersion(ver) => {
+                self.commit_setting(prefs, |p| p.skipped_version = Some(ver));
+            }
+            SettingsAction::ClearSkippedVersion => {
+                self.commit_setting(prefs, |p| p.skipped_version = None);
+            }
+            SettingsAction::ToggleAutoCheckUpdates => {
+                self.commit_setting(prefs, |p| p.auto_check_updates = !p.auto_check_updates);
+            }
+            SettingsAction::ToggleIncludePrerelease => {
+                if self.commit_setting(prefs, |p| p.include_prerelease = !p.include_prerelease) {
+                    update.on_channel_changed(host_hwnd, prefs);
+                }
+            }
             SettingsAction::ResetSlider(id) => {
                 match prefs.update_and_save(|next| reset_slider_value(&id, next)) {
                     Ok(()) => {
@@ -1342,6 +1390,7 @@ impl SettingsWindow {
         weather: &WeatherModule,
         ai: &AiModule,
         power: &crate::power::PowerModule,
+        update: &UpdateModule,
     ) {
         if self.hwnd.0.is_null() {
             return;
@@ -1387,6 +1436,7 @@ impl SettingsWindow {
         let mut preview_max = 0.0f32;
         let mut preview_rect: Option<D2D_RECT_F> = None;
         let mut preview_eff = self.preview_scroll_x.max(0.0);
+        let mut update_section_rect: Option<D2D_RECT_F> = None;
 
         let selected = self.selected.clone();
         let sel_item = selected.as_deref().and_then(|key| all_items.iter().find(|item| item.key == key));
@@ -1464,6 +1514,15 @@ impl SettingsWindow {
                 version_rect,
                 hex_color(pal.muted),
             );
+            if update.unskipped_available(prefs).is_some() {
+                let dot = D2D_RECT_F {
+                    left: version_rect.right - 5.0,
+                    top: version_rect.top - 1.5,
+                    right: version_rect.right + 1.5,
+                    bottom: version_rect.top + 5.0,
+                };
+                fill_round(g, dot, 3.25, hex_color(pal.warning));
+            }
 
             // At short/high-DPI sizes, scroll categories, indicators and footer together below the brand.
             // At normal sizes, retain the fixed categories/footer and scroll only the indicators.
@@ -1841,12 +1900,13 @@ impl SettingsWindow {
                     D2D_RECT_F { left: mx + 14.0, right: mx + mw - 14.0, top: cy + 38.0, bottom: status.bottom - 8.0 }, pal.muted);
                 cy = status.bottom;
             } else if selected.is_none() {
-                let (next_y, f_rect, f_max, f_count) = draw_general_settings_page(
+                let (next_y, f_rect, f_max, f_count, u_rect) = draw_general_settings_page(
                     g,
                     family,
                     &pal,
                     light,
                     prefs,
+                    update,
                     fonts,
                     font_dropdown_open,
                     &font_query,
@@ -1866,6 +1926,7 @@ impl SettingsWindow {
                 font_list_layout = f_rect;
                 font_max = f_max;
                 font_choice_count = f_count;
+                update_section_rect = Some(u_rect);
                 if let Some(list) = f_rect.filter(|_| f_count != 0) {
                     all_body_focus.push((D2D_RECT_F { bottom: list.top + FONT_ROW_H, ..list }, input::Target::FontList));
                 }
@@ -2030,6 +2091,21 @@ impl SettingsWindow {
                 self.reveal_body_rect(D2D_RECT_F { top, bottom: rect.bottom + extra, ..*rect });
                 self.focus_edit_pending = true;
                 if self.scroll_y != before { self.invalidate(); }
+            }
+        }
+
+        if std::mem::take(&mut self.reveal_updates_pending) {
+            if let Some(rect) = update_section_rect {
+                let before = self.scroll_y;
+                let max_h = (self.body_view_rect.bottom - self.body_view_rect.top - 8.0).max(80.0);
+                let target = D2D_RECT_F {
+                    bottom: rect.bottom.min(rect.top + max_h),
+                    ..rect
+                };
+                self.reveal_body_rect(target);
+                if (self.scroll_y - before).abs() > 0.5 {
+                    self.invalidate();
+                }
             }
         }
 
@@ -2199,6 +2275,7 @@ fn draw_general_settings_page(
     pal: &Palette,
     light: bool,
     prefs: &Prefs,
+    update: &UpdateModule,
     fonts: &[FontChoice],
     dropdown_open: bool,
     font_query: &str,
@@ -2213,7 +2290,7 @@ fn draw_general_settings_page(
     sliders: &mut Vec<SliderHit>,
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
     desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
-) -> (f32, Option<D2D_RECT_F>, f32, usize) {
+) -> (f32, Option<D2D_RECT_F>, f32, usize, D2D_RECT_F) {
     y = section_label(g, family, pal, "外观与启动", x, y);
     let card1_h = 296.0;
     draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card1_h });
@@ -2489,6 +2566,10 @@ fn draw_general_settings_page(
     draw_slider_row(g, family, pal, prefs, "横柱高度", sample_hor.bar_height(&eff_gauges), 6, 26, SliderId::GlobalHorizH, x + 14.0, y + 186.0, w - 28.0, hits, sliders, tooltips);
     y += card4_h + 16.0;
 
+    let update_top = y;
+    y = draw_update_card(g, family, pal, prefs, update, x, w, y, hits);
+    let update_rect = D2D_RECT_F { left: x, top: update_top, right: x + w, bottom: y - 8.0 };
+
     if pending_exit_confirm {
         let cancel_w = (text_width(g, family, "取消", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(66.0);
         let confirm_w = (text_width(g, family, "确认退出", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(88.0);
@@ -2511,7 +2592,391 @@ fn draw_general_settings_page(
         button::text(g, family, pal, exit_btn, "退出程序", ButtonStyle::Danger);
         hits.push(HitRegion { rect: exit_btn, action: SettingsAction::RequestExitApp });
     }
-    (y + 48.0, font_list_rect, font_max_scroll, total_rows)
+    (y + 48.0, font_list_rect, font_max_scroll, total_rows, update_rect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_update_card(
+    g: &Graphics,
+    family: Option<&str>,
+    pal: &Palette,
+    prefs: &Prefs,
+    update: &UpdateModule,
+    x: f32,
+    w: f32,
+    mut y: f32,
+    hits: &mut Vec<HitRegion>,
+) -> f32 {
+    y = section_label(g, family, pal, "软件更新", x, y);
+    let inner_x = x + 14.0;
+    let inner_w = (w - 28.0).max(120.0);
+
+    let (top_btn_label, top_btn_action) = match &update.state {
+        UpdateState::Checking => ("检查中…", None),
+        UpdateState::Downloading { .. } => ("取消下载", Some(SettingsAction::CancelUpdate)),
+        UpdateState::Verifying(_) | UpdateState::Applying(_) => ("更新中…", None),
+        _ => ("检查更新", Some(SettingsAction::CheckForUpdates)),
+    };
+    let top_btn_w = (text_width(g, family, top_btn_label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0)
+        .max(88.0)
+        .min((inner_w * 0.42).max(76.0));
+    let status_max_w = (inner_w - top_btn_w - 12.0).max(80.0);
+
+    let (status_text, status_color) = match &update.state {
+        UpdateState::Idle => match update.last_checked_label() {
+            Some(ts) => (format!("上次检查：{ts}"), pal.muted),
+            None => ("自动检查新版本".into(), pal.muted),
+        },
+        UpdateState::Checking => ("正在检查更新…".into(), pal.muted),
+        UpdateState::UpToDate => match update.last_checked_label() {
+            Some(ts) => (format!("已是最新版本 · {ts} 检查"), pal.success),
+            None => ("已是最新版本".into(), pal.success),
+        },
+        UpdateState::Available(rel) => {
+            if prefs.is_version_skipped(&rel.version) {
+                (format!("已忽略新版本 v{}", rel.version), pal.muted)
+            } else if rel.prerelease {
+                (format!("发现测试版 v{}", rel.version), pal.accent)
+            } else {
+                (format!("发现新版本 v{}", rel.version), pal.accent)
+            }
+        }
+        UpdateState::Downloading {
+            release,
+            downloaded,
+            total,
+        } => {
+            let msg = match total {
+                Some(tot) if *tot > 0 => {
+                    let pct = ((*downloaded).saturating_mul(100) / *tot).min(100);
+                    format!(
+                        "正在下载 v{}… {pct}%（{} / {}）",
+                        release.version,
+                        format_bytes(*downloaded),
+                        format_bytes(*tot)
+                    )
+                }
+                _ => format!("正在下载 v{}… {}", release.version, format_bytes(*downloaded)),
+            };
+            (msg, pal.accent)
+        }
+        UpdateState::Verifying(rel) => (
+            format!("正在验证 v{} 完整性并解压…", rel.version),
+            pal.accent,
+        ),
+        UpdateState::Applying(rel) => (
+            format!("正在更新至 v{} 并重启…", rel.version),
+            pal.accent,
+        ),
+        UpdateState::Error { message, .. } => (message.clone(), pal.danger),
+    };
+
+    let status_h = multiline_wrapped_height(g, family, &status_text, 11.5, status_max_w);
+    let top_row_h = (22.0 + status_h).max(38.0);
+    let progress_frac = match &update.state {
+        UpdateState::Downloading { downloaded, total, .. } => Some(match total {
+            Some(tot) if *tot > 0 => (*downloaded as f32 / *tot as f32).clamp(0.0, 1.0),
+            _ => 0.0,
+        }),
+        UpdateState::Verifying(_) | UpdateState::Applying(_) => Some(1.0),
+        _ => None,
+    };
+    let progress_h = if progress_frac.is_some() { 14.0 } else { 0.0 };
+
+    // Pre-measure optional release details sub-panel so the card height fits exactly.
+    let release = update.active_release();
+    let box_inner_w = (inner_w - 20.0).max(80.0);
+    let mut panel_h = 0.0f32;
+    let mut panel_header = String::new();
+    let mut panel_notes_h = 0.0f32;
+    let mut panel_fallback: Option<&'static str> = None;
+    let mut panel_fallback_h = 0.0f32;
+    let mut btn_rows: Vec<Vec<(f32, &str, SettingsAction, ButtonStyle)>> = Vec::new();
+
+    if let Some(rel) = release {
+        let skipped = prefs.is_version_skipped(&rel.version);
+        let mut head_parts = vec![format!("v{}", rel.version)];
+        if let Some(date) = &rel.published_date {
+            head_parts.push(date.clone());
+        }
+        if rel.prerelease {
+            head_parts.push("测试版".into());
+        }
+        if let Some(asset) = &rel.portable_asset {
+            if asset.size > 0 {
+                head_parts.push(format_bytes(asset.size));
+            }
+        }
+        panel_header = head_parts.join(" · ");
+        panel_notes_h = multiline_wrapped_height(g, family, &rel.notes_summary, 11.5, box_inner_w);
+        if let Err(reason) = update.can_self_update(rel) {
+            panel_fallback = Some(reason);
+            panel_fallback_h = multiline_wrapped_height(g, family, reason, 11.5, box_inner_w) + 4.0;
+        }
+        let show_actions = !matches!(
+            update.state,
+            UpdateState::Downloading { .. } | UpdateState::Verifying(_) | UpdateState::Applying(_)
+        );
+        if show_actions {
+            let mut btns: Vec<(&str, SettingsAction, ButtonStyle)> = Vec::new();
+            if panel_fallback.is_none() {
+                let primary_lbl = if matches!(update.state, UpdateState::Error { .. }) {
+                    "重试更新"
+                } else if skipped {
+                    "仍要更新"
+                } else {
+                    "下载并更新"
+                };
+                btns.push((primary_lbl, SettingsAction::StartUpdate, ButtonStyle::Primary));
+                btns.push(("查看发布页", SettingsAction::OpenReleasePage, ButtonStyle::Link));
+            } else {
+                btns.push(("前往手动下载", SettingsAction::OpenReleasePage, ButtonStyle::Link));
+            }
+            if skipped {
+                btns.push(("取消忽略", SettingsAction::ClearSkippedVersion, ButtonStyle::Normal));
+            } else {
+                btns.push((
+                    "忽略此版本",
+                    SettingsAction::SkipUpdateVersion(rel.version.clone()),
+                    ButtonStyle::Normal,
+                ));
+            }
+
+            let mut cur_w = 0.0f32;
+            btn_rows.push(Vec::new());
+            for (lbl, act, style) in btns {
+                let extra = if style == ButtonStyle::Link { 38.0 } else { 24.0 };
+                let bw = (text_width(g, family, lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + extra)
+                    .max(76.0)
+                    .min(box_inner_w);
+                let need = if btn_rows.last().unwrap().is_empty() {
+                    bw
+                } else {
+                    8.0 + bw
+                };
+                if !btn_rows.last().unwrap().is_empty() && cur_w + need > box_inner_w {
+                    btn_rows.push(vec![(bw, lbl, act, style)]);
+                    cur_w = bw;
+                } else {
+                    btn_rows.last_mut().unwrap().push((bw, lbl, act, style));
+                    cur_w += need;
+                }
+            }
+        }
+        let btn_area_h = if btn_rows.is_empty() {
+            0.0
+        } else {
+            8.0 + btn_rows.len() as f32 * 30.0 + (btn_rows.len().saturating_sub(1)) as f32 * 8.0
+        };
+        panel_h = 10.0 + 22.0 + 4.0 + panel_notes_h + panel_fallback_h + btn_area_h + 10.0;
+    }
+
+    let panel_block_h = if panel_h > 0.0 { 10.0 + panel_h } else { 0.0 };
+    let toggles_h = 12.0 + 36.0 + 12.0 + 36.0;
+    let card_h = 10.0 + top_row_h + progress_h + panel_block_h + toggles_h + 10.0;
+
+    draw_card(
+        g,
+        pal,
+        D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + card_h,
+        },
+    );
+
+    let mut ry = y + 10.0;
+    let top_btn = D2D_RECT_F {
+        left: inner_x + inner_w - top_btn_w,
+        top: ry + 4.0,
+        right: inner_x + inner_w,
+        bottom: ry + 34.0,
+    };
+    if let Some(action) = top_btn_action {
+        let style = if matches!(action, SettingsAction::CancelUpdate) {
+            ButtonStyle::Danger
+        } else {
+            ButtonStyle::Normal
+        };
+        button::text(g, family, pal, top_btn, top_btn_label, style);
+        hits.push(HitRegion {
+            rect: top_btn,
+            action,
+        });
+    } else {
+        button::text(g, family, pal, top_btn, top_btn_label, ButtonStyle::Disabled);
+    }
+
+    draw_text_line(
+        g,
+        family,
+        concat!("当前版本 v", env!("CARGO_PKG_VERSION")),
+        13.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        D2D_RECT_F {
+            left: inner_x,
+            top: ry,
+            right: top_btn.left - 10.0,
+            bottom: ry + 22.0,
+        },
+        hex_color(pal.ink),
+    );
+    draw_wrapped_text(
+        g,
+        family,
+        &status_text,
+        11.5,
+        D2D_RECT_F {
+            left: inner_x,
+            top: ry + 22.0,
+            right: top_btn.left - 10.0,
+            bottom: ry + 22.0 + status_h,
+        },
+        status_color,
+    );
+    ry += top_row_h;
+
+    if let Some(frac) = progress_frac {
+        let bar = D2D_RECT_F {
+            left: inner_x,
+            top: ry + 4.0,
+            right: inner_x + inner_w,
+            bottom: ry + 10.0,
+        };
+        fill_round(g, bar, 3.0, hex_color(pal.input_border));
+        if frac > 0.0 {
+            let fill_w = ((bar.right - bar.left) * frac).max(6.0).min(bar.right - bar.left);
+            fill_round(
+                g,
+                D2D_RECT_F {
+                    right: bar.left + fill_w,
+                    ..bar
+                },
+                3.0,
+                hex_color(pal.accent),
+            );
+        }
+        ry += progress_h;
+    }
+
+    if let Some(rel) = release {
+        ry += 10.0;
+        let panel = D2D_RECT_F {
+            left: inner_x,
+            top: ry,
+            right: inner_x + inner_w,
+            bottom: ry + panel_h,
+        };
+        fill_round(g, panel, 6.0, hex_color(pal.tile));
+        stroke_round(g, panel, 6.0, hex_color(pal.card_border));
+
+        let mut py = panel.top + 10.0;
+        let px = panel.left + 10.0;
+        let pr = panel.right - 10.0;
+        draw_text_line(
+            g,
+            family,
+            &panel_header,
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            D2D_RECT_F {
+                left: px,
+                top: py,
+                right: pr,
+                bottom: py + 22.0,
+            },
+            hex_color(pal.ink),
+        );
+        py += 26.0;
+
+        draw_wrapped_text(
+            g,
+            family,
+            &rel.notes_summary,
+            11.5,
+            D2D_RECT_F {
+                left: px,
+                top: py,
+                right: pr,
+                bottom: py + panel_notes_h,
+            },
+            pal.muted,
+        );
+        py += panel_notes_h;
+
+        if let Some(reason) = panel_fallback {
+            py += 4.0;
+            let rh = panel_fallback_h - 4.0;
+            draw_wrapped_text(
+                g,
+                family,
+                reason,
+                11.5,
+                D2D_RECT_F {
+                    left: px,
+                    top: py,
+                    right: pr,
+                    bottom: py + rh,
+                },
+                pal.warning,
+            );
+            py += rh;
+        }
+
+        if !btn_rows.is_empty() {
+            py += 8.0;
+            for row in btn_rows {
+                let mut bx = px;
+                for (bw, lbl, act, style) in row {
+                    let rect = D2D_RECT_F {
+                        left: bx,
+                        top: py,
+                        right: bx + bw,
+                        bottom: py + 30.0,
+                    };
+                    button::text(g, family, pal, rect, lbl, style);
+                    hits.push(HitRegion { rect, action: act });
+                    bx = rect.right + 8.0;
+                }
+                py += 38.0;
+            }
+        }
+        ry = panel.bottom;
+    }
+
+    draw_row_divider(g, pal, inner_x, ry + 6.0, inner_w);
+    ry += 12.0;
+    draw_toggle_setting(
+        g,
+        family,
+        pal,
+        "每天自动检查更新",
+        prefs.auto_check_updates,
+        inner_x,
+        ry,
+        inner_w,
+        hits,
+        SettingsAction::ToggleAutoCheckUpdates,
+    );
+    draw_row_divider(g, pal, inner_x, ry + 42.0, inner_w);
+    ry += 48.0;
+    draw_toggle_setting(
+        g,
+        family,
+        pal,
+        "包含测试版更新",
+        prefs.include_prerelease,
+        inner_x,
+        ry,
+        inner_w,
+        hits,
+        SettingsAction::ToggleIncludePrerelease,
+    );
+
+    y + card_h + 16.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3948,6 +4413,7 @@ mod tests {
         let weather = WeatherModule::new(&prefs);
         let ai = AiModule::new();
         let power = crate::power::PowerModule::new();
+        let update = UpdateModule::new();
         let hinst = unsafe { GetModuleHandleW(None).unwrap() };
         let cls = "StatBarBoundedFontTestCls";
         let wcls = to_wide(cls);
@@ -4005,7 +4471,7 @@ mod tests {
         ];
         let dc = unsafe { GetDC(win.hwnd) };
         win.font_dropdown_open = true;
-        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
         // Font dropdown must remain bounded rather than stretching the entire page by thousands of DIPs.
         assert!(win.font_list_rect.is_some());
         let fl = win.font_list_rect.unwrap();
@@ -4040,6 +4506,7 @@ mod tests {
         let weather = WeatherModule::new(&prefs);
         let ai = AiModule::new();
         let power = crate::power::PowerModule::new();
+        let update = UpdateModule::new();
         let hinst = unsafe { GetModuleHandleW(None).unwrap() };
         let cls = "StatBarOverlapTestCls";
         let wcls = to_wide(cls);
@@ -4086,7 +4553,7 @@ mod tests {
         ] {
             win.selected = page.clone();
             win.scroll_y = 0.0;
-            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power);
+            win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             if page.as_deref() == Some(SOURCES_KEY) {
                 for action in [SettingsAction::ToggleShowUsedQuota, SettingsAction::RefreshAi, SettingsAction::SetTokenFallback(0)] {
                     assert!(win.all_body_focus.iter().any(|(_, target)| *target == input::Target::Button(action.clone())), "{action:?}");
@@ -4102,6 +4569,129 @@ mod tests {
                         page, a.action, a.rect, b.action, b.rect
                     );
                 }
+            }
+        }
+        unsafe {
+            let _ = ReleaseDC(win.hwnd, dc);
+        }
+    }
+
+    #[test]
+    fn update_card_renders_all_states_without_overlap_at_narrow_width() {
+        use crate::update::{ReleaseAsset, ReleaseInfo};
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+        let mut gfx = Graphics::new().unwrap();
+        let mut prefs = Prefs::default();
+        prefs.ui_font_size = 14;
+        gfx.ui_font_scale = prefs.ui_font_scale();
+        let weather = WeatherModule::new(&prefs);
+        let ai = AiModule::new();
+        let power = crate::power::PowerModule::new();
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = "StatBarUpdateCardTestCls";
+        let wcls = to_wide(cls);
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(test_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(wcls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = unsafe { RegisterClassW(&wc) };
+        let mut win = SettingsWindow::new(cls);
+        win.ensure_window(&prefs);
+        let scale = unsafe { GetDpiForWindow(win.hwnd) }.max(96) as f32 / 96.0;
+        unsafe {
+            MoveWindow(win.hwnd, 0, 0, (716.0 * scale) as i32, (440.0 * scale) as i32, false)
+                .unwrap();
+        }
+        let sample_release = ReleaseInfo {
+            version: "0.2.0-rc.1".into(),
+            tag_name: "v0.2.0-rc.1".into(),
+            prerelease: true,
+            published_date: Some("2026-12-25".into()),
+            notes_summary: "- 新增应用内自动检查与一键校验更新\n- 支持预发布版频道切换与忽略指定版本\n- 优化窄窗口下的多行排版与按钮折行".into(),
+            html_url: "https://github.com/yangxiaopeipei/statbar/releases/tag/v0.2.0-rc.1".into(),
+            portable_asset: Some(ReleaseAsset {
+                name: "StatBar_0.2.0-rc.1_x64-portable.zip".into(),
+                download_url: "https://github.com/yangxiaopeipei/statbar/releases/download/v0.2.0-rc.1/StatBar_0.2.0-rc.1_x64-portable.zip".into(),
+                size: 2_600_000,
+            }),
+            checksum_asset: Some(ReleaseAsset {
+                name: "SHA256SUMS.txt".into(),
+                download_url: "https://github.com/yangxiaopeipei/statbar/releases/download/v0.2.0-rc.1/SHA256SUMS.txt".into(),
+                size: 120,
+            }),
+        };
+        let dc = unsafe { GetDC(win.hwnd) };
+        let mut update = UpdateModule::new();
+        let states = [
+            (UpdateState::Idle, true, None),
+            (UpdateState::Checking, true, None),
+            (UpdateState::UpToDate, true, None),
+            (UpdateState::Available(sample_release.clone()), true, None),
+            (UpdateState::Available(sample_release.clone()), true, Some("0.2.0-rc.1".into())),
+            (UpdateState::Available(sample_release.clone()), false, None),
+            (
+                UpdateState::Downloading {
+                    release: sample_release.clone(),
+                    downloaded: 1_300_000,
+                    total: Some(2_600_000),
+                },
+                true,
+                None,
+            ),
+            (UpdateState::Verifying(sample_release.clone()), true, None),
+            (
+                UpdateState::Error {
+                    message: "安全校验未通过：下载的安装包与官方校验信息不一致，已停止更新。".into(),
+                    release: Some(sample_release.clone()),
+                },
+                true,
+                None,
+            ),
+        ];
+        for (state, writable, skipped) in states {
+            update.state = state.clone();
+            update.install_dir_writable = writable;
+            prefs.skipped_version = skipped;
+            win.selected = None;
+            win.scroll_y = 0.0;
+            win.reveal_updates_pending = true;
+            win.paint(dc, &gfx, &[], &prefs, &weather, &ai, &power, &update);
+            win.paint(dc, &gfx, &[], &prefs, &weather, &ai, &power, &update);
+            assert!(win.scroll_y > 0.0, "reveal_updates_pending should scroll update card into view");
+
+            for (i, a) in win.hits.iter().enumerate() {
+                for b in &win.hits[i + 1..] {
+                    let overlap_x = a.rect.left.max(b.rect.left) < a.rect.right.min(b.rect.right);
+                    let overlap_y = a.rect.top.max(b.rect.top) < a.rect.bottom.min(b.rect.bottom);
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "overlapping controls for update state {:?}: {:?} ({:?}) vs {:?} ({:?})",
+                        state, a.action, a.rect, b.action, b.rect
+                    );
+                }
+            }
+            assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::ToggleAutoCheckUpdates)));
+            assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::ToggleIncludePrerelease)));
+            match &state {
+                UpdateState::Available(_) if writable && prefs.skipped_version.is_none() => {
+                    assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::StartUpdate)));
+                    assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::OpenReleasePage)));
+                    assert!(win.all_body_focus.iter().any(|(_, t)| matches!(t, input::Target::Button(SettingsAction::SkipUpdateVersion(_)))));
+                }
+                UpdateState::Available(_) if prefs.skipped_version.is_some() => {
+                    assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::ClearSkippedVersion)));
+                }
+                UpdateState::Available(_) if !writable => {
+                    assert!(!win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::StartUpdate)));
+                    assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::OpenReleasePage)));
+                }
+                UpdateState::Downloading { .. } => {
+                    assert!(win.all_body_focus.iter().any(|(_, t)| *t == input::Target::Button(SettingsAction::CancelUpdate)));
+                }
+                _ => {}
             }
         }
         unsafe {
