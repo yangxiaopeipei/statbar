@@ -1,6 +1,6 @@
 [package]
 name = "statbar"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["yangxiaopeipei <yangxiaopeipei@gmail.com>"]
 description = "Lightweight native Windows taskbar monitor written in Rust with Win32 + Direct2D/DirectWrite"

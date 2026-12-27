@@ -35,10 +35,11 @@ cargo check --locked --all-targets
 
 - `src/main.rs`：程序入口、消息循环、托盘与窗口生命周期协调。
 - `src/config.rs`、`src/config/`：配置模型、持久化、向后兼容迁移与安全备份。
-- `src/monitor/`：CPU、内存、GPU、进程排行、物理磁盘/卷与网络/ICMP 诊断采样。
+- `src/monitor/` 负责 CPU、内存、GPU、进程排行、物理磁盘和卷、网卡信息、服务响应时间及公网 IP 查询。
 - `src/weather/`：Open-Meteo 天气拉取、城市搜索与 Direct2D 矢量天气图标绘制。
 - `src/power/`：本机电池（WinRT）、蓝牙 BLE 外设与 2.4G/USB HID 接收器电量采集。
 - `src/ai/`：本机 Magpie 网关只读额度与用量接口接入。
+- `src/update/` 负责检查 GitHub Releases、校验便携包、替换程序与重启。
 - `src/alerts.rs`：告警规则评估、冷却/持续时间状态机与通知触发。
 - `src/ui/`：任务栏嵌入条、详情弹窗、设置窗口、Direct2D 仪表与托盘菜单。
 - `build.rs`、`app.rc`、`app.manifest`：Windows 清单（Per-Monitor V2 DPI）、图标与 `VERSIONINFO` 资源嵌入。
@@ -49,11 +50,11 @@ cargo check --locked --all-targets
 - 涉及采样解析、配置校验、告警状态机或 UI 布局的核心逻辑，请同步补充 Rust 单元测试（`#[test]`）。
 - 提交 PR 前请确认以下检查全部通过：
   - `cargo check --locked --all-targets`
-  - `cargo test --locked -- --include-ignored`（配合隔离的 `STATBAR_CONFIG_DIR`）
+  - `.\build.ps1 -Test`（完整测试会使用独立的 `STATBAR_CONFIG_DIR` 和 `STATBAR_POPUP_DUMP_DIR`）
   - `cargo clippy --locked --all-targets`
 - 如需升级版本号，请确保以下位置保持一致：
   - `Cargo.toml`（并更新 `Cargo.lock`）
-  - `app.manifest`（`assemblyIdentity version="X.Y.Z.0"`）
+  - `app.manifest`（`assemblyIdentity version="X.Y.Z.0"`）和 `app.rc` 中的备用版本号
   - `CHANGELOG.md`（包含对应的 `## [X.Y.Z]` 变更说明）
 
 ## 许可协议

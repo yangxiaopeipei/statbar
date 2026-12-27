@@ -53,12 +53,13 @@ Optional live taskbar screenshot & demo GIF (drop into docs/images/, see docs/im
 | **Native Taskbar Embedding** | Supports Windows 11 centered taskbar, left-aligned modern taskbar (UI Automation), and classic taskbar (MSAA); Per-Monitor V2 high-DPI, automatic pagination, mouse-wheel paging, drag-to-reorder directly on the taskbar, and high-contrast light/dark taskbar adaptation |
 | **CPU / Memory / GPU** | Total/user/kernel CPU usage, per-core load, frequency, and ACPI thermal-zone temperature (distinct from core die temperature); memory usage, commit charge, cache, and non-paged pool; multi-GPU engines, VRAM, and available hardware telemetry without fabricating missing values across adapters |
 | **Disks** | Aggregate and per-physical-disk read/write throughput, active time, IOPS, average response time, model, and media type; fixed volumes with labels, filesystem, free space alerts, and click-to-open in Explorer |
-| **Network & Diagnostics** | Real-time upload/download throughput and totals (preferred physical adapter or aggregate); inspect and copy IPv4/IPv6, gateway, DNS, link speed, and Wi-Fi info; ICMP latency & packet-loss probing for the default gateway or custom hosts; manual-only ipify public IPv4/IPv6 lookup cleared upon leaving diagnostics |
+| **Network & Diagnostics** | Real-time upload/download throughput and totals (preferred physical adapter or aggregate); filters hidden OS adapters and stale addresses, with segmented adapter tabs and single-click row copy for IPv4/IPv6, gateway, DNS, link speed, and Wi-Fi info (collapsing disconnected NICs and extra addresses by default); HTTP/HTTPS response times for selected services and custom URLs; parallel Direct IP (IPv4-preferred, proxy-bypassed) and Proxy/TUN egress IPv4/IPv6 lookup with Direct2D vector country flags and ISP info (queried once on popup open and cleared on close) |
 | **Weather** | Real-time Open-Meteo conditions, hourly & 5-day forecast with precipitation probability, UV index, dew point, offline caching, city search (Chinese/Pinyin/English), and Direct2D vector animated/static weather icons |
-| **Device Power** | System battery level, health, charge/discharge wattage, and capacity (WinRT `Battery.AggregateBattery`), Bluetooth peripheral battery with live BLE connection verification, 2.4G/USB HID receiver telemetry (e.g., VXE NordicMouse 1K, NuPhy Node 75 HP), 60-sample battery history, and custom short labels |
-| **AI Quotas & Usage** | Read-only integration with local Magpie gateway (`127.0.0.1:3425`, `/v1/magpie/quotas` & `/v1/magpie/usage`) showing subscription quotas, today/7-day token usage, metered cost, request trends, and model ranking; never reads credentials, switches accounts, or scans session logs |
-| **Alerts & Notifications** | Low-battery alerts plus 13 opt-in alert rules (CPU, memory, GPU, temperature, low volume space, latency, gateway unreachable, AI short/long window quota, quota recovery/reset, daily tokens, and metered cost) with independent thresholds, sustain durations, and cooldowns |
+| **Device Power** | Switch between PC power and connected peripherals in a single row of tabs. Duplicate entries are merged, offline devices are hidden, and you can set custom short labels. The PC tab shows battery level, health, live charge/discharge wattage, and capacity (WinRT `Battery.AggregateBattery`). Peripheral battery readings support Bluetooth with live BLE connection checks and select 2.4 GHz/USB HID receivers, including VXE NordicMouse 1K and NuPhy Node 75 HP. |
+| **AI Quotas & Usage** | Read-only integration with local Magpie gateway (`127.0.0.1:3425`, `/v1/magpie/quotas` & `/v1/magpie/usage`) that automatically skips error or empty subscriptions; features provider-tabbed subscription accounts (quotas, expiry, reset credits), multi-period (`today`/`7d`/`30d`/`all`) token summaries (input/output/cache read & write/cost/speed), interactive metric/period bar chart, and model usage list; never reads credentials, switches accounts, or scans session logs |
+| **Alerts & Notifications** | Low-battery alerts plus 12 opt-in alert rules (CPU, memory, GPU, temperature, low volume space, Magpie gateway unavailable, AI short/long window quota, quota recovery/reset, daily tokens, and metered cost) with independent thresholds, sustain durations, and cooldowns |
 | **Detail Popups & Settings** | Drag or use `Ctrl+Up/Down` to reorder detail cards; top process list (3/5/6/8/10 rows) with context-menu quick actions (`Shift+F10` / right-click); centralized native settings window with live taskbar preview, DirectWrite font picker, 5 gauge styles, 7 color palettes, undo, and start-on-login |
+| **In-App Updates** | Daily silent GitHub Releases check (toggleable in Settings, optional pre-release channel, and per-version skip); verifies official portable ZIP against `SHA256SUMS.txt` (SHA-256 + CRC-32 + x64 PE check) before safely replacing and restarting, with a manual download link for read-only folders |
 
 ## Download & Usage
 
@@ -72,14 +73,20 @@ Download the latest release from [GitHub Releases](https://github.com/yangxiaope
 > **Windows SmartScreen notice**: Because this independent project does not currently purchase a commercial code-signing certificate, Windows SmartScreen may show a warning on first launch. All official builds are compiled directly from public source via [GitHub Actions](https://github.com/yangxiaopeipei/statbar/actions/workflows/release.yml). You can verify `SHA256SUMS.txt` and click **More info → Run anyway**, or build from source below:
 >
 > ```powershell
-> Get-FileHash .\StatBar_0.1.0_x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\StatBar_0.1.1_x64-portable.zip -Algorithm SHA256
 > ```
 
 ### Configuration & Data
 
-- Settings and weather cache are stored in `%LOCALAPPDATA%\DockP\` (`settings.json` and `weather.json`). Set `STATBAR_CONFIG_DIR` to isolate configuration in a custom directory.
-- Invalid alert rules, diagnostic targets, or popup layouts are handled safely without discarding valid settings, and the original `settings.json` is automatically backed up to `settings.json.bak` before saving repairs.
+- StatBar stores settings, weather data, performance history, and update status in `%LOCALAPPDATA%\DockP\` (`settings.json`, `weather.json`, `history.json`, and `update.json`). Set `STATBAR_CONFIG_DIR` to use a different directory.
+- Choose a separate time range for each CPU, memory, GPU, disk, and network chart. Options are 30 seconds, 1 minute, 5 minutes (default), 15 minutes, 30 minutes, and 1 hour. Recent data is restored on restart.
+- Invalid alert rules, service URLs, or popup layouts are handled safely without discarding valid settings, and the original `settings.json` is automatically backed up to `settings.json.bak` before saving repairs.
 - For the **AI Usage** module, run the local Magpie gateway on `127.0.0.1:3425` and click refresh in StatBar.
+- In **Settings → Network → Service status**, enable individual checks for Google, GitHub, ChatGPT, Claude, Gemini, Bilibili, Baidu, Taobao, and JD.com. Opening Network details with the diagnostics card visible checks each enabled service once. Select **Refresh** to repeat.
+- Automatic service checks are off by default. Select a 10-second, 30-second, 1-minute, or 5-minute interval to repeat checks while Network details is open with the diagnostics card enabled. Closing the popup stops the checks. Public IP lookups run independently.
+- Under **Service status**, select **Add service** to save up to 10 custom destinations. A host or IP defaults to HTTPS. A full URL can specify a port and path, such as `http://router.example:8080/status`. New entries are enabled immediately. Use the switch to pause checks or **Edit** to change or remove an address. The measurement ends when the HTTP response headers arrive.
+- When adding or editing an address, you can set a **Display name** of up to 64 characters. Leave it blank to show the address in Network details. Renaming a destination preserves its URL and enabled state.
+- Drag the six-dot handle beside a service or focus its switch and press `Ctrl+↑` or `Ctrl+↓` to reorder presets and custom addresses together. Network details show enabled services in the saved order. Disabled entries keep their positions. Service icons are built in and work offline.
 
 ## Building from Source
 
@@ -102,7 +109,7 @@ Or run Cargo directly:
 
 ```powershell
 cargo check --locked --all-targets
-cargo test --locked -- --include-ignored
+cargo test --locked
 cargo build --release --locked
 ```
 
