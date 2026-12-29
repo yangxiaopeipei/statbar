@@ -1,6 +1,6 @@
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
@@ -43,6 +43,7 @@ pub enum Icon {
     ArrowUpRight,
     Pin,
     PinFilled,
+    Location,
     Close,
     AppDefault,
     Google,
@@ -758,6 +759,41 @@ pub fn draw_vector_icon(
                 dot(4.4, y + 2.6, 0.95);
                 line(9.0, y + 2.6, 11.7, y + 2.6, 1.2 * s);
             }
+        }
+        Icon::Location => {
+            if let Ok(geo) = unsafe { g.d2d.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(pt(3.5, 6.4), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: pt(12.5, 6.4),
+                            size: D2D_SIZE_F {
+                                width: 4.5 * s,
+                                height: 4.5 * s,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: pt(12.5, 9.6),
+                            point2: pt(9.8, 12.2),
+                            point3: pt(8.0, 14.3),
+                        });
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: pt(6.2, 12.2),
+                            point2: pt(3.5, 9.6),
+                            point3: pt(3.5, 6.4),
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            g.dc_target
+                                .DrawGeometry(&geo, &brush, sw * 0.95, Some(&g.round_stroke));
+                        }
+                    }
+                }
+            }
+            circle(8.0, 6.4, 1.7, sw * 0.88);
         }
     }
 }

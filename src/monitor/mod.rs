@@ -87,11 +87,6 @@ impl MonitorModule {
         self.apps_loading = false;
     }
 
-    pub fn set_active_gpu(&mut self, index: usize) {
-        let count = self.latest.as_ref().map_or(0, |s| s.gpus.len());
-        self.active_gpu = if count == 0 { 0 } else { index.min(count - 1) };
-    }
-
     pub fn select_gpu_by_luid(&mut self, luid: &str) -> bool {
         let Some(index) = self.latest.as_ref().and_then(|s| s.gpus.iter().position(|g| g.luid == luid)) else {
             return false;

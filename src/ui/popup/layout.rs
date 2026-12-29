@@ -1,7 +1,9 @@
 use super::{D2D_RECT_F, POINT, POPUP_WIDTH_DIP, RECT, SHADOW_PAD};
 
-pub(super) const HEADER: f32 = 46.0;
+pub(super) const HEADER_BAR: f32 = 44.0;
+pub(super) const HEADER: f32 = HEADER_BAR + 8.0;
 pub(super) const FOOTER: f32 = 48.0;
+#[allow(dead_code)]
 pub(super) const PAGING_FOOTER: f32 = 86.0;
 
 pub(super) struct Frame {

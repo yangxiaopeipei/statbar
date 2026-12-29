@@ -6,23 +6,23 @@ use crate::monitor::network::{address_text, Adapter, PublicIps, ServiceStatus};
 use crate::monitor::stats::InterfaceStat;
 use std::net::{IpAddr, SocketAddr};
 
-const CARD_HEAD: f32 = 34.0;
-const QUALITY_PAD_T: f32 = 6.0;
-const CARD_PAD_B: f32 = 10.0;
+const CARD_HEAD: f32 = 28.0;
+const QUALITY_PAD_T: f32 = 0.0;
+const CARD_PAD_B: f32 = 2.0;
 const ROW: f32 = button::HEIGHT + 4.0;
 const SUB_ROW: f32 = 18.0;
-const DIVIDER_H: f32 = 16.0;
-const PUBLIC_HEAD: f32 = ROW;
+const DIVIDER_H: f32 = 10.0;
+const PUBLIC_HEAD: f32 = 28.0;
 const SERVICE_ROW: f32 = 28.0;
 const SERVICE_ICON: f32 = 17.0;
+const SERVICE_BAR_W: f32 = 52.0;
 const TAB_COLS: usize = 3;
 const TOGGLE_ROW: f32 = ROW + 4.0;
 const DISCONNECTED_ROW: f32 = 22.0;
-const ADAPTER_HEAD_H: f32 = 42.0;
-const ADAPTER_META_H: f32 = 22.0;
+const ADAPTER_HEAD_H: f32 = 28.0;
 const INFO_ROW: f32 = 26.0;
-pub(super) const TREND_HEIGHT: f32 = 184.0;
-pub(super) const TOTALS_HEIGHT: f32 = 38.0;
+pub(super) const TREND_HEIGHT: f32 = 166.0;
+pub(super) const TOTALS_HEIGHT: f32 = 56.0;
 
 type AddressRows = Vec<(&'static str, String)>;
 
@@ -210,7 +210,7 @@ impl Interface<'_> {
 
     fn detail_height(&self, show_all: bool, multiple: bool) -> f32 {
         let (primary, extra) = self.visible_addresses();
-        let meta_h = if self.adapter.is_some() { ADAPTER_META_H } else { 0.0 };
+        let meta_h = ROW;
         let rate_h = if multiple && self.stat.is_some() { INFO_ROW } else { 0.0 };
         let wifi_h = match self.adapter.filter(|a| a.up && a.kind == "Wi-Fi") {
             None => 0.0,
@@ -282,7 +282,7 @@ struct PublicRow<'a> {
 
 impl PublicRow<'_> {
     fn height(&self) -> f32 {
-        if self.country.is_some() || self.location.is_some() { ROW + SUB_ROW - 4.0 } else { ROW }
+        if self.country.is_some() || self.location.is_some() { ROW + SUB_ROW - 2.0 } else { ROW }
     }
 }
 
@@ -333,6 +333,7 @@ fn service_rows(prefs: &Prefs) -> impl Iterator<Item = (&str, ServiceLabel<'_>)>
         })
 }
 
+#[cfg(test)]
 fn service_heading(prefs: &Prefs) -> &'static str {
     match prefs.service_interval_secs {
         10 => "每 10 秒测速",
@@ -345,16 +346,25 @@ fn service_heading(prefs: &Prefs) -> &'static str {
 }
 
 pub(super) fn can_refresh(prefs: &Prefs) -> bool {
-    // Public IPs have their own query button.
     prefs.card_visible("system:NET", "interfaces")
-        || (prefs.card_visible("system:NET", "quality") && service_rows(prefs).next().is_some())
+        || prefs.card_visible("system:NET", "quality")
 }
 
 fn quality_height(monitor: &MonitorModule, prefs: &Prefs) -> f32 {
     let count = service_rows(prefs).count();
-    let services_h = if count == 0 { 0.0 } else { CARD_HEAD + count as f32 * SERVICE_ROW + DIVIDER_H };
-    let public_h: f32 = public_rows(monitor.network.public_ips()).iter().map(PublicRow::height).sum();
-    QUALITY_PAD_T + services_h + PUBLIC_HEAD + public_h + CARD_PAD_B
+    let services_h = if count == 0 {
+        0.0
+    } else {
+        CARD_HEAD + count as f32 * SERVICE_ROW + DIVIDER_H
+    };
+    let results = monitor.network.public_ips();
+    let addresses = public_rows(results);
+    let public_rows_h: f32 = if addresses.is_empty() {
+        ROW
+    } else {
+        addresses.iter().map(PublicRow::height).sum()
+    };
+    QUALITY_PAD_T + services_h + PUBLIC_HEAD + public_rows_h + CARD_PAD_B
 }
 
 fn interfaces_height(monitor: &MonitorModule) -> f32 {
@@ -409,8 +419,8 @@ pub(super) fn draw(
         gfx,
         family,
         pal,
-        left: x + CARD_PAD,
-        right: x + cw - CARD_PAD,
+        left: x + 2.0,
+        right: x + cw - 2.0,
         hits,
     };
     if card == "interfaces" {
@@ -435,8 +445,9 @@ impl View<'_, '_> {
     }
 
     fn action_row(&mut self, y: f32, h: f32, icon: Icon, action: PopupAction) -> D2D_RECT_F {
-        let row = rect(self.left - 6.0, y + 2.0, self.right + 6.0, h - 4.0);
-        popup_action_row(self.gfx, self.pal, row, icon, action, self.hits)
+        let row = rect(self.left - 2.0, y + 2.0, self.right + 2.0, h - 4.0);
+        let content = popup_action_row(self.gfx, self.pal, row, icon, action, self.hits);
+        D2D_RECT_F { left: self.left, ..content }
     }
 
     fn action_pair(&mut self, left: &str, right: &str, y: f32, icon: Icon, action: PopupAction) {
@@ -455,20 +466,6 @@ impl View<'_, '_> {
         );
     }
 
-    fn divider(&self, y: f32, color: D2D1_COLOR_F) {
-        if let Ok(brush) = self.gfx.brush(color) {
-            unsafe {
-                self.gfx.dc_target.DrawLine(
-                    D2D_POINT_2F { x: self.left, y },
-                    D2D_POINT_2F { x: self.right, y },
-                    &brush,
-                    1.0,
-                    None,
-                );
-            }
-        }
-    }
-
     fn status_dot(&self, cx: f32, cy: f32, color: &str) {
         if let Ok(brush) = self.gfx.brush(hex_color(color)) {
             unsafe {
@@ -485,50 +482,29 @@ impl View<'_, '_> {
     }
 
     fn draw_interfaces(&mut self, monitor: &MonitorModule, prefs: &Prefs, y: f32) {
-        let stats = monitor
-            .latest
-            .as_ref()
-            .map_or(&[][..], |s| s.interfaces.as_slice());
         let all = interfaces(monitor);
         let (connected, disconnected) = split_interfaces(&all);
         let compact = self.width() - 80.0 < 158.0 * self.gfx.ui_font_scale;
-        let scope = if !prefs.network_all_interfaces
-            && stats.iter().any(|n| n.is_hardware)
-            && stats.iter().any(|n| !n.is_hardware)
-        {
-            if compact { "仅计物理" } else { "汇总物理网卡" }
-        } else if prefs.network_all_interfaces {
-            if compact { "含虚拟" } else { "含虚拟网卡" }
-        } else {
-            ""
-        };
         let selected = selected_interface(&connected, monitor.network.active_adapter);
         let multiple = connected.len() > 1;
         let title = match selected {
             Some(iface) if !multiple => iface.name(),
             _ => "网卡与地址",
         };
-        let meta = if selected.is_none() {
-            ""
-        } else if monitor.network.details_failed() {
-            "读取失败"
-        } else if monitor.network.adapters().is_none() {
-            "读取中…"
-        } else if multiple {
-            scope
-        } else {
-            ""
-        };
-        let mut right = self.right;
-        if let Some(iface) = selected {
-            let copy = rect(right - 72.0, y + 6.0, right, button::HEIGHT);
-            popup_button(self.gfx, self.family, self.pal, "复制信息", copy,
-                PopupAction::Copy(iface.copy_text()), false, self.hits);
-            right = copy.left - 8.0;
-        }
         let heading = if multiple && compact { "网卡" } else { title };
-        draw_card_header(self.gfx, self.family, self.pal, heading, meta,
-            self.left, y + 11.0, right - self.left);
+        draw_section_header(
+            self.gfx,
+            self.family,
+            self.pal,
+            prefs,
+            heading,
+            HeaderSlot::Empty,
+            HeaderSlot::Empty,
+            self.left,
+            y,
+            self.width(),
+            self.hits,
+        );
 
         let mut top = y + ADAPTER_HEAD_H;
         if multiple {
@@ -608,12 +584,23 @@ impl View<'_, '_> {
     }
 
     fn draw_selected_adapter(&mut self, iface: &Interface<'_>, show_all: bool, multiple: bool, mut top: f32) {
-        if iface.adapter.is_some() {
-            draw_label(self.gfx, self.family, &iface.link_summary(), 11.5, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING, rect(self.left, top, self.right, ADAPTER_META_H),
-                hex_color(self.pal.muted));
-            top += ADAPTER_META_H;
-        }
+        let summary = if iface.adapter.is_some() {
+            iface.link_summary()
+        } else {
+            "已连接 · 复制全部".into()
+        };
+        let content = self.action_row(top, ROW, Icon::Copy, PopupAction::Copy(iface.copy_text()));
+        draw_label(
+            self.gfx,
+            self.family,
+            &summary,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            content,
+            hex_color(self.pal.muted),
+        );
+        top += ROW;
         // The trend already shows the active adapter's speeds on single-interface systems.
         if let Some(stat) = iface.stat.filter(|_| multiple) {
             let compact = self.width() < 235.0 * self.gfx.ui_font_scale;
@@ -669,120 +656,214 @@ impl View<'_, '_> {
     fn draw_quality(&mut self, monitor: &MonitorModule, prefs: &Prefs, y: f32) {
         let state = &monitor.network;
         let mut top = y + QUALITY_PAD_T;
-        let mut services = service_rows(prefs).peekable();
-        if services.peek().is_some() {
-            draw_card_header(self.gfx, self.family, self.pal, "服务状态", service_heading(prefs),
-                self.left, top + 5.0, self.width());
+        let compact = self.width() < 210.0 * self.gfx.ui_font_scale;
+        let services: Vec<_> = service_rows(prefs)
+            .map(|(key, label)| {
+                let status = state.service_status(key);
+                (key, label, status, service_text(status, compact))
+            })
+            .collect();
+        if !services.is_empty() {
+            draw_section_header(
+                self.gfx,
+                self.family,
+                self.pal,
+                prefs,
+                "服务状态",
+                HeaderSlot::Empty,
+                HeaderSlot::IconAction {
+                    icon: Icon::Reset,
+                    action: Some(PopupAction::RefreshNetwork(false)),
+                },
+                self.left,
+                top,
+                self.width(),
+                self.hits,
+            );
             top += CARD_HEAD;
-            for (key, label) in services {
-                self.service_row(key, label, state.service_status(key), top);
+            let value_w = self.service_value_width(services.iter().map(|row| row.3.as_str()));
+            for (key, label, status, text) in services {
+                self.service_row(key, label, status, &text, value_w, top);
                 top += SERVICE_ROW;
             }
-            self.divider(top + 4.0, hex_color(self.pal.line));
             top += DIVIDER_H;
         }
 
         let pending = state.public_pending();
         let results = state.public_ips();
         let addresses = public_rows(results);
-        let meta = if addresses.is_empty() && results.is_some() && !pending {
-            "查询失败"
-        } else {
-            ""
-        };
-        let button_left = self.right - 72.0;
-        draw_card_header(self.gfx, self.family, self.pal, "公网 IP", meta,
-            self.left, top + 5.0, button_left - self.left - 8.0);
-        let query = rect(button_left, top, self.right, button::HEIGHT);
-        if pending {
-            button::text(self.gfx, self.family, self.pal, query, "查询中…", ButtonStyle::Disabled);
-        } else {
-            let label = if results.is_some() { "重新查询" } else { "查询" };
-            popup_button(self.gfx, self.family, self.pal, label, query,
-                PopupAction::RefreshNetwork(true), false, self.hits);
-        }
+        draw_section_header(
+            self.gfx,
+            self.family,
+            self.pal,
+            prefs,
+            "公网 IP",
+            HeaderSlot::Empty,
+            HeaderSlot::IconAction {
+                icon: Icon::Reset,
+                action: (!pending).then_some(PopupAction::RefreshNetwork(true)),
+            },
+            self.left,
+            top,
+            self.width(),
+            self.hits,
+        );
         top += PUBLIC_HEAD;
-        for row in addresses {
-            self.endpoint_row(&row, top);
-            top += row.height();
+        if addresses.is_empty() {
+            let msg = if pending {
+                "正在查询公网 IP…"
+            } else if results.is_some() {
+                "未获取到公网 IP"
+            } else {
+                "点击刷新查询公网 IP"
+            };
+            draw_label(
+                self.gfx,
+                self.family,
+                msg,
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                rect(self.left, top, self.right, ROW),
+                hex_color(self.pal.muted),
+            );
+        } else {
+            for row in &addresses {
+                self.endpoint_row(row, top);
+                top += row.height();
+            }
         }
     }
 
-    fn service_row(&self, key: &str, label: ServiceLabel<'_>, status: ServiceStatus, y: f32) {
+    fn service_value_width<'a>(&self, readings: impl Iterator<Item = &'a str>) -> f32 {
+        // A single column for the whole list, including failed checks and HTTP status codes.
+        let fmt = self.gfx.text_format(self.family, self.gfx.ui_size(12.0, 20.0),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let widest = readings.chain(["8888 ms"]).map(|s| {
+            fmt.as_ref().map_or_else(|_| s.chars().count() as f32 * 8.0, |f| self.gfx.measure_tabular_width(s, f))
+        }).fold(0.0f32, f32::max);
+        (widest + 4.0).min((self.width() - SERVICE_ICON - 9.0).max(0.0) * 0.60)
+    }
+
+    fn service_row(&self, key: &str, label: ServiceLabel<'_>, status: ServiceStatus,
+        text: &str, value_w: f32, y: f32) {
         let pal = self.pal;
-        let (text, dot, ink) = match status {
-            ServiceStatus::Pending => ("检测中…".into(), pal.muted, pal.muted),
-            ServiceStatus::Failed => ("检测失败".into(), pal.danger, pal.danger),
+        let (dot, ink, bar_info) = match status {
+            ServiceStatus::Pending => (pal.muted, pal.muted, None),
+            ServiceStatus::Failed => (pal.danger, pal.danger, Some((1.0f32, pal.danger))),
             ServiceStatus::Response { ms, code: 200..=399 } => {
-                (format!("{ms} ms"), pal.success, pal.ink)
+                let col = if ms < 150 {
+                    pal.success
+                } else if ms < 350 {
+                    pal.chart_blue
+                } else {
+                    pal.warning
+                };
+                let frac = (ms as f32 / 500.0).clamp(0.08, 1.0);
+                (pal.success, pal.ink, Some((frac, col)))
             }
             ServiceStatus::Response { ms, code } => {
-                let label = if self.width() < 210.0 * self.gfx.ui_font_scale {
-                    format!("HTTP {code}")
-                } else {
-                    format!("HTTP {code} · {ms} ms")
-                };
                 let color = if code >= 500 { pal.danger } else { pal.warning };
-                (label, color, color)
+                let frac = (ms as f32 / 500.0).clamp(0.15, 1.0);
+                (color, color, Some((frac, color)))
             }
         };
         let icon = rect(self.left, y + (SERVICE_ROW - SERVICE_ICON) * 0.5, self.left + SERVICE_ICON, SERVICE_ICON);
         draw_service_icon(self.gfx, pal, key, icon);
         let badge = D2D_POINT_2F { x: icon.right - 1.0, y: icon.bottom - 1.0 };
-        chart_dot(self.gfx, badge, 4.2, hex_color(pal.card));
+        chart_dot(self.gfx, badge, 4.2, hex_color(chrome::surface(pal)));
         chart_dot(self.gfx, badge, 3.0, hex_color(dot));
 
         let text_left = icon.right + 9.0;
-        let text_width = self.right - text_left;
         let bold = !matches!(status, ServiceStatus::Pending);
+        let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        let val_left = self.right - value_w;
+        let bar_r = val_left - 8.0;
+        let bar_l = bar_r - SERVICE_BAR_W;
+        let show_bar = self.width() >= 250.0 * self.gfx.ui_font_scale
+            && bar_l - text_left >= 60.0 * self.gfx.ui_font_scale + 8.0;
+        let name_right = if show_bar { bar_l - 8.0 } else { val_left - 8.0 };
+        let name_max = (name_right - text_left).max(0.0);
         let compact;
         let name = match label {
             ServiceLabel::Name(name) => name,
             ServiceLabel::Address(address) => {
-                let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-                let value_w = measure_ui_text(self.gfx, self.family, &text, 12.0, weight, 20.0);
-                let available = text_width - 8.0 - value_w - 4.0;
                 compact = self.gfx.text_format(self.family, self.gfx.ui_size(12.0, 20.0), DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
-                    .ok().and_then(|fmt| compact_address(address, |s| self.gfx.measure_text_width(s, &fmt) <= available));
+                    .ok().and_then(|fmt| compact_address(address, |s| self.gfx.measure_text_width(s, &fmt) <= name_max));
                 compact.as_deref().unwrap_or(address)
             }
         };
-        draw_pair_row(self.gfx, self.family, name, &text, text_left,
-            y + (SERVICE_ROW - 20.0) * 0.5, text_width,
-            hex_color(pal.ink), hex_color(ink), bold);
+        let ry = y + (SERVICE_ROW - 20.0) * 0.5;
+        draw_label(self.gfx, self.family, name, 12.0, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING, rect(text_left, ry, name_right, 20.0), hex_color(pal.ink));
+        draw_label_tabular(self.gfx, self.family, text, 12.0, weight, DWRITE_TEXT_ALIGNMENT_TRAILING,
+            rect(val_left, ry, self.right, 20.0), hex_color(ink));
+        if let Some((frac, col)) = bar_info.filter(|_| show_bar) {
+            draw_inline_bar(
+                self.gfx,
+                pal,
+                D2D_RECT_F {
+                    left: bar_l,
+                    top: ry + 7.5,
+                    right: bar_r,
+                    bottom: ry + 12.5,
+                },
+                frac,
+                hex_color(col),
+            );
+        }
     }
 
     fn endpoint_row(&mut self, row: &PublicRow<'_>, y: f32) {
-        let right = self.copy_address(row.label, &row.ip.to_string(), y, row.height(), true);
-        let Some(location) = row.location.or(row.country) else { return };
-        let meta_y = y + ROW - 6.0;
-        let mut value_left = self.left;
+        let Some(location) = row.location.or(row.country) else {
+            self.copy_address(row.label, &row.ip.to_string(), y, ROW, true);
+            return;
+        };
+        let ip_text = row.ip.to_string();
+        let content = self.action_row(y, row.height(), Icon::Copy, PopupAction::Copy(ip_text.clone()));
+        let label_w = measure_ui_text(self.gfx, self.family, row.label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, ROW);
+        let value_left = content.left + label_w + 8.0;
+        // Center the left label vertically so it aligns with the stacked right block and copy icon.
+        self.label(row.label, D2D_RECT_F { right: value_left - 5.0, ..content }, false);
+
+        let ip_rect = D2D_RECT_F {
+            left: value_left,
+            top: content.top + 1.0,
+            right: content.right,
+            bottom: content.top + 22.0,
+        };
+        self.draw_address_value(&ip_text, ip_rect, true);
+
+        let meta_y = content.top + 20.0;
+        let meta_h = (content.bottom - meta_y).max(SUB_ROW);
+        let mut loc_left = value_left;
         let mut text = location.to_owned();
         if let Some(code) = row.country {
-            let width = measure_ui_text(self.gfx, self.family, location, 11.5, DWRITE_FONT_WEIGHT_NORMAL, SUB_ROW);
+            let width = measure_ui_text(self.gfx, self.family, location, 11.5, DWRITE_FONT_WEIGHT_NORMAL, meta_h);
             let flag_w = 19.0;
-            let flag_x = (right - width - flag_w - 8.0).max(self.left);
-            if flags::draw_flag(self.gfx, code, flag_x, meta_y + 2.5, flag_w, 13.0, self.pal) {
-                value_left = flag_x + flag_w + 5.0;
+            let flag_x = (content.right - width - flag_w - 7.0).max(value_left);
+            if flags::draw_flag(self.gfx, code, flag_x, meta_y + (meta_h - 13.0) * 0.5, flag_w, 13.0, self.pal) {
+                loc_left = flag_x + flag_w + 5.0;
             } else if row.location.is_some() {
                 text = format!("{code} · {location}");
             }
         }
-        draw_label(self.gfx, self.family, &text, 11.5, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_TRAILING, rect(value_left, meta_y, right, SUB_ROW),
-            hex_color(self.pal.muted));
+        draw_label(
+            self.gfx,
+            self.family,
+            &text,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            D2D_RECT_F { left: loc_left, top: meta_y, right: content.right, bottom: content.bottom },
+            hex_color(self.pal.muted),
+        );
     }
 
-    fn copy_address(&mut self, label: &str, text: &str, y: f32, h: f32, primary: bool) -> f32 {
-        let content = self.action_row(y, h, Icon::Copy, PopupAction::Copy(text.to_owned()));
-        let label_w = measure_ui_text(self.gfx, self.family, label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, ROW);
-        let value_left = content.left + label_w + 8.0;
-        let row = D2D_RECT_F { bottom: content.top + ROW - 4.0, ..content };
-        self.label(label, D2D_RECT_F { right: value_left - 5.0, ..row }, false);
+    fn draw_address_value(&self, text: &str, value: D2D_RECT_F, primary: bool) {
         let weight = if primary { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
         let color = hex_color(if primary { self.pal.ink } else { self.pal.muted });
-        let value = D2D_RECT_F { left: value_left, ..row };
         let draw = |line: &str, size, bounds| {
             draw_label(self.gfx, self.family, line, size, weight, DWRITE_TEXT_ALIGNMENT_TRAILING, bounds, color);
         };
@@ -799,10 +880,19 @@ impl View<'_, '_> {
                 let size = fit(&text[..split], 10.0, h).min(fit(&text[split..], 10.0, h));
                 draw(&text[..split], size, D2D_RECT_F { bottom: mid, ..value });
                 draw(&text[split..], size, D2D_RECT_F { top: mid, ..value });
-                return content.right;
+                return;
             }
         }
         draw(text, size, value);
+    }
+
+    fn copy_address(&mut self, label: &str, text: &str, y: f32, h: f32, primary: bool) -> f32 {
+        let content = self.action_row(y, h, Icon::Copy, PopupAction::Copy(text.to_owned()));
+        let label_w = measure_ui_text(self.gfx, self.family, label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, ROW);
+        let value_left = content.left + label_w + 8.0;
+        let row = D2D_RECT_F { bottom: content.top + ROW - 4.0, ..content };
+        self.label(label, D2D_RECT_F { right: value_left - 5.0, ..row }, false);
+        self.draw_address_value(text, D2D_RECT_F { left: value_left, ..row }, primary);
         content.right
     }
 
@@ -855,6 +945,16 @@ impl View<'_, '_> {
                 self.pal.muted
             }),
         );
+    }
+}
+
+fn service_text(status: ServiceStatus, compact: bool) -> String {
+    match status {
+        ServiceStatus::Pending => "检测中…".into(),
+        ServiceStatus::Failed => "检测失败".into(),
+        ServiceStatus::Response { ms, code: 200..=399 } => format!("{ms} ms"),
+        ServiceStatus::Response { code, .. } if compact => format!("HTTP {code}"),
+        ServiceStatus::Response { ms, code } => format!("HTTP {code} · {ms} ms"),
     }
 }
 
@@ -959,20 +1059,25 @@ mod tests {
         for (results, expected) in [
             (None, vec![]),
             (Some(PublicIps::default()), vec![]),
-            (Some(same_v4), vec![(v4, ROW + SUB_ROW - 4.0), (v6, ROW)]),
+            (Some(same_v4), vec![(v4, ROW + SUB_ROW - 2.0), (v6, ROW)]),
             (Some(same_v6), vec![(v6, ROW)]),
             (Some(only_exit), vec![(v4, ROW)]),
         ] {
             if let Some(data) = results { monitor.network.set_preview_data(data); }
             let hits = narrow_card_hits(&monitor, &prefs, "quality");
+            assert_eq!(hits.len(), expected.len() + 1);
             assert_eq!(hits[0].action, PopupAction::RefreshNetwork(true));
-            assert_eq!(hits.len(), 1 + expected.len());
+            assert!(hits[0].rect.bottom <= QUALITY_PAD_T + PUBLIC_HEAD);
             let mut y = QUALITY_PAD_T + PUBLIC_HEAD;
-            for (hit, (ip, row_h)) in hits[1..].iter().zip(expected) {
-                assert_eq!(hit.action, PopupAction::Copy(ip.to_string()));
-                assert_eq!(hit.rect.top, y + 2.0);
-                y += row_h;
-                assert_eq!(hit.rect.bottom, y - 2.0);
+            if expected.is_empty() {
+                y += ROW;
+            } else {
+                for (hit, (ip, row_h)) in hits[1..].iter().zip(expected) {
+                    assert_eq!(hit.action, PopupAction::Copy(ip.to_string()));
+                    assert_eq!(hit.rect.top, y + 2.0);
+                    y += row_h;
+                    assert_eq!(hit.rect.bottom, y - 2.0);
+                }
             }
             assert_eq!(quality_height(&monitor, &prefs), y + CARD_PAD_B);
         }
@@ -995,7 +1100,7 @@ mod tests {
                 PopupAction::SelectAdapter(id) => Some(id),
                 _ => None,
             }).collect();
-            let mut expected_h = ADAPTER_HEAD_H + ROW + CARD_PAD_B;
+            let mut expected_h = ADAPTER_HEAD_H + ROW + ROW + CARD_PAD_B;
             if count == 1 {
                 assert!(tabs.is_empty());
             } else {
@@ -1004,7 +1109,7 @@ mod tests {
             }
             assert_eq!(interfaces_height(&monitor), expected_h);
             let ip = format!("192.0.2.{selected}");
-            assert_eq!(hits[0].action, PopupAction::Copy(format!("WLAN {selected}\r\nIPv4: {ip}")));
+            assert!(hits.iter().any(|h| h.action == PopupAction::Copy(format!("WLAN {selected}\r\nIPv4: {ip}"))));
             assert_eq!(hits.last().unwrap().action, PopupAction::Copy(ip));
             assert_eq!(hits.len(), tabs.len() + 2);
         }
@@ -1105,12 +1210,44 @@ mod tests {
     }
 
     #[test]
+    fn service_column_fits_mixed_statuses_and_copy_rows_keep_the_text_edge() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let pal = palette_with_scheme(1, 0);
+        let mut hits = Vec::new();
+        let mut view = View { gfx: &gfx, family: None, pal: &pal, left: 14.0, right: 348.0, hits: &mut hits };
+        let readings = [
+            ServiceStatus::Response { ms: 38, code: 200 },
+            ServiceStatus::Response { ms: 1248, code: 200 },
+            ServiceStatus::Response { ms: 470, code: 503 },
+            ServiceStatus::Failed,
+        ].map(|s| service_text(s, false));
+        let width = view.service_value_width(readings.iter().map(String::as_str));
+        let fmt = gfx.text_format(None, gfx.ui_size(12.0, 20.0), DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER).unwrap();
+        assert!(readings.iter().all(|s| gfx.measure_tabular_width(s, &fmt) <= width));
+        assert_eq!(view.service_value_width(readings.iter().rev().map(String::as_str)), width);
+        assert_eq!(view.service_value_width(["38 ms"].into_iter()),
+            view.service_value_width(["1248 ms"].into_iter()));
+
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        gfx.paint_dc_buffered(dc, 362, 48, 96.0, |_, _, _| {
+            let content = view.action_row(0.0, ROW, Icon::Copy, PopupAction::Copy("192.0.2.1".into()));
+            assert_eq!(content.left, view.left);
+            assert!(content.right < view.right);
+            assert_eq!(view.hits[0].rect.left, view.left - 2.0);
+        }).unwrap();
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
     fn service_rows_are_read_only_and_only_take_space_when_enabled() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
         let mut monitor = MonitorModule::new();
         let mut prefs = Prefs::default();
         let base = quality_height(&monitor, &prefs);
-        assert_eq!(base, QUALITY_PAD_T + PUBLIC_HEAD + CARD_PAD_B);
+        assert_eq!(base, QUALITY_PAD_T + PUBLIC_HEAD + ROW + CARD_PAD_B);
         let gfx = Graphics::new().unwrap();
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
         let pal = palette_with_scheme(1, 0);
@@ -1123,7 +1260,11 @@ mod tests {
             prefs.custom_services[0].enabled = custom;
             let count = presets + usize::from(custom);
             let h = quality_height(&monitor, &prefs);
-            let extra = if count == 0 { 0.0 } else { CARD_HEAD + DIVIDER_H + SERVICE_ROW * count as f32 };
+            let extra = if count == 0 {
+                0.0
+            } else {
+                CARD_HEAD + SERVICE_ROW * count as f32 + DIVIDER_H
+            };
             assert_eq!(h, base + extra);
             monitor.network.set_service_preview("google", ServiceStatus::Response { ms: 50, code: 200 });
             monitor.network.set_service_preview(url, ServiceStatus::Response { ms: 1050, code: 403 });
@@ -1132,9 +1273,14 @@ mod tests {
             gfx.paint_dc_buffered(dc, 220, h as i32, 96.0, |g, _, _| {
                 draw(g, None, &pal, &monitor, &prefs, "quality", 0.0, 0.0, 220.0, &mut hits);
             }).unwrap();
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].action, PopupAction::RefreshNetwork(true));
-            assert_eq!(hits[0].rect.top, QUALITY_PAD_T + extra);
+            if count == 0 {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].action, PopupAction::RefreshNetwork(true));
+            } else {
+                assert_eq!(hits.len(), 2);
+                assert_eq!(hits[0].action, PopupAction::RefreshNetwork(false));
+                assert_eq!(hits[1].action, PopupAction::RefreshNetwork(true));
+            }
         }
         unsafe { let _ = DeleteDC(dc); }
     }
@@ -1241,7 +1387,7 @@ mod tests {
         assert!(hits.iter().any(|h| h.action == PopupAction::OpenUrl("ms-settings:privacy-location")));
         assert!(hits.iter().any(|h| h.action == PopupAction::ToggleAdapterAddresses));
         assert!(!hits.iter().any(|h| h.action == PopupAction::OpenUrl("ms-settings:network-status")));
-        assert_eq!(hits.iter().filter(|h| matches!(h.action, PopupAction::Copy(_))).count(), 6);
+        assert_eq!(hits.iter().filter(|h| matches!(h.action, PopupAction::Copy(_))).count(), 7);
         assert_eq!(hits.iter().filter(|h| matches!(&h.action, PopupAction::Copy(ip) if ip == "192.168.31.1")).count(), 1);
         let copy = up_row.copy_text();
         assert!(copy.contains("网关: 192.168.31.1") && copy.contains("DNS: 192.168.31.1"));

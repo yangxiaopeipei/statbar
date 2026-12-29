@@ -20,6 +20,14 @@ impl BodyLayout {
             offsets: Vec::new(),
         }
     }
+
+    fn push(&mut self, id: &'static str, height: f32) {
+        if height > 0.0 {
+            self.offsets.push((id, self.height));
+            let gap = if id == "memory" { RING_OVERVIEW_GAP } else { chrome::SECTION_GAP };
+            self.height += height + gap;
+        }
+    }
 }
 
 pub(super) fn body_layout(
@@ -34,9 +42,6 @@ pub(super) fn body_layout(
     if key.starts_with("ai:") {
         return BodyLayout::fixed(ai_detail::body_height(ai, prefs, key));
     }
-    if key == "power:@all" {
-        return BodyLayout::fixed(devices::devices_height(power, prefs, page));
-    }
     if (key.starts_with("system:") && monitor.latest.is_none())
         || (key.starts_with("power:") && power.data.is_none())
         || (key == "weather" && weather.data.is_none())
@@ -44,9 +49,16 @@ pub(super) fn body_layout(
         return BodyLayout::fixed(72.0);
     }
     let mut layout = BodyLayout::fixed(0.0);
-    if key.starts_with("power:") {
-        layout.height = devices::TABS_HEIGHT;
-    }
+    let expanded = devices::expanded_id(key);
+    // The entry point selects a device, while the PC preferences order the shared sections.
+    let key = if key.starts_with("power:") {
+        if devices::peripherals_only(key, power) {
+            return BodyLayout::fixed(devices::devices_height(power, prefs, page, expanded));
+        }
+        "power:pc"
+    } else {
+        key
+    };
     for id in prefs.card_order(key) {
         if !prefs.card_visible(key, id) {
             continue;
@@ -60,64 +72,56 @@ pub(super) fn body_layout(
                 let mut classes: Vec<_> = cores.iter().map(|c| c.1).collect();
                 classes.sort_unstable();
                 classes.dedup();
-                84.0 + classes.len().max(1) as f32 * 22.0
+                78.0 + classes.len().max(1) as f32 * 22.0
             }
             ("system:CPU", "hardware") => CPU_HARDWARE_HEIGHT,
-            ("system:MEM", "memory") => 136.0,
-            ("system:MEM", "commit") => 74.0,
-            ("system:MEM", "trend") => 136.0,
-            ("system:GPU", "trend") => {
-                GPU_TREND_CARD_HEIGHT + gpu_switcher_height(monitor.latest.as_ref().unwrap())
-            }
-            ("system:GPU", "vram") => 90.0,
+            ("system:MEM", "memory") => RING_OVERVIEW_H,
+            ("system:MEM", "composition") => MEM_COMPOSITION_HEIGHT,
+            ("system:MEM", "commit") => MEM_COMMIT_HEIGHT,
+            ("system:MEM", "trend") => TREND_HEIGHT,
+            ("system:GPU", "trend") => GPU_TREND_CARD_HEIGHT,
+            ("system:GPU", "vram") => GpuMemory::for_adapter(monitor.latest.as_ref().unwrap(), monitor.active_gpu).height(),
             ("system:GPU", "engines") => {
                 let snap = monitor.latest.as_ref().unwrap();
                 let engines = snap
                     .gpu_at(monitor.active_gpu)
                     .map(|g| &g.engines)
                     .unwrap_or(&snap.engines);
-                42.0 + format_gpu_engines(engines).len().max(1) as f32 * 24.0
+                32.0 + format_gpu_engines(engines).len().max(1) as f32 * 24.0
             }
+            ("system:GPU", "hardware") => GPU_HARDWARE_HEIGHT,
             ("system:DISK", _) => disks::height(monitor, id),
             ("system:NET", "trend") => network::TREND_HEIGHT,
             ("system:NET", "totals") => network::TOTALS_HEIGHT,
             ("system:NET", _) => network::height(monitor, prefs, id),
-            ("weather", "current") => 140.0,
+            ("weather", "current") => 126.0,
             ("weather", "hourly") => {
                 let f = weather.data.as_ref().unwrap();
                 if f.current_hour_index().map_or(0, |i| i + 1) >= f.hourly.time.len() {
                     continue;
                 }
-                124.0
+                118.0
             }
             ("weather", "daily") => {
-                42.0 + weather.data.as_ref().unwrap().daily.time.len().min(5) as f32 * 28.0
+                32.0 + weather.data.as_ref().unwrap().daily.time.len().min(5) as f32 * 28.0
             }
-            ("power:pc", "battery") => 116.0,
-            ("power:pc", "watts") => 128.0,
-            ("power:pc", "capacity") => {
+            ("power:pc", "battery") => {
+                layout.push("battery", 88.0);
                 let info = power.data.as_ref().unwrap();
-                if !info.no_battery() && info.health().is_some() {
-                    120.0
-                } else {
-                    64.0
+                if info.scan_failed || info.visible_devices(prefs).next().is_some() {
+                    let rows = devices::devices_height(power, prefs, page, expanded);
+                    layout.push("devices", chrome::SECTION_HEADER_H + rows);
                 }
+                continue;
             }
-            ("power:pc", "devices") => {
-                let count = devices::device_count(power, prefs).min(2);
-                if count == 0 {
-                    continue;
-                }
-                38.0 + count as f32 * 34.0
+            ("power:pc", "watts") => {
+                let info = power.data.as_ref().unwrap();
+                if info.no_battery() { 114.0 } else { 96.0 }
             }
-            (_, "device") => devices::SUMMARY_HEIGHT,
-            (_, "info") => devices::info_height(power, prefs, key.trim_start_matches("power:")),
+            ("power:pc", "capacity") => power_capacity_height(power),
             _ => continue,
         };
-        if height > 0.0 {
-            layout.offsets.push((id, layout.height));
-            layout.height += height + 8.0;
-        }
+        layout.push(id, height);
     }
     layout.height += if key == "weather" {
         if weather.failed {
@@ -147,12 +151,17 @@ mod tests {
         let key = "system:MEM";
         let layout = |p: &Prefs| body_layout(key, &monitor, &weather, &power, &ai, p, 0);
         let before = layout(&prefs);
-        prefs.move_card(key, "trend", "commit", false);
+        assert_eq!(before.top("trend", 0.0), Some(RING_TREND_TOP));
+        prefs.move_card(key, "commit", "trend", false);
         prefs.toggle_card(key, "processes");
         let after = layout(&prefs);
         assert_eq!(after.top("processes", 0.0), None);
-        assert_eq!(after.top("trend", 10.0), Some(154.0));
-        assert_eq!(after.top("commit", 10.0), Some(298.0));
-        assert_eq!(before.height - after.height, 80.0);
+        let gap = chrome::SECTION_GAP;
+        assert_eq!(after.top("commit", 10.0), Some(10.0 + RING_TREND_TOP));
+        assert_eq!(
+            after.top("trend", 10.0),
+            Some(10.0 + RING_TREND_TOP + MEM_COMMIT_HEIGHT + gap)
+        );
+        assert_eq!(before.height - after.height, process_card_height(&monitor, prefs.process_count(key)) + gap);
     }
 }

@@ -5,12 +5,10 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_COMBINE_MODE_INTERSECT, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -23,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
+    CreateWindowExW, DestroyWindow, KillTimer, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -32,16 +30,23 @@ mod actions;
 pub use actions::run_shortcut;
 mod ai_detail;
 mod cards;
+mod chrome;
 mod devices;
 mod disks;
 mod flags;
+mod selector;
 mod network;
 mod tabs;
 use cards::{body_layout, BodyLayout};
+use chrome::{
+    draw_bar_history, draw_dual_speed_hero, draw_hero_battery, draw_hero_kpi_stack, draw_hero_ring,
+    draw_inline_bar, draw_mirrored_bar_history, draw_section_header, hero_split, sample_bars,
+    throughput_bars, timed_bars, HeaderSlot, HeroKpi, HistoryBar,
+};
 mod layout;
 use crate::ai::AiModule;
 use super::settings::{SOURCES_KEY, DEVICES_KEY};
-use crate::config::{history_period_spec, HistoryPeriod, MeterKind, MeterStyle, Prefs, HISTORY_PERIODS};
+use crate::config::{history_period_spec, HistoryPeriod, Prefs, HISTORY_PERIODS};
 use crate::monitor::history::{HistoryPoint, SeriesQuery};
 use crate::monitor::stats::{Snapshot, WindowsStats};
 use crate::monitor::{
@@ -51,8 +56,7 @@ use crate::monitor::{
 use crate::power::{BatteryState, PowerModule};
 use crate::theme::rgb_contrast;
 use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, palette_with_scheme, Palette};
-use crate::ui::icons::{draw_vector_icon, item_icon, Icon};
-use crate::ui::meter::draw_meter;
+use crate::ui::icons::{draw_vector_icon, Icon};
 use crate::ui::button::{self, ButtonStyle, Feedback};
 use crate::ui::{to_wide, Graphics};
 use crate::weather::icon::draw_weather_icon;
@@ -70,16 +74,15 @@ pub enum PopupAction {
     OpenCitySearch,
     Close,
     RefreshCurrent,
-    OpenSection(String),
     OpenUrl(&'static str),
     RemoveBattery(String),
     RestoreBatteries,
     Page(usize),
     ToggleItem(String),
-    ToggleHistoryMenu,
-    CloseHistoryMenu,
+    ToggleMenu(MenuKind),
+    CloseMenu,
     SelectHistoryPeriod(String, i32),
-    SelectGpu(usize),
+    SelectGpu(String),
     Copy(String),
     Process(u32, u64, String),
     OpenVolume(String),
@@ -89,7 +92,7 @@ pub enum PopupAction {
     ToggleAdapterAddresses,
     ToggleDisconnectedAdapters,
     SelectDisk(Option<String>),
-    SelectAiProvider(String),
+    SelectAiSubscription(crate::ai::Subscription),
     SelectAiPeriod(crate::ai::magpie::MagpiePeriod),
     SelectAiMetric(crate::ai::AiActivityMetric),
 }
@@ -106,6 +109,7 @@ struct Chart {
 }
 
 struct ChartInput<'a> {
+    motion: Option<(&'a mut chrome::BarMotion, Instant)>,
     pointer: Option<(f32, f32)>,
     focused: Option<(usize, Option<usize>)>,
     charts: &'a mut Vec<Chart>,
@@ -144,6 +148,21 @@ impl Focus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    History,
+    Gpu,
+    AiProvider,
+    AiPeriod,
+    AiMetric,
+}
+
+impl MenuKind {
+    fn in_title_bar(self) -> bool {
+        matches!(self, Self::Gpu | Self::AiProvider)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuTarget {
     Item(usize),
     Trigger,
@@ -175,19 +194,20 @@ pub struct DetailPopup {
     pub hover_dip: Option<(f32, f32)>,
     hits: Vec<PopupHit>,
     charts: Vec<Chart>,
+    bar_motion: chrome::BarMotion,
     page: usize,
     focus: Option<Focus>,
     keyboard_focus: bool,
     chart_sample: Option<usize>,
     pressed: Option<usize>,
     hovered: Option<usize>,
-    history_menu_open: bool,
-    history_menu_focus: usize,
-    history_menu_rect: D2D_RECT_F,
-    history_menu_trigger: D2D_RECT_F,
-    history_menu_hits: Vec<PopupHit>,
-    history_menu_hovered: Option<usize>,
-    history_menu_pressed: Option<MenuTarget>,
+    menu: Option<MenuKind>,
+    menu_focus: usize,
+    menu_rect: D2D_RECT_F,
+    menu_trigger: D2D_RECT_F,
+    menu_hits: Vec<PopupHit>,
+    menu_hovered: Option<usize>,
+    menu_pressed: Option<MenuTarget>,
     pub feedback: Option<&'static str>,
     scroll: f32,
     max_scroll: f32,
@@ -211,19 +231,20 @@ impl DetailPopup {
             hover_dip: None,
             hits: Vec::new(),
             charts: Vec::new(),
+            bar_motion: chrome::BarMotion::default(),
             page: 0,
             focus: None,
             keyboard_focus: false,
             chart_sample: None,
             pressed: None,
             hovered: None,
-            history_menu_open: false,
-            history_menu_focus: 2,
-            history_menu_rect: D2D_RECT_F::default(),
-            history_menu_trigger: D2D_RECT_F::default(),
-            history_menu_hits: Vec::new(),
-            history_menu_hovered: None,
-            history_menu_pressed: None,
+            menu: None,
+            menu_focus: 0,
+            menu_rect: D2D_RECT_F::default(),
+            menu_trigger: D2D_RECT_F::default(),
+            menu_hits: Vec::new(),
+            menu_hovered: None,
+            menu_pressed: None,
             feedback: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -253,7 +274,14 @@ impl DetailPopup {
     ) {
         self.anchor = anchor;
         self.ensure_window(wnd_param);
-        self.switch_section(key, gfx, monitor, weather, power, ai, prefs);
+        self.set_page(0);
+        if devices::expanded_id(&key).is_some() {
+            self.focus = Some(Focus::Action(PopupAction::SelectDevice(key.clone()), 0));
+            self.reveal_focus = true;
+        }
+        self.active_key = Some(key);
+        self.sync_device_selection(power, prefs);
+        self.render(gfx, monitor, weather, power, ai, prefs);
         if !self.hwnd.0.is_null() {
             unsafe {
                 // UpdateLayeredWindow handles position and size. Raising on every sample would
@@ -265,40 +293,33 @@ impl DetailPopup {
         }
     }
 
-    pub fn switch_section(
-        &mut self,
-        key: String,
-        gfx: &Graphics,
-        monitor: &MonitorModule,
-        weather: &WeatherModule,
-        power: &PowerModule,
-        ai: &AiModule,
-        prefs: &Prefs,
-    ) {
-        let keep_tab_focus = self.keyboard_focus
-            && matches!(&self.focus, Some(Focus::Action(PopupAction::SelectDevice(k), _)) if k == &key);
-        self.set_page(0);
-        if keep_tab_focus {
-            self.focus = Some(Focus::Action(PopupAction::SelectDevice(key.clone()), 0));
-            self.keyboard_focus = true;
-            self.reveal_focus = true;
+    pub fn toggle_device(&mut self, key: String) {
+        let collapse = self.active_key.as_ref() == Some(&key);
+        self.focus = Some(Focus::Action(PopupAction::SelectDevice(key.clone()), 0));
+        self.reveal_focus = true;
+        self.clear_hover();
+        self.chart_sample = None;
+        self.active_key = Some(if collapse { "power:@all".into() } else { key });
+    }
+
+    pub fn change_device_page(&mut self, page: usize) {
+        // An expanded row would otherwise force the pager back to that device's page.
+        if self.active_key.as_deref().and_then(devices::expanded_id).is_some() {
+            self.active_key = Some("power:@all".into());
         }
-        self.active_key = Some(key);
-        self.sync_device_selection(power, prefs);
-        self.render(gfx, monitor, weather, power, ai, prefs);
+        self.set_page(page);
     }
 
     pub fn sync_device_selection(&mut self, power: &PowerModule, prefs: &Prefs) -> bool {
-        let Some(id) = self.active_key.as_deref().and_then(|k| k.strip_prefix("power:")) else {
+        let Some(id) = self.active_key.as_deref().and_then(devices::expanded_id) else {
             return false;
         };
-        if matches!(id, "pc" | "@all") || power.data.as_ref().is_none_or(|info| {
+        if power.data.as_ref().is_none_or(|info| {
             info.visible_devices(prefs).any(|d| d.id == id)
         }) {
             return false;
         }
-        self.set_page(0);
-        self.active_key = Some("power:@all".into());
+        self.change_device_page(self.page);
         true
     }
 
@@ -308,10 +329,6 @@ impl DetailPopup {
         self.hover_dip = None;
         self.hits.clear();
         self.charts.clear();
-        self.history_menu_open = false;
-        self.history_menu_hits.clear();
-        self.history_menu_hovered = None;
-        self.history_menu_pressed = None;
         self.set_page(0);
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -320,88 +337,96 @@ impl DetailPopup {
         }
     }
 
-    pub fn is_history_menu_open(&self) -> bool {
-        self.history_menu_open
+    pub fn is_sliding(&self) -> bool {
+        self.bar_motion.running()
     }
 
-    pub fn toggle_history_menu(&mut self, current_secs: u64) {
-        if self.history_menu_open {
-            self.close_history_menu();
+    pub fn is_menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn toggle_menu(&mut self, menu: MenuKind, monitor: &MonitorModule, ai: &AiModule, prefs: &Prefs) {
+        if self.is_menu_open() {
+            self.close_menu();
+            return;
+        }
+        let Some(key) = self.active_key.as_deref() else { return };
+        if menu == MenuKind::History {
+            self.open_history_menu(prefs.period_seconds(key));
         } else {
-            self.open_history_menu(current_secs);
+            let options = menu.options(monitor, ai, key);
+            if let Some(index) = options.iter().position(|item| item.selected) {
+                self.open_menu(menu, index);
+            }
         }
     }
 
-    pub fn open_history_menu(&mut self, current_secs: u64) {
-        self.history_menu_open = true;
-        self.history_menu_focus = HISTORY_PERIODS
+    fn open_history_menu(&mut self, current_secs: u64) {
+        let index = HISTORY_PERIODS
             .iter()
             .position(|p| p.secs == current_secs)
             .unwrap_or(2);
+        self.open_menu(MenuKind::History, index);
+    }
+
+    fn open_menu(&mut self, menu: MenuKind, index: usize) {
+        self.menu = Some(menu);
+        self.menu_focus = index;
+        self.menu_hits.clear();
         self.hover_dip = None;
         self.hovered = None;
         self.pressed = None;
-        self.history_menu_hovered = None;
-        self.history_menu_pressed = None;
+        self.menu_hovered = None;
+        self.menu_pressed = None;
     }
 
-    pub fn close_history_menu(&mut self) {
-        if !self.history_menu_open {
-            return;
-        }
-        self.history_menu_open = false;
-        self.history_menu_hovered = None;
-        self.history_menu_pressed = None;
-        if self.keyboard_focus {
-            self.focus = Some(Focus::Action(PopupAction::ToggleHistoryMenu, 0));
+    pub fn close_menu(&mut self) {
+        let Some(menu) = self.menu.take() else { return };
+        self.menu_hits.clear();
+        self.menu_hovered = None;
+        self.menu_pressed = None;
+        let trigger = PopupAction::ToggleMenu(menu);
+        if self.keyboard_focus && !matches!(&self.focus, Some(Focus::Action(action, _)) if action == &trigger) {
+            self.focus = Some(Focus::Action(trigger, 0));
         }
     }
 
-    pub fn move_history_menu_focus(&mut self, delta: isize) {
-        let len = HISTORY_PERIODS.len() as isize;
+    pub fn move_menu_focus(&mut self, delta: isize) {
+        let len = self.menu_hits.len() as isize;
         if len == 0 {
             return;
         }
-        let next = (self.history_menu_focus as isize + delta).rem_euclid(len) as usize;
-        self.history_menu_focus = next;
-        self.keyboard_focus = true;
-        self.history_menu_hovered = None;
+        let next = (self.menu_focus as isize + delta).rem_euclid(len) as usize;
+        self.set_menu_focus(next);
     }
 
-    pub fn set_history_menu_focus(&mut self, idx: usize) {
-        if !HISTORY_PERIODS.is_empty() {
-            self.history_menu_focus = idx.min(HISTORY_PERIODS.len() - 1);
+    pub fn set_menu_focus(&mut self, idx: usize) {
+        if !self.menu_hits.is_empty() {
+            self.menu_focus = idx.min(self.menu_hits.len() - 1);
             self.keyboard_focus = true;
-            self.history_menu_hovered = None;
+            self.menu_hovered = None;
+            self.menu_pressed = None;
         }
     }
 
-    pub fn focused_history_menu_action(&self) -> PopupAction {
-        if let Some(hit) = self.history_menu_hits.get(self.history_menu_focus) {
-            hit.action.clone()
-        } else if let (Some(key), Some(spec)) = (
-            self.active_key.as_deref(),
-            HISTORY_PERIODS.get(self.history_menu_focus),
-        ) {
-            PopupAction::SelectHistoryPeriod(key.to_owned(), spec.secs as i32)
-        } else {
-            PopupAction::CloseHistoryMenu
-        }
+    pub fn focused_menu_action(&self) -> PopupAction {
+        self.menu_hits.get(self.menu_focus)
+            .map_or(PopupAction::CloseMenu, |hit| hit.action.clone())
     }
 
     fn menu_target(&self, x: i32, y: i32) -> MenuTarget {
         let (dx, dy) = self.dip_point(x, y);
         if let Some(i) = self
-            .history_menu_hits
+            .menu_hits
             .iter()
             .position(|h| layout::contains(h.rect, dx, dy))
         {
             return MenuTarget::Item(i);
         }
-        if layout::contains(self.history_menu_trigger, dx, dy) {
+        if layout::contains(self.menu_trigger, dx, dy) {
             return MenuTarget::Trigger;
         }
-        if layout::contains(self.history_menu_rect, dx, dy) {
+        if layout::contains(self.menu_rect, dx, dy) {
             return MenuTarget::Panel;
         }
         MenuTarget::Outside
@@ -413,15 +438,15 @@ impl DetailPopup {
     }
 
     pub fn update_hover(&mut self, x: i32, y: i32) -> bool {
-        if self.history_menu_open {
+        if self.is_menu_open() {
             let next_menu_hover = match self.menu_target(x, y) {
                 MenuTarget::Item(i) => Some(i),
                 _ => None,
             };
-            let changed = self.history_menu_hovered != next_menu_hover
+            let changed = self.menu_hovered != next_menu_hover
                 || self.hover_dip.is_some()
                 || self.hovered.is_some();
-            self.history_menu_hovered = next_menu_hover;
+            self.menu_hovered = next_menu_hover;
             self.hover_dip = None;
             self.hovered = None;
             return changed;
@@ -439,11 +464,21 @@ impl DetailPopup {
     pub fn clear_hover(&mut self) -> bool {
         self.hover_dip.take().is_some()
             | self.hovered.take().is_some()
-            | self.history_menu_hovered.take().is_some()
+            | self.menu_hovered.take().is_some()
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.scroll = 0.0;
+        self.clear_hover();
+        self.cancel_press();
     }
 
     pub fn scroll_by(&mut self, dip: f32) -> bool {
-        if self.history_menu_open {
+        if self.is_menu_open() && dip != 0.0 && self.menu_hits.iter().any(|h| h.rect == D2D_RECT_F::default()) {
+            self.move_menu_focus(if dip > 0.0 { 1 } else { -1 });
+            return true;
+        }
+        if self.is_menu_open() {
             return false;
         }
         let next = (self.scroll + dip).clamp(0.0, self.max_scroll);
@@ -458,6 +493,10 @@ impl DetailPopup {
     }
 
     pub fn set_page(&mut self, page: usize) {
+        if self.is_sliding() && !self.hwnd.0.is_null() {
+            unsafe { let _ = KillTimer(self.hwnd, crate::TIMER_CHART_SLIDE); }
+        }
+        self.bar_motion = chrome::BarMotion::default();
         self.page = page;
         self.feedback = None;
         self.focus = None;
@@ -466,9 +505,10 @@ impl DetailPopup {
         self.hover_dip = None;
         self.pressed = None;
         self.hovered = None;
-        self.history_menu_open = false;
-        self.history_menu_hovered = None;
-        self.history_menu_pressed = None;
+        self.menu = None;
+        self.menu_hits.clear();
+        self.menu_hovered = None;
+        self.menu_pressed = None;
         self.scroll = 0.0;
         self.reveal_focus = false;
     }
@@ -537,7 +577,7 @@ impl DetailPopup {
     }
 
     pub fn clickable_at(&self, x: i32, y: i32) -> bool {
-        if self.history_menu_open {
+        if self.is_menu_open() {
             return matches!(self.menu_target(x, y), MenuTarget::Item(_) | MenuTarget::Trigger);
         }
         self.hit_index(x, y).is_some_and(|i| self.hits[i].action != PopupAction::None)
@@ -545,10 +585,10 @@ impl DetailPopup {
 
     pub fn pointer_down(&mut self, x: i32, y: i32) {
         self.keyboard_focus = false;
-        if self.history_menu_open {
+        if self.is_menu_open() {
             let target = self.menu_target(x, y);
-            self.history_menu_pressed = Some(target);
-            self.history_menu_hovered = match target {
+            self.menu_pressed = Some(target);
+            self.menu_hovered = match target {
                 MenuTarget::Item(i) => Some(i),
                 _ => None,
             };
@@ -559,22 +599,22 @@ impl DetailPopup {
     }
 
     pub fn pointer_up(&mut self, x: i32, y: i32) -> PopupAction {
-        if self.history_menu_open {
-            let pressed = self.history_menu_pressed.take();
+        if self.is_menu_open() {
+            let pressed = self.menu_pressed.take();
             let target = self.menu_target(x, y);
             self.keyboard_focus = false;
-            self.history_menu_hovered = match target {
+            self.menu_hovered = match target {
                 MenuTarget::Item(i) => Some(i),
                 _ => None,
             };
             return match (pressed, target) {
                 (Some(MenuTarget::Item(i)), MenuTarget::Item(j)) if i == j => {
-                    self.history_menu_hits
+                    self.menu_hits
                         .get(i)
-                        .map_or(PopupAction::CloseHistoryMenu, |h| h.action.clone())
+                        .map_or(PopupAction::CloseMenu, |h| h.action.clone())
                 }
-                (Some(MenuTarget::Trigger), MenuTarget::Trigger) => PopupAction::CloseHistoryMenu,
-                (Some(MenuTarget::Outside), _) => PopupAction::CloseHistoryMenu,
+                (Some(MenuTarget::Trigger), MenuTarget::Trigger) => PopupAction::CloseMenu,
+                (Some(MenuTarget::Outside), _) => PopupAction::CloseMenu,
                 _ => PopupAction::None,
             };
         }
@@ -592,7 +632,7 @@ impl DetailPopup {
 
     pub fn cancel_press(&mut self) {
         self.pressed = None;
-        self.history_menu_pressed = None;
+        self.menu_pressed = None;
     }
 
     fn ensure_window(&mut self, wnd_param: *const c_void) {
@@ -653,11 +693,21 @@ impl DetailPopup {
         self.page = page;
         let layout = body_layout(&key, monitor, weather, power, ai, prefs, page);
         let body_height = layout.height;
-        if !key.starts_with("system:") {
-            self.history_menu_open = false;
+        let options = self.menu.map(|m| m.options(monitor, ai, &key)).unwrap_or_default();
+        if self.menu == Some(MenuKind::History) {
+            if !key.starts_with("system:") {
+                self.close_menu();
+            }
+        } else if self.is_menu_open() {
+            // Never commit a pending press on a new occupant after a device or account refresh.
+            if options.is_empty() || (!self.menu_hits.is_empty() &&
+                !self.menu_hits.iter().map(|h| &h.action).eq(options.iter().map(|o| &o.action))) {
+                self.close_menu();
+            }
         }
-        let min_for_menu = if self.history_menu_open {
-            layout::HEADER + HISTORY_MENU_TOTAL_H + 14.0
+        let history_open = self.menu == Some(MenuKind::History);
+        let min_for_menu = if history_open {
+            layout::HEADER + TREND_HEADER_H + HISTORY_MENU_TOTAL_H + 14.0
         } else {
             0.0
         };
@@ -686,11 +736,25 @@ impl DetailPopup {
         self.max_scroll = max_scroll;
         self.scroll = self.scroll.clamp(0.0, max_scroll);
 
+        // The empty-state shortcut disappears on activation. Keep the keyboard at
+        // the period selector so the next Tab continues through the usage section.
+        if matches!(self.focus, Some(Focus::Action(PopupAction::SelectAiPeriod(period), _))
+            if period == ai.resolved_period())
+        {
+            self.focus = Some(Focus::Action(PopupAction::ToggleMenu(MenuKind::AiPeriod), 0));
+            self.reveal_focus = true;
+        }
+
         let pal = palette_with_scheme(prefs.theme_mode, prefs.color_scheme);
         let light = is_light(prefs.theme_mode);
         let anim = self.started_at.elapsed().as_secs_f32();
         let focus = self.focus.clone();
         let focused_chart = match focus { Some(Focus::Chart(i)) => Some((i, self.chart_sample)), _ => None };
+        // Settle at the actual data positions before showing a pointer or keyboard tooltip.
+        let animate = gfx.animations_enabled && self.menu.is_none() && self.pressed.is_none()
+            && self.hover_dip.is_none() && focused_chart.is_none();
+        let frame_time = Instant::now();
+        let mut motion = std::mem::take(&mut self.bar_motion);
         let mut hits = Vec::new();
         let mut charts = Vec::new();
         let mut body_hits = 0..0;
@@ -698,7 +762,6 @@ impl DetailPopup {
         let mut menu_trigger = D2D_RECT_F::default();
         let mut menu_hits = Vec::new();
         let origin = frame.origin;
-        let header_icon = popup_icon(&key);
         // First layout obtains the measured hit rectangles. A focus move that reveals a clipped
         // target needs one more paint with the same layout, translated to its new scroll offset.
         for attempt in 0..2 {
@@ -707,16 +770,18 @@ impl DetailPopup {
             menu_hits.clear();
             menu_rect = D2D_RECT_F::default();
             menu_trigger = D2D_RECT_F::default();
+            let header_extras = header_extras(&key, monitor, weather, power, ai, prefs);
             let _ = gfx.paint_layered(self.hwnd, frame.width, frame.height, dpi, Some(origin), |g, _, _| {
-                menu_trigger = draw_popup_shell(g, prefs, &key, header_icon, &pal, light, p, p, frame.shell_width,
-                    frame.shell_height, self.pinned, self.history_menu_open, &mut hits).unwrap_or_default();
+                draw_popup_shell(g, prefs, &key, self.menu, header_extras, &pal, light, p, p, frame.shell_width,
+                    frame.shell_height, self.pinned, &mut hits);
                 let start = hits.len();
                 let mut chart_input = ChartInput {
-                    pointer: (!self.history_menu_open)
+                    motion: animate.then_some((&mut motion, frame_time)),
+                    pointer: self.menu.is_none()
                         .then_some(self.hover_dip)
                         .flatten()
                         .filter(|&(x, y)| layout::contains(viewport, x, y)),
-                    focused: if self.history_menu_open { None } else { focused_chart },
+                    focused: if self.is_menu_open() { None } else { focused_chart },
                     charts: &mut charts,
                 };
                 let x = p + CARD_PAD;
@@ -725,10 +790,23 @@ impl DetailPopup {
                 unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
                 let y = viewport.top - self.scroll;
                 draw_popup_contents(g, &key, monitor, weather, power, ai, prefs, &pal, light,
-                    x, y, cw, &layout, anim, &mut hits, &mut chart_input, page);
+                    x, y, cw, &layout, anim, self.menu, &mut hits, &mut chart_input, page);
                 draw_scroll_fades(g, &pal, viewport, self.scroll, max_scroll, footer > 0.0);
                 unsafe { g.dc_target.PopAxisAlignedClip(); }
                 body_hits = start..hits.len();
+                if let Some(menu) = self.menu {
+                    let trigger = PopupAction::ToggleMenu(menu);
+                    let index = match &focus {
+                        Some(Focus::Action(action, n)) if action == &trigger => *n,
+                        _ => 0,
+                    };
+                    menu_trigger = hits.iter().filter(|hit| hit.action == trigger).nth(index)
+                        .and_then(|hit| if menu.in_title_bar() {
+                            Some(hit.rect)
+                        } else {
+                            layout::intersects(hit.rect, viewport)
+                        }).unwrap_or_default();
+                }
                 draw_popup_footer(g, &key, weather, power, ai, prefs, &pal, x, viewport.bottom, cw, bottom, page, &mut hits);
                 draw_scroll_indicator(g, &pal, viewport, self.scroll, max_scroll);
                 let focused = match &focus {
@@ -736,13 +814,15 @@ impl DetailPopup {
                     Some(Focus::Chart(i)) => chart_input.charts.get(*i).map(|c| (c.rect, true)),
                     _ => None,
                 };
-                if !self.history_menu_open {
+                if !self.is_menu_open() {
                     let control = |i: usize| {
-                        hits.get(i).map(|hit| (hit.rect, body_hits.contains(&i).then_some(viewport)))
+                        hits.get(i).map(|hit| (hit, body_hits.contains(&i).then_some(viewport)))
                     };
-                    if let Some((rect, clip)) = self.hovered.and_then(control) {
-                        let state = if self.pressed == self.hovered { Feedback::Pressed } else { Feedback::Hover };
-                        button::draw_feedback(g, &pal, rect, state, clip);
+                    if let Some((hit, clip)) = self.hovered.and_then(control) {
+                        let outline = matches!(hit.action, PopupAction::SelectAdapter(_) | PopupAction::SelectDisk(_)
+                            | PopupAction::TogglePin | PopupAction::ToggleItem(_));
+                        let state = Feedback::pointer(self.pressed == self.hovered, outline);
+                        button::draw_feedback(g, &pal, hit.rect, state, clip);
                     }
                     if self.keyboard_focus {
                         if let Some((rect, body)) = focused {
@@ -752,7 +832,7 @@ impl DetailPopup {
                     if let Some(hit) = self.hovered.and_then(|i| hits.get(i)) {
                         if let Some(rect) = layout::intersects(hit.rect, viewport) {
                             let label = match &hit.action {
-                                PopupAction::SelectDevice(key) | PopupAction::OpenSection(key) => {
+                                PopupAction::SelectDevice(key) => {
                                     devices::name_hint(g, power, prefs, key, hit)
                                 }
                                 _ => None,
@@ -774,36 +854,30 @@ impl DetailPopup {
                         .map_or(viewport.top + 4.0, |r| r.top.max(viewport.top + 2.0));
                     draw_feedback(g, prefs, &pal, text, viewport, top.min(viewport.bottom - 26.0));
                 }
-                if self.history_menu_open && menu_trigger.right > menu_trigger.left {
-                    let pressed_item = match self.history_menu_pressed {
+                if let Some(menu) = self.menu.filter(|_| menu_trigger.right > menu_trigger.left) {
+                    let pressed_item = match self.menu_pressed {
                         Some(MenuTarget::Item(i)) => Some(i),
                         _ => None,
                     };
-                    menu_rect = draw_history_dropdown(
-                        g,
-                        prefs,
-                        &key,
-                        monitor.recorded_span_ms(),
-                        &pal,
-                        light,
-                        D2D_RECT_F {
-                            left: p,
-                            top: p,
-                            right: p + frame.shell_width,
-                            bottom: p + frame.shell_height,
-                        },
-                        menu_trigger,
-                        self.history_menu_hovered,
-                        pressed_item,
-                        self.keyboard_focus.then_some(self.history_menu_focus),
-                        &mut menu_hits,
-                    );
+                    let shell = D2D_RECT_F { left: p, top: p, right: p + frame.shell_width, bottom };
+                    let focused = self.keyboard_focus.then_some(self.menu_focus);
+                    menu_rect = match menu {
+                        MenuKind::History => draw_history_dropdown(
+                            g, prefs, &key, monitor.recorded_span_ms(), &pal, light, shell, menu_trigger,
+                            self.menu_hovered, pressed_item, focused, &mut menu_hits,
+                        ),
+                        _ => self.draw_selector(
+                            g, prefs, &options, &pal, light, shell, menu_trigger, &mut menu_hits,
+                        ),
+                    };
                 }
             });
             if attempt > 0 || !self.reveal_focus { break; }
             let target = match self.focus.as_ref() {
                 Some(Focus::Chart(i)) => charts.get(*i).map(|c| c.rect),
-                Some(f @ Focus::Action(..)) => f.hit(&hits).filter(|(i, _)| body_hits.contains(i)).map(|(_, h)| h.rect),
+                Some(f @ Focus::Action(..)) => f.hit(&hits)
+                    .filter(|(i, _)| body_hits.contains(i))
+                    .map(|(i, h)| devices::reveal_rect(h, &hits[i + 1..])),
                 _ => None,
             };
             let next = target.map_or(self.scroll, |r| layout::scroll_into_view(r, viewport, self.scroll, max_scroll));
@@ -816,13 +890,19 @@ impl DetailPopup {
         self.pressed = self.pressed.filter(|&i| same_hit(i));
         self.hovered = self.hovered.filter(|&i| same_hit(i));
         self.hits = hits;
+        if animate && charts.iter().any(|chart| layout::intersects(chart.rect, viewport).is_some()) {
+            self.bar_motion = motion;
+            if self.is_sliding() {
+                unsafe { SetTimer(self.hwnd, crate::TIMER_CHART_SLIDE, 16, None); }
+            }
+        }
         self.charts = charts;
         self.body_hits = body_hits;
-        self.history_menu_rect = menu_rect;
-        self.history_menu_trigger = menu_trigger;
-        self.history_menu_hits = menu_hits;
-        if self.history_menu_open && self.history_menu_hits.is_empty() {
-            self.history_menu_open = false;
+        self.menu_rect = menu_rect;
+        self.menu_trigger = menu_trigger;
+        self.menu_hits = menu_hits;
+        if self.is_menu_open() && self.menu_hits.is_empty() {
+            self.close_menu();
         }
         if self.focus.as_ref().is_some_and(|f| match f {
             Focus::Action(..) => f.hit(&self.hits).is_none(),
@@ -913,6 +993,14 @@ mod navigation_tests {
         snap.gpus = vec![gpu("primary", snap.gpu, snap.gpu_temp_c), gpu("second", None, None)];
         assert_eq!(gpu_readings(snap, Some("second")), (None, None));
         assert_eq!(gpu_readings(snap, Some("removed")), (None, None));
+        snap.video_memory = Some(1024.0);
+        snap.video_memory_total = Some(4096.0);
+        assert_eq!(GpuMemory::for_adapter(snap, 1).height(), 0.0);
+        snap.gpus[1].shared_video = Some(256.0);
+        let integrated = GpuMemory::for_adapter(snap, 1);
+        assert_eq!((integrated.dedicated, integrated.shared), (None, Some(256.0)));
+        assert_eq!(integrated.proportions(), None);
+        assert_eq!(integrated.height(), GPU_VRAM_HEIGHT);
         assert!(monitor.select_gpu_by_luid("second"));
         assert_eq!(monitor.percent_for("system:GPU"), None);
         let snap = monitor.latest.as_mut().unwrap();
@@ -933,6 +1021,7 @@ mod navigation_tests {
         let snap = monitor.latest.as_mut().unwrap();
         snap.gpus.clear();
         assert_eq!(gpu_readings(snap, None), (Some(93.0), Some(86.0)));
+        assert_eq!(GpuMemory::for_adapter(snap, 0).proportions(), Some((0.25, 0.0)));
     }
 
     #[test]
@@ -1051,22 +1140,21 @@ mod navigation_tests {
     }
 
     #[test]
-    fn device_footer_uses_the_active_connection_and_short_labels() {
+    fn power_links_follow_the_available_hardware() {
         let mut power = five_devices();
         power.data.as_mut().unwrap().devices[0].receiver = Some("USB".into());
-        let receiver = devices::footer_actions(&power, "0", false);
-        assert_eq!(receiver, [("管理设备", PopupAction::OpenSettings(DEVICES_KEY.into()))]);
-        for id in ["1", "@all"] {
-            let actions = devices::footer_actions(&power, id, true);
-            assert_eq!(actions[0].0, "管理");
-            assert_eq!(actions[1], ("蓝牙", PopupAction::OpenUrl("ms-settings:bluetooth")));
+        assert_eq!(devices::system_link(&power, "power:0"), None);
+        for key in ["power:1", "power:@all"] {
+            assert_eq!(devices::system_link(&power, key), Some("ms-settings:bluetooth"));
         }
-        assert_eq!(devices::footer_actions(&power, "pc", false)[1],
-            ("电源设置", PopupAction::OpenUrl("ms-settings:powersleep")));
+        power.data.as_mut().unwrap().reported_state = BatteryState::Idle;
+        for key in ["power:pc", "power:@all", "power:0", "power:1"] {
+            assert_eq!(devices::system_link(&power, key), Some("ms-settings:powersleep"));
+        }
     }
 
     #[test]
-    fn device_tabs_skip_offline_and_removed_devices_and_stay_in_one_row() {
+    fn device_rows_skip_offline_and_removed_devices_and_keep_their_identity() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
 
         let mut power = five_devices();
@@ -1088,37 +1176,54 @@ mod navigation_tests {
         let layout = body_layout(key, &monitor, &weather, &power, &ai, &prefs, 0);
         popup.viewport = D2D_RECT_F { left: 0.0, top: 0.0, right: 250.0, bottom: layout.height };
         gfx.paint_dc_buffered(dc, 438, 480, popup.dpi, |g, _, _| {
-            let mut input = ChartInput { pointer: None, focused: None, charts: &mut popup.charts };
+            let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut popup.charts };
             draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, true,
-                0.0, 0.0, 250.0, &layout, 0.0, &mut popup.hits, &mut input, 0);
+                0.0, 0.0, 250.0, &layout, 0.0, None, &mut popup.hits, &mut input, 0);
+        }).unwrap();
+        let mut no_info = prefs.clone();
+        no_info.toggle_card(key, "info");
+        let hidden = body_layout(key, &monitor, &weather, &power, &ai, &no_info, 0);
+        let mut hidden_hits = Vec::new();
+        gfx.paint_dc_buffered(dc, 438, 480, popup.dpi, |g, _, _| {
+            devices::draw_devices(g, None, &pal, &power, &no_info, 0.0, 0.0, 250.0,
+                &mut hidden_hits, 0, Some("0"));
         }).unwrap();
         unsafe { let _ = DeleteDC(dc); }
+        let shift = layout.height - hidden.height;
+        assert_eq!(shift, 2.0 * 22.0 + 4.0);
+        assert_eq!(popup.hits.len(), hidden_hits.len());
+        for (old, new) in popup.hits.iter().zip(&hidden_hits).skip(1) {
+            assert_eq!(old.action, new.action);
+            assert_eq!(old.rect.top - new.rect.top, shift);
+            assert!(new.rect.bottom <= hidden.height);
+        }
         popup.body_hits = 0..popup.hits.len();
         let targets: Vec<_> = popup.hits.iter().filter_map(|hit| match &hit.action {
             PopupAction::SelectDevice(key) => Some(key.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(targets, ["power:@all", "power:pc", "power:0", "power:2"]);
-        let last = popup.hits[3].rect;
-        assert!(last.top >= 3.0 && last.bottom <= devices::TABS_HEIGHT - 3.0);
+        assert_eq!(targets, ["power:0", "power:2"]);
+        let second = popup.hits[3].rect;
         assert_eq!(devices::name_hint(&gfx, &power, &prefs, "power:2", &popup.hits[3]),
             Some("外设 2 · 名称较长的蓝牙设备"));
-        assert_eq!(devices::name_hint(&gfx, &power, &prefs, "power:0", &popup.hits[2]), None);
+        assert_eq!(devices::name_hint(&gfx, &power, &prefs, "power:0", &popup.hits[0]), None);
         assert_eq!(popup.hits.len(), 4);
-        assert_eq!(last.top, popup.hits[1].rect.top);
-        let (x, y) = ((last.left * 1.75) as i32 + 4, (last.top * 1.75) as i32 + 4);
+        assert_eq!(popup.hits[1].action, PopupAction::ToggleItem("power:0".into()));
+        assert_eq!(popup.hits[2].action, PopupAction::RemoveBattery("0".into()));
+        let expanded = devices::reveal_rect(&popup.hits[0], &popup.hits[1..]);
+        assert_eq!(expanded.top, popup.hits[0].rect.top);
+        assert!(expanded.bottom >= popup.hits[2].rect.bottom && expanded.bottom <= second.top);
+        assert_eq!(devices::reveal_rect(&popup.hits[3], &[]), second);
+        let (x, y) = ((second.left * 1.75) as i32 + 4, (second.top * 1.75) as i32 + 4);
         popup.pointer_down(x, y);
         assert_eq!(popup.pointer_up(x, y), PopupAction::SelectDevice("power:2".into()));
-        popup.focus_next(true);
-        let next = PopupAction::SelectDevice("power:0".into());
-        assert_eq!(popup.focused_action(), next);
-        popup.switch_section("power:0".into(), &gfx, &monitor, &weather, &power, &ai, &prefs);
-        assert!(popup.keyboard_focus);
-        assert_eq!(popup.focused_action(), next);
+        assert_eq!(popup.focused_action(), PopupAction::SelectDevice("power:2".into()));
+        popup.toggle_device("power:0".into());
+        assert_eq!(popup.active_key.as_deref(), Some("power:0"));
 
         prefs.remove_battery("2");
         let single = body_layout(key, &monitor, &weather, &power, &ai, &prefs, 0);
-        assert_eq!(layout.height, single.height);
+        assert_eq!(layout.height - single.height, 48.0);
         assert!(!popup.sync_device_selection(&power, &prefs));
         power.data.as_mut().unwrap().devices.last_mut().unwrap().connected = Some(false);
         assert!(popup.sync_device_selection(&power, &prefs));
@@ -1127,26 +1232,101 @@ mod navigation_tests {
     }
 
     #[test]
-    fn battery_layout_omits_utilization_and_peripheral_history() {
+    fn battery_and_devices_share_one_panel_and_keep_per_device_preferences() {
         let mut power = five_devices();
+        let info = power.data.as_mut().unwrap();
+        info.reported_state = BatteryState::Idle;
+        info.battery_percent = 78;
+        info.rate_mw = Some(0);
         let mut prefs = Prefs::default();
         let monitor = MonitorModule::new();
         let weather = WeatherModule::new(&prefs);
         let ai = AiModule::new();
         let layout = |key, power: &PowerModule, prefs: &Prefs| body_layout(key, &monitor, &weather, power, &ai, prefs, 0);
         let pc = layout("power:pc", &power, &prefs);
-        assert!(pc.top("watts", 0.0).is_some());
+        assert_eq!(pc.top("battery", 0.0), Some(0.0));
+        assert!(pc.top("devices", 0.0).unwrap() > 0.0);
+        assert!(pc.top("devices", 0.0).unwrap() < pc.top("watts", 0.0).unwrap());
         assert!(pc.top("processes", 0.0).is_none());
+        let collapsed = layout("power:@all", &power, &prefs);
+        assert_eq!(pc.height, collapsed.height);
+        assert_eq!(pc.top("devices", 0.0), collapsed.top("devices", 0.0));
         let before = layout("power:0", &power, &prefs);
-        assert!(before.top("trend", 0.0).is_none());
+        assert!(before.height > collapsed.height);
+        assert_eq!(before.top("battery", 0.0), Some(0.0));
+        assert_eq!(before.top("watts", 0.0).unwrap() - pc.top("watts", 0.0).unwrap(),
+            before.height - collapsed.height);
         prefs.battery_names.insert("0".into(), "鼠标".into());
         power.sampled_at = Some(chrono::Local::now());
         let full = layout("power:0", &power, &prefs);
-        assert_eq!(full.height - before.height, 48.0);
+        assert_eq!(full.height - before.height, 44.0);
+        let other = layout("power:1", &power, &prefs);
         prefs.toggle_card("power:0", "info");
-        let summary = layout("power:0", &power, &prefs);
-        assert!(summary.top("info", 0.0).is_none());
-        assert_eq!(summary.height, devices::TABS_HEIGHT + devices::SUMMARY_HEIGHT + 12.0);
+        let hidden = layout("power:0", &power, &prefs);
+        // Three detail rows and their gap disappear, while both device actions remain.
+        assert_eq!(full.height - hidden.height, 3.0 * 22.0 + 4.0);
+        assert!(hidden.height >= collapsed.height + 2.0 * button::HEIGHT);
+        assert_eq!(layout("power:1", &power, &prefs).height, other.height);
+        prefs.toggle_card("power:0", "info");
+        assert_eq!(layout("power:0", &power, &prefs).height, full.height);
+
+        prefs.toggle_card("power:pc", "watts");
+        for key in ["power:pc", "power:@all", "power:0"] {
+            let panel = layout(key, &power, &prefs);
+            assert_eq!(panel.top("watts", 0.0), None);
+            assert!(panel.top("devices", 0.0).is_some());
+            assert!(panel.top("capacity", 0.0).is_some());
+        }
+        power.data.as_mut().unwrap().devices.clear();
+        let battery_only = layout("power:@all", &power, &prefs);
+        assert_eq!(battery_only.top("devices", 0.0), None);
+        assert_eq!(battery_only.top("capacity", 0.0), pc.top("devices", 0.0));
+        power.data.as_mut().unwrap().scan_failed = true;
+        assert!(layout("power:pc", &power, &prefs).top("devices", 0.0).is_some());
+    }
+
+    #[test]
+    fn expanding_collapsing_and_paging_devices_keeps_the_selected_row_reachable() {
+        let mut power = five_devices();
+        power.data.as_mut().unwrap().reported_state = BatteryState::Idle;
+        let prefs = Prefs::default();
+        let mut popup = DetailPopup::new("fixture");
+        popup.active_key = Some("power:pc".into());
+        assert_eq!(footer_layout("power:pc", &power, &prefs, 0), (layout::FOOTER, 0));
+        popup.change_device_page(1);
+        popup.keyboard_focus = true;
+        popup.toggle_device("power:4".into());
+        assert_eq!(footer_layout("power:4", &power, &prefs, 0).1, 1);
+        popup.toggle_device("power:4".into());
+        assert_eq!(popup.page, 1);
+        assert_eq!(popup.active_key.as_deref(), Some("power:@all"));
+        assert!(popup.keyboard_focus && popup.reveal_focus);
+        assert_eq!(popup.focus, Some(Focus::Action(PopupAction::SelectDevice("power:4".into()), 0)));
+        popup.toggle_device("power:4".into());
+        popup.change_device_page(0);
+        let key = popup.active_key.as_deref().unwrap();
+        assert_eq!(key, "power:@all");
+        assert_eq!(footer_layout(key, &power, &prefs, popup.page).1, 0);
+    }
+
+    #[test]
+    fn charging_watts_are_not_component_consumption() {
+        let mut power = five_devices();
+        let base = power_capacity_height(&power);
+        power.watt_history.push_back(crate::power::PowerWattSample {
+            time: chrono::Local::now(),
+            total_w: 12.0,
+            battery_w: Some(12.0),
+            cpu_w: Some(20.0),
+            gpu_w: Some(8.0),
+            charging: true,
+            on_ac: true,
+        });
+        assert_eq!(component_power_rows(&power).last(), Some(("CPU + GPU 合计", 28.0)));
+        assert_eq!(power_capacity_height(&power), base + 60.0);
+        power.watt_history.back_mut().unwrap().gpu_w = None;
+        assert_eq!(component_power_rows(&power).collect::<Vec<_>>(), [("CPU 功耗", 20.0)]);
+        assert_eq!(power_capacity_height(&power), base + 20.0);
     }
 
     #[test]
@@ -1166,15 +1346,11 @@ mod navigation_tests {
             let layout = body_layout(key, &monitor, &weather, &power, &ai, &prefs, 0);
             let mut hits = Vec::new();
             gfx.paint_dc_buffered(dc, 338, layout.height as i32, 96.0, |g, _, _| {
-                let mut input = ChartInput { pointer: None, focused: None, charts: &mut Vec::new() };
+                let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut Vec::new() };
                 draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, false,
-                    0.0, 0.0, 338.0, &layout, 0.0, &mut hits, &mut input, 0);
+                    0.0, 0.0, 338.0, &layout, 0.0, None, &mut hits, &mut input, 0);
             }).unwrap();
-            assert_eq!(hits[0].action, PopupAction::SelectDevice("power:@all".into()));
-            assert_eq!(hits[1].action, PopupAction::SelectDevice("power:pc".into()));
-            if key == "power:pc" {
-                assert_eq!(hits.len(), 2);
-            }
+            assert!(hits.is_empty());
         }
         unsafe { let _ = DeleteDC(dc); }
     }
@@ -1183,6 +1359,7 @@ mod navigation_tests {
     fn network_footer_only_refreshes_visible_details() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
         let mut prefs = Prefs::default();
+        let monitor = MonitorModule::new();
         let weather = WeatherModule::new(&prefs);
         let ai = AiModule::new();
         let power = PowerModule::new();
@@ -1191,9 +1368,10 @@ mod navigation_tests {
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
         let check = |prefs: &Prefs, refresh: bool| {
             let mut hits = Vec::new();
-            gfx.paint_dc_buffered(dc, 338, 48, 96.0, |g, _, _| {
-                draw_popup_footer(g, "system:NET", &weather, &power, &ai, prefs, &pal,
-                    0.0, 0.0, 338.0, 48.0, 0, &mut hits);
+            let extras = header_extras("system:NET", &monitor, &weather, &power, &ai, prefs);
+            gfx.paint_dc_buffered(dc, 362, 48, 96.0, |g, _, _| {
+                draw_popup_shell(g, prefs, "system:NET", None, extras, &pal, true,
+                    0.0, 0.0, 362.0, 48.0, false, &mut hits);
             }).unwrap();
             assert_eq!(hits.iter().any(|hit| hit.action == PopupAction::RefreshCurrent), refresh);
             assert!(hits.iter().any(|hit| hit.action == PopupAction::OpenUrl("ms-settings:network-status")));
@@ -1203,7 +1381,7 @@ mod navigation_tests {
         prefs.toggle_card("system:NET", "interfaces");
         check(&prefs, false);
         prefs.toggle_card("system:NET", "quality");
-        check(&prefs, false); // Public IPs have a dedicated query action.
+        check(&prefs, true);
         prefs.toggle_service("google");
         check(&prefs, true);
         prefs.toggle_card("system:NET", "quality");
@@ -1215,13 +1393,14 @@ mod navigation_tests {
     fn five_device_fixture_renders_two_pages_with_fixed_footer_at_175_percent() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
 
+        let monitor = MonitorModule::new();
         let power = five_devices();
         let mut prefs = Prefs::default();
         prefs.ui_font_size = 14;
         let weather = WeatherModule::new(&prefs);
         let ai = AiModule::new();
-        let anchor = RECT { left: 100, right: 140, top: 728, bottom: 768 };
-        let work = RECT { left: 0, right: 1366, top: 0, bottom: 728 };
+        let anchor = RECT { left: 100, right: 140, top: 440, bottom: 480 };
+        let work = RECT { left: 0, right: 1366, top: 0, bottom: 440 };
         let mut gfx = Graphics::new().unwrap();
         gfx.ui_font_scale = prefs.ui_font_scale();
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
@@ -1230,7 +1409,7 @@ mod navigation_tests {
             prefs.theme_mode = mode;
             let pal = palette_with_scheme(mode, 0);
             let (footer, _) = footer_layout("power:@all", &power, &prefs, 0);
-            let body = devices::devices_height(&power, &prefs, 0);
+            let body = devices::devices_height(&power, &prefs, 0, None);
             let frame = layout::fit(anchor, work, 1.75, layout::HEADER + body + footer);
             let p = frame.pad;
             let x = p + CARD_PAD;
@@ -1245,12 +1424,13 @@ mod navigation_tests {
                 popup.viewport = viewport;
                 gfx.paint_dc_buffered(dc, frame.width, frame.height, popup.dpi, |g, _, _| {
                     unsafe { g.dc_target.Clear(Some(&hex_color(pal.rail))); }
-                    draw_popup_shell(g, &prefs, "power:@all", Icon::Devices, &pal, mode == 1, p, p,
-                        frame.shell_width, frame.shell_height, false, false, &mut popup.hits);
+                    let extras = header_extras("power:@all", &monitor, &weather, &power, &ai, &prefs);
+                    draw_popup_shell(g, &prefs, "power:@all", None, extras, &pal, mode == 1, p, p,
+                        frame.shell_width, frame.shell_height, false, &mut popup.hits);
                     let start = popup.hits.len();
                     unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
                     devices::draw_devices(g, None, &pal, &power, &prefs, x, viewport.top - scroll,
-                        w, &mut popup.hits, page);
+                        w, &mut popup.hits, page, None);
                     unsafe { g.dc_target.PopAxisAlignedClip(); }
                     popup.body_hits = start..popup.hits.len();
                     draw_popup_footer(g, "power:@all", &weather, &power, &ai, &prefs, &pal,
@@ -1258,9 +1438,6 @@ mod navigation_tests {
                     draw_scroll_indicator(g, &pal, viewport, scroll, max);
                 }).unwrap();
                 assert!(popup.hits.iter().any(|h| h.action == PopupAction::Page(1 - page) && h.rect.top >= viewport.bottom));
-                let tabs: Vec<_> = popup.hits.iter().filter(|h| matches!(h.action, PopupAction::SelectDevice(_))).collect();
-                assert!(tabs.iter().all(|hit| hit.rect.top == tabs[0].rect.top));
-                assert_eq!(tabs.last().unwrap().action, PopupAction::SelectDevice("power:3".into()));
                 assert!(popup.hits.iter().any(|h| h.action == PopupAction::RefreshCurrent && h.rect.bottom <= bottom));
                 for (i, hit) in popup.hits.iter().enumerate() {
                     if popup.body_hits.contains(&i) && layout::intersects(hit.rect, viewport).is_none() {
@@ -1269,11 +1446,17 @@ mod navigation_tests {
                             at((hit.rect.top + hit.rect.bottom) * 0.5)), Some(i));
                     }
                 }
-                let action = PopupAction::RemoveBattery((if page == 1 { 4 } else if scroll == 0.0 { 1 } else { 3 }).to_string());
+                let action = PopupAction::SelectDevice(format!("power:{}", if page == 1 { 4 } else if scroll == 0.0 { 1 } else { 3 }));
                 assert!(popup.hits.iter().any(|h| h.action == action && layout::intersects(h.rect, viewport).is_some()));
             }
         }
         unsafe { let _ = DeleteDC(dc); }
+    }
+
+    fn fixture_bars(first: &[f64], second: &[f64]) -> Vec<HistoryBar> {
+        sample_bars(first.len(), first.iter().enumerate().map(|(i, &value)| {
+            (i as i64, value.is_finite().then_some(value), second.get(i).copied().filter(|v| v.is_finite()))
+        }))
     }
 
     #[test]
@@ -1313,31 +1496,39 @@ mod navigation_tests {
             }).to_vec(),
             ..Default::default()
         });
+        ai.set_preview_report("ai:@overview", ai.week.clone().unwrap());
         prefs.toggle_card("ai:@overview", "summary");
         let samples = [256.0, 285.0, 610.0, 520.0, 1100.0, f64::NAN, 710.0, 390.0, 560.0];
         let other = [120.0, 260.0, 228.0, 510.0, 340.0, 510.0, 434.0, 620.0, 389.0];
-        let labels = (0..samples.len()).map(|i| format!("样本 {}", i + 1)).collect::<Vec<_>>();
         for mode in [1, 2] {
             prefs.theme_mode = mode;
             let pal = palette_with_scheme(mode, 0);
             let mut hits = Vec::new();
             let mut charts = Vec::new();
-            let mut input = ChartInput { pointer: None, focused: Some((0, Some(3))), charts: &mut charts };
+            let mut input = ChartInput { motion: None, pointer: None, focused: Some((0, Some(3))), charts: &mut charts };
             gfx.paint_dc_buffered(dc, width, height, dpi, |g, _, _| {
-                unsafe { g.dc_target.Clear(Some(&hex_color(pal.canvas))); }
-                draw_dual_lane_card(g, None, &pal, bounds(12.0, 8.0, 352.0, 180.0),
-                    "下载", 560.0, &samples, None, None, &labels, hex_color(pal.chart_blue),
-                    "上传", 389.0, &other, None, None, &labels, hex_color(pal.chart_pink),
-                    &[], &[], "-5 分钟", &mut input);
-                draw_card(g, &pal, bounds(12.0, 188.0, 352.0, 230.0));
+                unsafe { g.dc_target.Clear(Some(&hex_color(chrome::surface(&pal)))); }
+                draw_mirrored_bar_history(
+                    g,
+                    None,
+                    &pal,
+                    bounds(12.0, 8.0, 352.0, 120.0),
+                    &fixture_bars(&other, &samples),
+                    1024.0,
+                    1200.0,
+                    hex_color(pal.chart_pink),
+                    hex_color(pal.chart_blue),
+                    |bar| format!("样本 {}", bar.range.start + 1),
+                    &mut input,
+                );
                 draw_pair_row(g, None, "存储组成", "50% · 25%", 24.0, 194.0, 316.0,
                     hex_color(pal.ink), hex_color(pal.ink), true);
                 draw_segmented_bar(g, bounds(24.0, 216.0, 339.0, 221.0), hex_color(pal.track),
                     &[(0.5, hex_color(pal.chart_mint)), (0.25, hex_color(pal.chart_amber))]);
                 ai_detail::draw_ai_detail(g, None, &pal, &ai, &prefs, "ai:@overview", 12.0, 238.0,
-                    340.0, &mut hits, &mut input);
+                    340.0, None, &mut hits, &mut input);
             }).unwrap();
-            assert_eq!(charts.iter().map(|chart| chart.samples).collect::<Vec<_>>(), [9, 9, 7]);
+            assert_eq!(charts.iter().map(|chart| chart.samples).collect::<Vec<_>>(), [9, 7]);
             assert!(!hits.iter().any(|hit| matches!(hit.action, PopupAction::Copy(_))));
             let filled = at(25.0, 218.0);
             assert_eq!(filled, at(27.5, 218.0));
@@ -1355,6 +1546,58 @@ mod navigation_tests {
         assert_eq!(observed_peak([0.0, 3.0, 17.0]), Some(17.0));
         assert_eq!(observed_peak([f64::NAN, -2.0]), None);
         assert_eq!(observed_peak([0.0, f64::NAN]), Some(0.0));
+    }
+
+    #[test]
+    fn mouse_and_keyboard_tooltips_receive_the_plotted_bin_in_both_directions() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, HDC};
+
+        let gfx = Graphics::new().unwrap();
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        let pal = palette_with_scheme(1, 0);
+        let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: 336.0, bottom: 56.0 };
+        // Samples at 22s and 24s fall inside the same clock-aligned column, with different peaks.
+        let mut store = crate::monitor::history::HistoryStore::new();
+        for i in 1..=45 {
+            let mut point = history_point(i * 2_000);
+            (point.net_up_hw, point.net_down_hw) = match i {
+                11 => (18.1, 2.0),
+                12 => (13.5, 4.0),
+                _ => (0.0, 0.0),
+            };
+            store.push_point(point);
+        }
+        let query = store.query(90, 90_001, 2);
+        let peaks = throughput_bars(&query, |p| p.network_peaks(false));
+        let averages = timed_bars(&query, |points| (
+            mean(points.iter().map(|p| p.net_up_hw)), mean(points.iter().map(|p| p.net_down_hw)),
+        ));
+        for pointer in [None, Some((84.0, 20.0))] {
+            let seen = std::cell::Cell::new(0);
+            gfx.paint_dc_buffered(dc, 336, 56, 96.0, |g, _, _| {
+                let mut charts = Vec::new();
+                let mut input = ChartInput { motion: None, pointer, focused: Some((0, Some(10))), charts: &mut charts };
+                let colors = (hex_color(pal.chart_pink), hex_color(pal.chart_blue));
+                draw_mirrored_bar_history(g, None, &pal, rect, &peaks, 20.0, 4.0,
+                    colors.0, colors.1, |bar| {
+                        assert_eq!(bar.range, 10..12);
+                        assert_eq!((bar.first, bar.second), (Some(18.1), Some(4.0)));
+                        seen.set(seen.get() + 1);
+                        String::new()
+                    }, &mut input);
+                input.focused = Some((1, Some(10)));
+                draw_bar_history(g, None, &pal, rect, &averages, 100.0,
+                    colors.0, colors.1, |bar| {
+                        assert_eq!(bar.range, 10..12);
+                        assert_eq!((bar.first, bar.second), (Some(15.8), Some(3.0)));
+                        seen.set(seen.get() + 1);
+                        String::new()
+                    }, &mut input, true);
+                assert!(charts.iter().all(|chart| chart.samples == 42));
+            }).unwrap();
+            assert_eq!(seen.get(), 2);
+        }
+        unsafe { let _ = DeleteDC(dc); }
     }
 
     #[test]
@@ -1406,7 +1649,6 @@ mod navigation_tests {
         let kernel: Vec<f64> = (0..20)
             .map(|i| if i % 2 == 0 { 20.0 } else { 85.0 })
             .collect();
-        let labels = vec![String::new(); 20];
         let chart = D2D_RECT_F {
             left: 20.0,
             top: 10.0,
@@ -1415,37 +1657,49 @@ mod navigation_tests {
         };
         let mut charts = Vec::new();
         let mut input = ChartInput {
+            motion: None,
             pointer: None,
             focused: None,
             charts: &mut charts,
         };
         gfx.paint_dc_buffered(dc, width, height, 96.0, |g, _, _| {
-            unsafe { g.dc_target.Clear(Some(&hex_color(pal.card))); }
-            draw_trend(
+            unsafe { g.dc_target.Clear(Some(&hex_color(chrome::surface(&pal)))); }
+            draw_bar_history(
                 g,
                 None,
                 &pal,
                 chart,
-                &user,
-                Some(&kernel),
-                0.0,
+                &fixture_bars(&user, &kernel),
                 100.0,
                 hex_color(pal.chart_blue),
                 hex_color(pal.chart_pink),
-                &labels,
+                |_| String::new(),
                 &mut input,
+                true,
             );
         })
         .unwrap();
 
         if check_solid {
-            // Only count the system color, including antialiased edges, not gridlines.
+            // Match the composited series colors, allowing Direct2D channel rounding.
+            let expected = |ink| {
+                let c = crate::ui::meter::blend(hex_color(pal.card), hex_color(ink), pal.history_opacity);
+                [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8)
+            };
+            let user_ink = expected(pal.chart_blue);
+            let kernel_ink = expected(pal.chart_pink);
+            let mut has_user = false;
+            let mut has_kernel = false;
             for px in 25..335 {
-                assert!((20..94).any(|py| {
-                    let [_, g, b, _] = unsafe { GetPixel(dc, px, py).0 }.to_le_bytes();
-                    b.saturating_sub(g) > 40
-                }), "missing system curve at x={px}");
+                for py in 12..106 {
+                    let [r, g, b, _] = unsafe { GetPixel(dc, px, py).0 }.to_le_bytes();
+                    let matches = |ink: [u8; 3]| [r, g, b].into_iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 2);
+                    has_user |= matches(user_ink);
+                    has_kernel |= matches(kernel_ink);
+                }
             }
+            assert!(has_user, "missing user bar series");
+            assert!(has_kernel, "missing stacked kernel bar series");
         }
 
         unsafe {
@@ -1499,37 +1753,32 @@ mod navigation_tests {
         let pal = palette_with_scheme(1, 0);
         let full = D2D_RECT_F { left: 12.0, top: 20.0, right: 326.0, bottom: 90.0 };
         let samples = [12.0, 24.0, 35.0];
-        let labels = vec![String::new(); samples.len()];
 
         let mut auto_charts = Vec::new();
         let mut full_charts = Vec::new();
         let mut empty_charts = Vec::new();
         gfx.paint_dc_buffered(dc, width, height, 96.0, |g, _, _| {
-            let mut input = ChartInput { pointer: None, focused: None, charts: &mut auto_charts };
-            draw_percent_trend(
-                g, None, &pal, full, &samples, None, 0.0, 40.0,
-                hex_color(pal.chart_blue), hex_color(pal.chart_pink), &labels, &mut input,
-                TrendStyle::default(), Some("-5 分钟"),
+            let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut auto_charts };
+            draw_bar_history(
+                g, None, &pal, full, &fixture_bars(&samples, &[]), 40.0,
+                hex_color(pal.chart_blue), hex_color(pal.chart_pink), |_| String::new(), &mut input, false,
             );
-            let mut input = ChartInput { pointer: None, focused: None, charts: &mut full_charts };
-            draw_percent_trend(
-                g, None, &pal, full, &samples, None, 0.0, 100.0,
-                hex_color(pal.chart_blue), hex_color(pal.chart_pink), &labels, &mut input,
-                TrendStyle::default(), Some("-5 分钟"),
+            let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut full_charts };
+            draw_bar_history(
+                g, None, &pal, full, &fixture_bars(&samples, &[]), 100.0,
+                hex_color(pal.chart_blue), hex_color(pal.chart_pink), |_| String::new(), &mut input, false,
             );
             let empty = [f64::NAN, f64::NAN];
-            let mut input = ChartInput { pointer: None, focused: None, charts: &mut empty_charts };
-            draw_percent_trend(
-                g, None, &pal, full, &empty, None, 0.0, 100.0,
-                hex_color(pal.chart_blue), hex_color(pal.chart_pink), &labels, &mut input,
-                TrendStyle::default(), Some("-5 分钟"),
+            let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut empty_charts };
+            draw_bar_history(
+                g, None, &pal, full, &fixture_bars(&empty, &[]), 100.0,
+                hex_color(pal.chart_blue), hex_color(pal.chart_pink), |_| String::new(), &mut input, false,
             );
         }).unwrap();
 
         assert_eq!(auto_charts.len(), 1);
         assert_eq!(full_charts.len(), 1);
         assert!(empty_charts.is_empty());
-        assert!(auto_charts[0].rect.right < full.right - 24.0);
         assert!((auto_charts[0].rect.right - full_charts[0].rect.right).abs() < 0.01);
 
         unsafe {
@@ -1553,13 +1802,13 @@ mod navigation_tests {
         popup.body_hits = 0..1;
 
         popup.open_history_menu(900);
-        assert!(popup.is_history_menu_open());
-        assert_eq!(popup.history_menu_focus, 3);
+        assert!(popup.is_menu_open());
+        assert_eq!(popup.menu_focus, 3);
         assert!(!popup.scroll_by(20.0));
 
-        popup.history_menu_trigger = D2D_RECT_F { left: 110.0, top: 23.0, right: 196.0, bottom: 47.0 };
-        popup.history_menu_rect = D2D_RECT_F { left: 110.0, top: 51.0, right: 316.0, bottom: 300.0 };
-        popup.history_menu_hits = HISTORY_PERIODS
+        popup.menu_trigger = D2D_RECT_F { left: 110.0, top: 23.0, right: 196.0, bottom: 47.0 };
+        popup.menu_rect = D2D_RECT_F { left: 110.0, top: 51.0, right: 316.0, bottom: 300.0 };
+        popup.menu_hits = HISTORY_PERIODS
             .iter()
             .enumerate()
             .map(|(i, p)| {
@@ -1584,24 +1833,24 @@ mod navigation_tests {
 
         // Clicking outside closes the dropdown without triggering the underlying hit.
         popup.pointer_down(40, 90);
-        assert_eq!(popup.pointer_up(40, 90), PopupAction::CloseHistoryMenu);
+        assert_eq!(popup.pointer_up(40, 90), PopupAction::CloseMenu);
 
         // Clicking the trigger closes the open dropdown.
         popup.pointer_down(140, 35);
-        assert_eq!(popup.pointer_up(140, 35), PopupAction::CloseHistoryMenu);
+        assert_eq!(popup.pointer_up(140, 35), PopupAction::CloseMenu);
 
         // Keyboard navigation wraps cleanly across all 6 options.
-        popup.move_history_menu_focus(1);
-        assert_eq!(popup.focused_history_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 1800));
-        popup.set_history_menu_focus(usize::MAX);
-        assert_eq!(popup.focused_history_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 3600));
-        popup.move_history_menu_focus(1);
-        assert_eq!(popup.focused_history_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 30));
+        popup.move_menu_focus(1);
+        assert_eq!(popup.focused_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 1800));
+        popup.set_menu_focus(usize::MAX);
+        assert_eq!(popup.focused_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 3600));
+        popup.move_menu_focus(1);
+        assert_eq!(popup.focused_menu_action(), PopupAction::SelectHistoryPeriod("system:CPU".into(), 30));
 
-        popup.close_history_menu();
-        assert!(!popup.is_history_menu_open());
+        popup.close_menu();
+        assert!(!popup.is_menu_open());
         assert!(popup.clickable_at(40, 90));
-        assert_eq!(popup.focus, Some(Focus::Action(PopupAction::ToggleHistoryMenu, 0)));
+        assert_eq!(popup.focus, Some(Focus::Action(PopupAction::ToggleMenu(MenuKind::History), 0)));
     }
 
     #[test]
@@ -1613,14 +1862,20 @@ mod navigation_tests {
         let prefs = Prefs::default();
         let pal = palette_with_scheme(1, 0);
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
-        for (w, h) in [(244.0, 288.0), (208.0, 240.0), (184.0, 202.0)] {
+        for (w, h) in [(244.0, 334.0), (208.0, 286.0), (184.0, 248.0)] {
             let shell = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
             let mut hits = Vec::new();
             let mut items = Vec::new();
-            gfx.paint_dc_buffered(dc, 500, 600, 192.0, |g, _, _| {
-                let trigger = draw_popup_shell(g, &prefs, "system:CPU", Icon::Cpu, &pal, true,
-                    0.0, 0.0, w, h, false, true, &mut hits).unwrap();
-                assert!(hits.iter().all(|hit| hit.action == PopupAction::ToggleHistoryMenu
+            gfx.paint_dc_buffered(dc, 500, 680, 192.0, |g, _, _| {
+                draw_popup_shell(g, &prefs, "system:CPU", None, HeaderExtras::default(), &pal, true,
+                    0.0, 0.0, w, h, false, &mut hits);
+                draw_section_header(
+                    g, None, &pal, &prefs, "负载历史", HeaderSlot::Empty,
+                    HeaderSlot::PeriodPill { key: "system:CPU", open: true },
+                    CARD_PAD + 2.0, layout::HEADER + 8.0, w - CARD_PAD * 2.0 - 4.0, &mut hits,
+                );
+                let trigger = hits.iter().find(|h| h.action == PopupAction::ToggleMenu(MenuKind::History)).unwrap().rect;
+                assert!(hits.iter().all(|hit| hit.action == PopupAction::ToggleMenu(MenuKind::History)
                     || layout::intersects(trigger, hit.rect).is_none()));
                 let menu = draw_history_dropdown(g, &prefs, "system:CPU", None, &pal, true,
                     shell, trigger, None, None, Some(5), &mut items);
@@ -1632,13 +1887,28 @@ mod navigation_tests {
                 assert!(items.windows(2).all(|pair| pair[0].rect.bottom < pair[1].rect.top));
             }).unwrap();
         }
+        // Bottom-card trigger (such as MEM trend) flips upward cleanly within the shell.
+        let shell = D2D_RECT_F { left: 0.0, top: 0.0, right: POPUP_WIDTH_DIP, bottom: 420.0 };
+        let mut hits = Vec::new();
+        let mut items = Vec::new();
+        gfx.paint_dc_buffered(dc, 760, 880, 192.0, |g, _, _| {
+            draw_section_header(
+                g, None, &pal, &prefs, "占用历史", HeaderSlot::Meta("峰值 75.8%"),
+                HeaderSlot::PeriodPill { key: "system:MEM", open: true },
+                CARD_PAD + 2.0, 320.0, POPUP_WIDTH_DIP - CARD_PAD * 2.0 - 4.0, &mut hits,
+            );
+            let trigger = hits.iter().find(|h| h.action == PopupAction::ToggleMenu(MenuKind::History)).unwrap().rect;
+            let menu = draw_history_dropdown(g, &prefs, "system:MEM", None, &pal, true,
+                shell, trigger, None, None, Some(2), &mut items);
+            assert_eq!(layout::intersects(menu, shell), Some(menu));
+            assert!(menu.bottom < trigger.top);
+            assert_eq!(items.len(), HISTORY_PERIODS.len());
+        }).unwrap();
         unsafe { let _ = DeleteDC(dc); }
     }
 
-    #[test]
-    fn timed_slots_insert_gap_breaks_and_format_span_labels() {
-        let now = 1_750_000_000_000i64;
-        let mk = |ts| HistoryPoint {
+    fn history_point(ts: i64) -> HistoryPoint {
+        HistoryPoint {
             ts,
             cpu: Some(30.0),
             cpu_max: None,
@@ -1664,21 +1934,160 @@ mod navigation_tests {
             net_down_all: 0.0,
             net_up_all_max: None,
             net_down_all_max: None,
+        }
+    }
+
+    #[test]
+    fn history_starts_on_the_right_and_completed_columns_do_not_regroup() {
+        use crate::monitor::history::HistoryStore;
+        for period in HISTORY_PERIODS {
+            for interval in [1, 2, 5] {
+                let mut history = HistoryStore::new();
+                let bars = |h: &HistoryStore, now| {
+                    throughput_bars(&h.query(period.secs, now, interval), |p| p.network_peaks(false))
+                };
+                history.push_point(history_point(0));
+                let start = bars(&history, 0);
+                let last = start.len() - 1;
+                assert!(start[..last].iter().all(|bar| bar.range.is_empty()));
+                assert_eq!(start[last].range, 0..1);
+                let step = start[last - 1].span_ms.unwrap().0.abs();
+                let mut point = history_point(step - 1);
+                point.net_up_hw = 45.0;
+                history.push_point(point);
+                assert_eq!(bars(&history, step - 1)[last].range, 0..2);
+                history.push_point(history_point(step));
+                let moved = bars(&history, step);
+                assert_eq!(moved.len(), start.len());
+                assert_eq!(moved[last - 1].range, 0..2);
+                assert_eq!(moved[last - 1].first, Some(45.0));
+                assert_eq!(moved[last].range, 2..3);
+                history.push_point(history_point(step + 1));
+                assert_eq!(bars(&history, step + 1)[last - 1].range, 0..2);
+                history.push_point(history_point(period.secs as i64 * 1000));
+                assert_eq!(bars(&history, period.secs as i64 * 1000).len(), start.len());
+            }
+        }
+    }
+
+    #[test]
+    fn popup_slides_only_while_visible_and_not_reading_a_value() {
+        let mut gfx = Graphics::new().unwrap();
+        gfx.animations_enabled = true;
+        let mut monitor = MonitorModule::new();
+        monitor.sample();
+        let mut snap = monitor.latest.take().unwrap();
+        snap.cpu = Some(35.0);
+        snap.user = 30.0;
+        snap.kernel = 5.0;
+        monitor.history = crate::monitor::history::HistoryStore::new();
+        let mut prefs = Prefs::default();
+        prefs.history_seconds.insert("system:CPU".into(), 30);
+        let weather = WeatherModule::new(&prefs);
+        let power = PowerModule::new();
+        let ai = AiModule::new();
+        let mut popup = DetailPopup::new("STATIC");
+        popup.ensure_window(std::ptr::null());
+        popup.active_key = Some("system:CPU".into());
+        let mut sample = |popup: &mut DetailPopup, g: &Graphics, ts| {
+            monitor.push_test_snapshot(snap.clone(), ts);
+            popup.render(g, &monitor, &weather, &power, &ai, &prefs);
         };
-        let pts = vec![mk(now - 240_000), mk(now - 238_000), mk(now - 10_000), mk(now)];
-        let timed = build_timed_slots(&pts, now, 300, 15_000);
-        assert_eq!(timed.slots.len(), 5);
-        assert_eq!(timed.times.len(), 5);
-        assert_eq!(timed.gaps.len(), 1);
-        assert!(timed.slots[2].is_none(), "expected synthetic gap break between distant points");
-        assert!((timed.times[0] - 0.2).abs() < 0.01);
-        assert!((timed.times[4] - 1.0).abs() < 0.01);
+        sample(&mut popup, &gfx, 0);
+        assert!(!popup.is_sliding());
+        sample(&mut popup, &gfx, 2000);
+        assert!(popup.is_sliding());
+        let rect = popup.charts[0].rect;
+        popup.hover_dip = Some((rect.right - 2.0, rect.top + 2.0));
+        sample(&mut popup, &gfx, 4000);
+        assert!(!popup.is_sliding());
+        popup.clear_hover();
+        sample(&mut popup, &gfx, 6000);
+        gfx.animations_enabled = false;
+        sample(&mut popup, &gfx, 8000);
+        assert!(!popup.is_sliding());
+        gfx.animations_enabled = true;
+        sample(&mut popup, &gfx, 10000);
+        sample(&mut popup, &gfx, 12000);
+        assert!(popup.is_sliding());
+        popup.close();
+        assert!(!popup.is_sliding());
+    }
+
+    #[test]
+    fn hourly_bars_keep_sleep_gaps_and_the_time_under_the_cursor() {
+        let now = 1_750_000_000_000i64;
+        let mut history = crate::monitor::history::HistoryStore::new();
+        for i in 0..=360 {
+            if !(140..=215).contains(&i) {
+                history.push_point(history_point(now - (360 - i) * 10_000));
+            }
+        }
+        let query = history.query(3600, now, 2);
+        let bars = timed_bars(&query, |pts| (mean(pts.iter().filter_map(HistoryPoint::user_avg)), None));
+        assert_eq!(bars.len(), 42);
+        assert_eq!(bars[16].first, Some(20.0));
+        assert!(bars[17..25].iter().all(|bar| bar.first.is_none() && bar.range.is_empty()));
+        assert_eq!(bars[25].first, Some(20.0));
+        let (start, end) = bars[21].span_ms.unwrap();
+        assert!((start..end).contains(&(now - 1_800_000)));
+        assert!(bars[21].time(&query, "均值").contains("无采样"));
+        assert_eq!(bars[0].range.start, 0);
+        assert_eq!(bars.last().unwrap().range.end, query.points.len());
+        assert!(bars.windows(2).all(|pair| pair[0].range.end == pair[1].range.start));
 
         assert_eq!(format_sample_time(now, now, 300), "现在");
         assert_eq!(format_sample_time(now, now - 18_000, 300), "18秒前");
         assert_eq!(format_recorded_span(None), "刚开始记录");
         assert_eq!(format_recorded_span(Some(42 * 60 * 1000)), "已记录 42 分钟");
         assert_eq!(format_recorded_span(Some(3600 * 1000)), "已记录 1 小时");
+    }
+
+    #[test]
+    fn partial_history_axes_and_bins_use_the_same_window() {
+        let mut history = crate::monitor::history::HistoryStore::new();
+        history.push_point(history_point(0));
+        history.push_point(history_point(88_000));
+        let query = history.query(300, 88_000, 2);
+        assert_eq!(history_period_spec(query.window_secs).axis_start, "5 分钟前");
+        let bars = throughput_bars(&query, |p| p.network_peaks(false));
+        assert_eq!(bars[0].span_ms.unwrap().0, -212_000);
+        assert!(bars[..29].iter().all(|bar| bar.range.is_empty()));
+        assert_eq!(bars.last().unwrap().span_ms.unwrap().1, 88_000);
+        assert_eq!(bars.last().unwrap().time(&query, "峰值"), "现在");
+        assert_eq!(dropdown_period_hint("system:NET", history_period_spec(900), None), "区间峰值");
+        assert_eq!(dropdown_period_hint("system:CPU", history_period_spec(900), None), "10秒均值");
+    }
+
+    #[test]
+    fn throughput_bars_use_the_recorded_peaks_instead_of_ten_second_averages() {
+        use crate::monitor::history::{DiskPoint, HistoryStore};
+        let mut history = HistoryStore::new();
+        for i in 0..10 {
+            let mut p = history_point(i * 1000);
+            let burst = if i == 4 { 100.0 } else { 0.0 };
+            p.net_down_hw = burst;
+            p.net_down_all = burst * 2.0;
+            p.disk_read = Some(burst);
+            p.disks.push(DiskPoint {
+                id: "disk".into(), read: None, write: Some(burst * 0.5), read_max: None, write_max: None,
+            });
+            history.push_point(p);
+        }
+        history.push_point(history_point(900_000));
+        let query = history.query(900, 900_000, 1);
+        assert!(query.is_aggregated);
+        assert_eq!(query.points[0].net_down_hw, 10.0);
+        assert_eq!(query.points[0].disk_read, Some(10.0));
+        let network = throughput_bars(&query, |p| p.network_peaks(false));
+        assert_eq!(network[0].second, Some(100.0));
+        assert_eq!(network[1].second, None);
+        assert_eq!(network.last().unwrap().second, Some(0.0));
+        assert!(network[0].time(&query, "峰值").contains("峰值"));
+        assert_eq!(throughput_bars(&query, |p| p.network_peaks(true))[0].second, Some(200.0));
+        assert_eq!(throughput_bars(&query, |p| p.disk_peaks(None))[0].first, Some(100.0));
+        let selected = throughput_bars(&query, |p| p.disk_peaks(Some("disk")));
+        assert_eq!((selected[0].first, selected[0].second), (None, Some(50.0)));
     }
 
     #[test]
@@ -1778,17 +2187,22 @@ mod navigation_tests {
             };
             gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
                 unsafe { g.dc_target.Clear(Some(&hex_color(if light { "#E0E4EC" } else { "#111318" }))); }
-                let trigger = draw_popup_shell(
-                    g, &prefs, "system:CPU", Icon::Cpu, &pal, light, pad, pad, shell_w, shell_h,
-                    false, true, &mut hits,
-                ).expect("system:CPU header must render history trigger pill");
-                let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
+                draw_popup_shell(
+                    g, &prefs, "system:CPU", None, HeaderExtras::default(), &pal, light, pad, pad, shell_w, shell_h,
+                    false, &mut hits,
+                );
+                let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut charts };
                 unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
                 draw_popup_contents(
                     g, "system:CPU", &monitor, &weather, &power, &ai, &prefs, &pal, light,
-                    pad + CARD_PAD, viewport.top, cw, &layout, 0.0, &mut hits, &mut input, 0,
+                    pad + CARD_PAD, viewport.top, cw, &layout, 0.0, Some(MenuKind::History), &mut hits, &mut input, 0,
                 );
                 unsafe { g.dc_target.PopAxisAlignedClip(); }
+                let trigger = hits
+                    .iter()
+                    .find(|hit| hit.action == PopupAction::ToggleMenu(MenuKind::History))
+                    .map(|hit| hit.rect)
+                    .expect("system:CPU trend card must render history trigger pill");
                 menu_rect = draw_history_dropdown(
                     g, &prefs, "system:CPU", Some(42 * 60 * 1000), &pal, light,
                     D2D_RECT_F { left: pad, top: pad, right: pad + shell_w, bottom: pad + shell_h },
@@ -1828,7 +2242,7 @@ mod navigation_tests {
             }
         }
 
-        // Also verify long-window visualizations (sleep gap + peak envelope + sqrt network scale)
+        // Long-window fixtures include a sleep gap and short CPU and network spikes.
         if let Some(ref dir) = dump_dir {
             let mut long_mon = MonitorModule::new();
             let base = now_ms - 3600 * 1000;
@@ -1915,11 +2329,11 @@ mod navigation_tests {
                 let vp = D2D_RECT_F { left: pad, top: pad + layout::HEADER, right: pad + shell_w, bottom: pad + sh };
                 gfx.paint_dc_buffered(dc, phys_w, ph, dpi, |g, _, _| {
                     unsafe { g.dc_target.Clear(Some(&hex_color("#E0E4EC"))); }
-                    draw_popup_shell(g, &prefs, key, popup_icon(key), &pal, true, pad, pad, shell_w, sh, false, false, &mut hits);
-                    let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
+                    draw_popup_shell(g, &prefs, key, None, HeaderExtras::default(), &pal, true, pad, pad, shell_w, sh, false, &mut hits);
+                    let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut charts };
                     unsafe { g.dc_target.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_ALIASED); }
                     draw_popup_contents(g, key, &long_mon, &weather, &power, &ai, &prefs, &pal, true,
-                        pad + CARD_PAD, vp.top, cw, &ly, 0.0, &mut hits, &mut input, 0);
+                        pad + CARD_PAD, vp.top, cw, &ly, 0.0, None, &mut hits, &mut input, 0);
                     unsafe { g.dc_target.PopAxisAlignedClip(); }
                 }).unwrap();
                 let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * ph * 4) as usize) };
@@ -2031,9 +2445,9 @@ mod navigation_tests {
         let pal_light = palette_with_scheme(1, 0);
         gfx.paint_dc_buffered(dc, width, height, 96.0, |g, _, _| {
             unsafe { g.dc_target.Clear(Some(&hex_color(pal_light.canvas))); }
-            let mut input = ChartInput { pointer: None, focused: None, charts: &mut light_charts };
+            let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut light_charts };
             draw_popup_contents(g, "system:CPU", &monitor, &weather, &power, &ai, &prefs, &pal_light,
-                true, 12.0, 0.0, 338.0, &light_h, 0.0, &mut hits, &mut input, 0);
+                true, 12.0, 0.0, 338.0, &light_h, 0.0, None, &mut hits, &mut input, 0);
         }).unwrap();
         assert_eq!(light_charts.len(), 1);
 
@@ -2055,7 +2469,7 @@ mod navigation_tests {
         };
         use crate::ai::model::{Quota, Service};
         use crate::monitor::apps::AppEntry;
-        use crate::monitor::stats::{InterfaceStat, Snapshot, VolumeInfo};
+        use crate::monitor::stats::{GpuAdapterSnap, InterfaceStat, Snapshot, VolumeInfo};
         use crate::power::{Peripheral, PowerInfo, PowerWattSample};
         use crate::weather::{Conditions, Daily, Forecast, Hourly};
 
@@ -2074,9 +2488,9 @@ mod navigation_tests {
                 threads.insert(c, ((c as f64 * 9.0 + t * 5.0) % 88.0).max(4.0));
             }
             let mut engines = BTreeMap::new();
-            engines.insert("3D".into(), 28.4);
-            engines.insert("VideoDecode".into(), 9.2);
-            engines.insert("Copy".into(), 3.1);
+            engines.insert("3D".into(), 1.4);
+            engines.insert("VideoDecode".into(), 5.1);
+            engines.insert("Copy".into(), 0.0);
             engines.insert("Compute_0".into(), 0.0);
             engines.insert("GSC".into(), 0.0);
             history.push_back(Snapshot {
@@ -2093,12 +2507,12 @@ mod navigation_tests {
                 frequency_mhz: Some(3480.0),
                 cpu_temp_c: Some(64.0),
                 cpu_power_w: Some(24.6),
-                gpu: Some(28.0 + 18.0 * (t * 0.3).sin().abs()),
-                gpu_temp_c: Some(52.0),
-                gpu_power_w: Some(18.2),
-                video_memory: Some(2.4 * 1024.0 * 1024.0 * 1024.0),
+                gpu: Some(4.0 + 2.0 * (t * 0.3).sin().abs()),
+                gpu_temp_c: Some(43.0),
+                gpu_power_w: Some(12.6),
+                video_memory: Some(2.3 * 1024.0 * 1024.0 * 1024.0),
                 video_memory_total: Some(8.0 * 1024.0 * 1024.0 * 1024.0),
-                shared_video: Some(0.8 * 1024.0 * 1024.0 * 1024.0),
+                shared_video: Some(208.0 * 1024.0 * 1024.0),
                 disk_read_bps: Some(18.4 * 1024.0 * 1024.0 * ((t * 0.4).sin().abs() + 0.1)),
                 disk_write_bps: Some(6.2 * 1024.0 * 1024.0 * ((t * 0.3).cos().abs() + 0.05)),
                 net_down_bps: 4.8 * 1024.0 * 1024.0 * ((t * 0.45).sin().abs() + 0.1),
@@ -2184,7 +2598,22 @@ mod navigation_tests {
         }]);
         let now_ms = crate::monitor::history::now_unix_ms();
         let len = history.len();
-        for (i, snap) in history.into_iter().enumerate() {
+        for (i, mut snap) in history.into_iter().enumerate() {
+            let integrated = 8.0 + 12.0 * (i as f64 * 0.4).sin().abs();
+            snap.gpus = vec![
+                GpuAdapterSnap {
+                    luid: "discrete".into(), name: "NVIDIA GeForce RTX 5060 Laptop GPU".into(),
+                    vendor_id: 0x10de, load: snap.gpu, temp_c: snap.gpu_temp_c, power_w: snap.gpu_power_w,
+                    video_memory: snap.video_memory, video_memory_total: snap.video_memory_total,
+                    shared_video: snap.shared_video, engines: snap.engines.clone(),
+                },
+                GpuAdapterSnap {
+                    luid: "integrated".into(), name: "Intel(R) Graphics".into(),
+                    vendor_id: 0x8086, load: Some(integrated), temp_c: None, power_w: None,
+                    video_memory: None, video_memory_total: None, shared_video: Some(476.0 * 1024.0 * 1024.0),
+                    engines: BTreeMap::from([("3D".into(), integrated), ("Copy".into(), 1.3)]),
+                },
+            ];
             monitor.push_test_snapshot(snap, now_ms - ((len - 1 - i) as i64) * 2000);
         }
         monitor.ranked_apps = vec![
@@ -2296,7 +2725,7 @@ mod navigation_tests {
                 cpu_w: Some(18.0),
                 gpu_w: Some(11.4),
                 battery_w: None,
-                charging: true,
+                charging: false,
                 on_ac: true,
             });
         }
@@ -2307,6 +2736,8 @@ mod navigation_tests {
         ai.services.push(Service {
             provider: "Codex".into(),
             name: "Codex".into(),
+            usage_provider: "codex".into(),
+            user: Some("demo@example.com".into()),
             plan: Some("Plus".into()),
             until: crate::ai::model::now_unix() + 86400 * 18,
             reset_count: Some(1),
@@ -2321,6 +2752,7 @@ mod navigation_tests {
         ai.services.push(Service {
             provider: "Antigravity".into(),
             name: "Antigravity".into(),
+            usage_provider: "agy-cli".into(),
             limits: vec![Quota {
                 label: Some("Gemini Pro".into()),
                 used_percent: Some(54.0),
@@ -2358,21 +2790,74 @@ mod navigation_tests {
                 .collect(),
             models: vec![
                 UsagePoint {
-                    provider: Some("openai".into()),
+                    provider: Some("codex".into()),
                     model: Some("gpt-5.3-codex".into()),
                     input: Some(320_000),
                     output: Some(6_200),
                     ..Default::default()
                 },
                 UsagePoint {
-                    provider: Some("anthropic".into()),
-                    model: Some("claude-sonnet-4".into()),
+                    provider: Some("agy-cli".into()),
+                    model: Some("gemini-pro".into()),
                     input: Some(100_000),
                     output: Some(2_300),
                     ..Default::default()
                 },
             ],
             ..Default::default()
+        });
+        for i in 0..2 {
+            ai.active_subscription = Some(crate::ai::Subscription::Account(ai.services[i].selection_id()));
+            let mut report = ai.today.clone().unwrap();
+            let model = report.models.remove(i);
+            report.input = model.input;
+            report.output = model.output;
+            report.calls = Some([12, 5][i]);
+            report.cost = Some([0.76, 0.26][i]);
+            report.cache_read = Some([135_000, 50_000][i]);
+            report.cache_write = Some([9_800, 2_600][i]);
+            report.decode_out = Some([810, 210][i]);
+            report.decode_ms = Some([9_000.0, 3_000.0][i]);
+            for (h, pt) in report.series.iter_mut().enumerate() {
+                let input = [8_000, 14_000, 0, 30_000, 0, 22_000, 0, 26_000][h];
+                let output = [200, 300, 0, 800, 0, 400, 0, 600][h];
+                pt.input = if i == 0 { pt.input.map(|n| n - input) } else { Some(input) };
+                pt.output = if i == 0 { pt.output.map(|n| n - output) } else { Some(output) };
+            }
+            report.models = vec![model];
+            ai.set_preview_report("ai:@overview", report);
+        }
+        ai.active_subscription = None;
+        // A long plan and a quiet day used to consume two headers before the quota.
+        let mut quiet = AiModule::new();
+        let mut business = ai.services[0].clone();
+        business.plan = Some("self_serve_business_prolite".into());
+        business.until = local_now.timestamp() + 14 * 86400;
+        business.reset_count = None;
+        business.limits[0].used_percent = Some(46.0);
+        business.limits[0].resets_at = local_now.timestamp() + 6 * 86400 + 10 * 3600 + 60;
+        let quota = |name: &str, used: f64, days: i64| Quota {
+            label: Some(name.into()),
+            used_percent: Some(used),
+            resets_at: local_now.timestamp() + days * 86400 + 9 * 3600,
+            ..Default::default()
+        };
+        quiet.services = vec![
+            business,
+            Service {
+                name: "Cursor".into(), plan: Some("Pro+".into()), user: Some("demo@example.com".into()),
+                limits: vec![quota("Cursor Models", 12.0, 17), quota("Other Models", 28.6, 17),
+                    quota("Grok Bot", 92.5, 9), quota("Total", 36.9, 17)],
+                ..Default::default()
+            },
+            Service {
+                name: "OpenRouter".into(), balance: Some("$9.84".into()),
+                limits: vec![quota("Free models", 9.4, 0)], ..Default::default()
+            },
+        ];
+        quiet.set_preview_report("ai:@overview", GatewayUsage {
+            requested_day: Some(local_now.date_naive()), period: Some("today".into()),
+            calls: Some(0), input: Some(0), output: Some(0), ..Default::default()
         });
         ai.week = Some(GatewayUsage {
             period: Some("7d".into()),
@@ -2399,6 +2884,21 @@ mod navigation_tests {
             }],
             ..Default::default()
         });
+        quiet.set_preview_report("ai:OPENROUTER:0:1", GatewayUsage {
+            requested_day: Some(local_now.date_naive()), calls: Some(0), ..Default::default()
+        });
+        let mut multi = ai.week.clone().unwrap();
+        multi.requested_day = Some(local_now.date_naive());
+        multi.period = Some("today".into());
+        multi.bucket = Some("hour".into());
+        multi.models = [("gpt-5.3-codex", 1_138_500), ("claude-opus-4-6", 960_000),
+            ("gemini-3.1-pro-preview", 740_000)].map(|(name, amount)| UsagePoint {
+                model: Some(name.into()), input: Some(amount), output: Some(0), ..Default::default()
+            }).to_vec();
+        for (i, point) in multi.series.iter_mut().enumerate() {
+            point.time = Some((local_now - chrono::Duration::hours(6 - i as i64)).to_rfc3339());
+        }
+        quiet.set_preview_report("ai:CURSOR:0:2", multi);
 
         let mut gfx = Graphics::new().unwrap();
         if let Ok(size) = std::env::var("STATBAR_PREVIEW_FONT") {
@@ -2415,6 +2915,8 @@ mod navigation_tests {
             ("cpu", "system:CPU"),
             ("mem", "system:MEM"),
             ("gpu", "system:GPU"),
+            ("gpu_menu", "system:GPU"),
+            ("gpu_integrated", "system:GPU"),
             ("disk", "system:DISK"),
             ("net", "system:NET"),
             ("weather", "weather"),
@@ -2422,15 +2924,41 @@ mod navigation_tests {
             ("devices", "power:@all"),
             ("peripheral", "power:vxe-3554-f58a"),
             ("ai", "ai:@overview"),
+            ("ai_providers", "ai:@overview"),
+            ("ai_periods", "ai:@overview"),
+            ("ai_metrics", "ai:@overview"),
+            ("ai_alternate", "ai:@overview"),
+            ("ai_total", "ai:@overview"),
+            ("ai_empty", "ai:CODEX:10080:1"),
+            ("ai_empty_periods", "ai:CODEX:10080:1"),
+            ("ai_multi", "ai:CURSOR:0:2"),
+            ("ai_balance", "ai:OPENROUTER:0:1"),
         ];
         for (mode, mode_name) in [(1, "light"), (2, "dark")] {
             prefs.theme_mode = mode;
-            let pal = palette_with_scheme(mode, 0);
+            let pal = palette_with_scheme(mode, prefs.color_scheme);
             let light = is_light(mode);
             for (tag, key) in pages {
+                if key == "system:GPU" {
+                    let id = if tag == "gpu_integrated" { "integrated" } else { "discrete" };
+                    assert!(monitor.select_gpu_by_luid(id));
+                }
+                let open = match tag {
+                    "gpu_menu" => Some(MenuKind::Gpu),
+                    "ai_providers" => Some(MenuKind::AiProvider),
+                    "ai_periods" | "ai_empty_periods" => Some(MenuKind::AiPeriod),
+                    "ai_metrics" => Some(MenuKind::AiMetric),
+                    _ => None,
+                };
+                ai.active_subscription = match tag {
+                    "ai_alternate" => Some(crate::ai::Subscription::Account(ai.services[1].selection_id())),
+                    "ai_total" => Some(crate::ai::Subscription::All),
+                    _ => None,
+                };
+                let ai = if tag.starts_with("ai_empty") || matches!(tag, "ai_multi" | "ai_balance") { &quiet } else { &ai };
                 let (footer, page) = footer_layout(key, &power, &prefs, 0);
                 let cw = shell_w - CARD_PAD * 2.0;
-                let body_h = body_layout(key, &monitor, &weather, &power, &ai, &prefs, page);
+                let body_h = body_layout(key, &monitor, &weather, &power, ai, &prefs, page);
                 let shell_h = layout::HEADER + body_h.height + footer;
                 let pad = SHADOW_PAD;
                 let phys_w = ((shell_w + 2.0 * pad) * scale).ceil() as i32;
@@ -2452,18 +2980,35 @@ mod navigation_tests {
                 let old = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
                 let mut hits = Vec::new();
                 let mut charts = Vec::new();
-                let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
-                let header_icon = popup_icon(key);
+                let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut charts };
                 let bottom = pad + shell_h;
                 let viewport = D2D_RECT_F { left: pad, top: pad + layout::HEADER, right: pad + shell_w, bottom: bottom - footer };
+                let extras = header_extras(key, &monitor, &weather, &power, ai, &prefs);
                 gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
                     unsafe { g.dc_target.Clear(Some(&hex_color(if light { "#E0E4EC" } else { "#111318" }))); }
-                    draw_popup_shell(g, &prefs, key, header_icon, &pal, light, pad, pad, shell_w, shell_h, tag == "cpu", false, &mut hits);
+                    draw_popup_shell(g, &prefs, key, open, extras, &pal, light, pad, pad, shell_w, shell_h, tag == "cpu", &mut hits);
                     unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
-                    draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, light,
-                        pad + CARD_PAD, viewport.top, cw, &body_h, 0.0, &mut hits, &mut input, page);
+                    draw_popup_contents(g, key, &monitor, &weather, &power, ai, &prefs, &pal, light,
+                        pad + CARD_PAD, viewport.top, cw, &body_h, 0.0, open, &mut hits, &mut input, page);
                     unsafe { g.dc_target.PopAxisAlignedClip(); }
-                    draw_popup_footer(g, key, &weather, &power, &ai, &prefs, &pal, pad + CARD_PAD, viewport.bottom, cw, bottom, page, &mut hits);
+                    draw_popup_footer(g, key, &weather, &power, ai, &prefs, &pal, pad + CARD_PAD, viewport.bottom, cw, bottom, page, &mut hits);
+                    if let Some(kind) = open {
+                        let trigger = hits.iter().find(|h| h.action == PopupAction::ToggleMenu(kind)).unwrap().rect;
+                        let shell = D2D_RECT_F { left: pad, top: pad, right: pad + shell_w, bottom };
+                        let items = kind.options(&monitor, ai, key);
+                        let mut options = Vec::new();
+                        let menu = DetailPopup::new("preview").draw_selector(
+                            g, &prefs, &items, &pal, light, shell, trigger, &mut options,
+                        );
+                        assert_eq!(options.len(), match kind { MenuKind::Gpu => 2, MenuKind::AiProvider => 3, _ => 4 });
+                        assert!(menu.top > trigger.bottom || menu.bottom < trigger.top);
+                        if tag == "ai_empty_periods" {
+                            assert!(menu.top >= pad + layout::HEADER_BAR);
+                            assert!(options.iter().all(|o| o.rect.bottom > o.rect.top));
+                        }
+                        assert_eq!(layout::intersects(menu, shell), Some(menu));
+                        assert!(options.iter().all(|o| layout::intersects(o.rect, menu) == Some(o.rect)));
+                    }
                 }).unwrap();
                 assert!(hits.iter().all(|h| h.rect.bottom <= bottom && h.rect.right <= pad + shell_w
                     && h.rect.left >= pad && h.rect.top >= pad && h.rect.top < h.rect.bottom), "{mode_name} {tag}");
@@ -2472,45 +3017,65 @@ mod navigation_tests {
                         "{mode_name} {tag}: overlapping control {:?}", hit.action);
                 }
                 let has = |f: fn(&PopupAction) -> bool| hits.iter().any(|h| f(&h.action));
+                if matches!(key, "system:CPU" | "system:MEM" | "system:GPU" | "system:DISK") {
+                    let trigger = hits.iter().find(|h| h.action == PopupAction::ToggleMenu(MenuKind::History)).unwrap();
+                    assert_eq!(trigger.rect.top, viewport.top + RING_TREND_TOP, "{tag}");
+                    assert_eq!(charts[0].rect.top, trigger.rect.bottom + 4.0, "{tag}");
+                    assert_eq!(charts[0].rect.bottom, viewport.top + 198.0, "{tag}");
+                }
                 if matches!(tag, "cpu" | "mem" | "disk") {
                     assert!(has(|a| matches!(a, PopupAction::Process(..))), "{tag}");
                 }
                 if key.starts_with("power:") {
                     assert!(!has(|a| matches!(a, PopupAction::Process(..))));
-                    if tag == "peripheral" { assert!(charts.is_empty()); }
-                    let tabs: Vec<_> = hits.iter().filter_map(|h| match &h.action {
+                    assert_eq!(charts.len(), 1);
+                    assert!(has(|a| matches!(a, PopupAction::OpenUrl("ms-settings:powersleep"))));
+                    assert!(has(|a| matches!(a, PopupAction::OpenUrl("ms-settings:bluetooth"))));
+                    assert!(has(|a| matches!(a, PopupAction::OpenSettings(key) if key == DEVICES_KEY)));
+                    let targets: Vec<_> = hits.iter().filter_map(|h| match &h.action {
                         PopupAction::SelectDevice(key) => Some(key.as_str()),
                         _ => None,
                     }).collect();
-                    assert_eq!(tabs, ["power:@all", "power:pc", "power:node75hp-19f5-2620", "power:vxe-3554-f58a"]);
+                    assert_eq!(targets, ["power:node75hp-19f5-2620", "power:vxe-3554-f58a"]);
+                    assert_eq!(has(|a| matches!(a, PopupAction::RemoveBattery(_))), tag == "peripheral");
+                    assert!(hits.iter().filter(|h| matches!(h.action, PopupAction::SelectDevice(_)))
+                        .all(|h| h.rect.bottom <= charts[0].rect.top));
                 }
                 if tag == "net" || (tag == "cpu" && monitor.processor_name() != "CPU") {
                     assert!(has(|a| matches!(a, PopupAction::Copy(_))), "{tag}");
                 }
                 if tag == "ai" {
                     assert!(!has(|a| matches!(a, PopupAction::Copy(_))));
-                    assert!(has(|a| matches!(a, PopupAction::SelectAiProvider(p) if p == "Codex")));
-                    assert!(has(|a| matches!(a, PopupAction::SelectAiProvider(p) if p == "Antigravity")));
-                    assert!(has(|a| matches!(a, PopupAction::SelectAiPeriod(crate::ai::magpie::MagpiePeriod::Month))));
-                    assert!(has(|a| matches!(a, PopupAction::SelectAiMetric(crate::ai::AiActivityMetric::Speed))));
+                    for kind in [MenuKind::AiProvider, MenuKind::AiMetric, MenuKind::AiPeriod] {
+                        let trigger = hits.iter().find(|h| h.action == PopupAction::ToggleMenu(kind)).unwrap();
+                        assert_eq!(trigger.rect.bottom < viewport.top, kind.in_title_bar());
+                    }
+                    assert!(has(|a| matches!(a, PopupAction::RefreshCurrent)));
+                }
+                if key.starts_with("ai:") {
+                    let mut periods = hits.iter().filter(|h| h.action == PopupAction::ToggleMenu(MenuKind::AiPeriod));
+                    let period = periods.next().unwrap().rect;
+                    assert!(periods.next().is_none(), "{tag} has duplicate period selectors");
+                    if matches!(tag, "ai_empty" | "ai_empty_periods" | "ai_balance" | "ai_alternate") {
+                        assert_eq!(period.top, viewport.top + RING_TREND_TOP, "{tag}");
+                    }
+                    assert_eq!(has(|a| matches!(a, PopupAction::SelectAiPeriod(crate::ai::magpie::MagpiePeriod::Week))),
+                        matches!(tag, "ai_empty" | "ai_empty_periods" | "ai_balance"));
                 }
                 if tag == "disk" {
-                    assert!(has(|a| matches!(a, PopupAction::SelectDisk(None))));
-                    assert!(has(|a| matches!(a, PopupAction::SelectDisk(Some(id)) if id == "demo-0")));
+                    assert!(!has(|a| matches!(a, PopupAction::SelectDisk(_))));
                     assert!(has(|a| matches!(a, PopupAction::OpenVolume(v) if v == "C:")));
                 }
                 if tag == "weather" { assert!(has(|a| matches!(a, PopupAction::OpenCitySearch))); }
                 if tag == "net" {
-                    let query = hits.iter()
-                        .find(|h| matches!(h.action, PopupAction::RefreshNetwork(true)))
-                        .unwrap();
-                    let mut previous = query.rect;
+                    assert!(has(|a| matches!(a, PopupAction::RefreshCurrent)));
+                    let mut previous_bottom = 0.0f32;
                     for address in ["203.0.113.10", "198.51.100.42", "2001:db8:abc1:23de:45fa:678b:cdef:1234"] {
                         let row = hits.iter()
                             .find(|h| matches!(&h.action, PopupAction::Copy(ip) if ip == address))
                             .unwrap();
-                        assert!(previous.bottom <= row.rect.top, "{mode_name} {address}");
-                        previous = row.rect;
+                        assert!(previous_bottom <= row.rect.top, "{mode_name} {address}");
+                        previous_bottom = row.rect.bottom;
                     }
                 }
                 let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize) };
@@ -2557,20 +3122,21 @@ mod navigation_tests {
                     for (state, scroll) in [("scrolled", (max_scroll * 0.45).min(64.0)), ("bottom", max_scroll)] {
                         let mut hits = Vec::new();
                         let mut charts = Vec::new();
-                        let mut input = ChartInput { pointer: None, focused: None, charts: &mut charts };
+                        let mut input = ChartInput { motion: None, pointer: None, focused: None, charts: &mut charts };
+                        let extras = header_extras(key, &monitor, &weather, &power, ai, &prefs);
                         gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
                             unsafe { g.dc_target.Clear(Some(&hex_color(if light { "#E0E4EC" } else { "#111318" }))); }
-                            draw_popup_shell(g, &prefs, key, header_icon, &pal, light, pad, pad, shell_w, clip_shell_h, false, false, &mut hits);
+                            draw_popup_shell(g, &prefs, key, None, extras, &pal, light, pad, pad, shell_w, clip_shell_h, false, &mut hits);
                             unsafe { g.dc_target.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED); }
-                            draw_popup_contents(g, key, &monitor, &weather, &power, &ai, &prefs, &pal, light,
-                                pad + CARD_PAD, viewport.top - scroll, cw, &body_h, 0.0, &mut hits, &mut input, page);
+                            draw_popup_contents(g, key, &monitor, &weather, &power, ai, &prefs, &pal, light,
+                                pad + CARD_PAD, viewport.top - scroll, cw, &body_h, 0.0, None, &mut hits, &mut input, page);
                             draw_scroll_fades(g, &pal, viewport, scroll, max_scroll, footer > 0.0);
                             unsafe { g.dc_target.PopAxisAlignedClip(); }
-                            draw_popup_footer(g, key, &weather, &power, &ai, &prefs, &pal, pad + CARD_PAD, viewport.bottom, cw, bottom, page, &mut hits);
+                            draw_popup_footer(g, key, &weather, &power, ai, &prefs, &pal, pad + CARD_PAD, viewport.bottom, cw, bottom, page, &mut hits);
                             draw_scroll_indicator(g, &pal, viewport, scroll, max_scroll);
                         }).unwrap();
                         let slice = unsafe { std::slice::from_raw_parts(bits as *const u8, (phys_w * phys_h * 4) as usize) };
-                        if state == "bottom" {
+                        if state == "bottom" && footer > 0.0 {
                             // The left gutter must flow uninterrupted into the fixed footer.
                             let pixel = |y: f32| {
                                 let x = ((viewport.left + 5.0) * scale) as usize;
@@ -2617,36 +3183,87 @@ impl Drop for DetailPopup {
     }
 }
 
-fn popup_icon(key: &str) -> Icon {
-    if key.starts_with("power:") { Icon::Devices } else { item_icon(key, "") }
-}
-
-fn gpu_switcher_height(snap: &Snapshot) -> f32 {
-    if snap.gpus.len() > 1 { snap.gpus.len().div_ceil(3) as f32 * tabs::ROW_H } else { 0.0 }
-}
-
-const PROCESS_ROW_H: f32 = button::HEIGHT + 4.0;
+const PROCESS_ROW_H: f32 = button::HEIGHT + 2.0;
 
 fn process_card_height(monitor: &MonitorModule, count: usize) -> f32 {
     if !monitor.ranked_apps.is_empty() {
-        40.0 + monitor.ranked_apps.len().min(count) as f32 * PROCESS_ROW_H
+        28.0 + monitor.ranked_apps.len().min(count) as f32 * PROCESS_ROW_H
     } else if monitor.apps_loading {
-        72.0
+        60.0
     } else {
         0.0
     }
 }
 
-const CPU_TREND_CARD_HEIGHT: f32 = 172.0;
-const CPU_HARDWARE_HEIGHT: f32 = button::HEIGHT + 78.0;
-const GPU_TREND_CARD_HEIGHT: f32 = 144.0 + button::HEIGHT + 4.0;
+const TREND_HEADER_H: f32 = 34.0;
+const RING_OVERVIEW_H: f32 = 108.0;
+const RING_OVERVIEW_GAP: f32 = 6.0;
+const RING_TREND_TOP: f32 = RING_OVERVIEW_H + RING_OVERVIEW_GAP;
+const TREND_PLOT_OFFSET: f32 = chrome::SECTION_HEADER_H + 4.0;
+const TREND_PLOT_H: f32 = 56.0;
+const TREND_HEIGHT: f32 = TREND_PLOT_OFFSET + TREND_PLOT_H + 20.0;
+const CPU_TREND_CARD_HEIGHT: f32 = RING_TREND_TOP + TREND_HEIGHT + 22.0;
+const CPU_HARDWARE_HEIGHT: f32 = 76.0;
+const MEM_COMPOSITION_HEIGHT: f32 = 100.0;
+const MEM_COMMIT_HEIGHT: f32 = 66.0;
+const GPU_TREND_CARD_HEIGHT: f32 = RING_TREND_TOP + TREND_HEIGHT;
+const GPU_VRAM_HEIGHT: f32 = 54.0;
+const GPU_VRAM_BAR_HEIGHT: f32 = 20.0;
+const GPU_HARDWARE_HEIGHT: f32 = 56.0;
+
+#[derive(Default)]
+struct HeaderExtras {
+    refresh: Option<bool>,
+    link: Option<&'static str>,
+    selector: Option<(MenuKind, String)>,
+    settings_target: Option<String>,
+}
+
+fn header_extras(
+    key: &str,
+    monitor: &MonitorModule,
+    weather: &WeatherModule,
+    power: &PowerModule,
+    ai: &AiModule,
+    prefs: &Prefs,
+) -> HeaderExtras {
+    match key {
+        "system:GPU" => HeaderExtras {
+            selector: selector::active_label(monitor).map(|name| (MenuKind::Gpu, name)),
+            ..Default::default()
+        },
+        "system:NET" => HeaderExtras {
+            refresh: network::can_refresh(prefs).then_some(monitor.network.public_pending()),
+            link: Some("ms-settings:network-status"),
+            ..Default::default()
+        },
+        "weather" => HeaderExtras {
+            refresh: Some(weather.loading),
+            ..Default::default()
+        },
+        k if k.starts_with("power:") => HeaderExtras {
+            refresh: Some(power.is_loading()),
+            link: devices::system_link(power, k),
+            settings_target: Some(DEVICES_KEY.into()),
+            ..Default::default()
+        },
+        k if k.starts_with("ai:") => HeaderExtras {
+            refresh: Some(ai.is_loading()),
+            selector: ai_detail::provider_label(ai, key).map(|name| (MenuKind::AiProvider, name)),
+            settings_target: Some(ai_detail::settings_target(ai, key)),
+            ..Default::default()
+        },
+        _ => HeaderExtras::default(),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_popup_shell(
     gfx: &Graphics,
     prefs: &Prefs,
     key: &str,
-    icon: Icon,
+    menu: Option<MenuKind>,
+    extras: HeaderExtras,
     pal: &Palette,
     light: bool,
     ox: f32,
@@ -2654,14 +3271,15 @@ fn draw_popup_shell(
     w: f32,
     h: f32,
     pinned: bool,
-    history_menu_open: bool,
     hits: &mut Vec<PopupHit>,
-) -> Option<D2D_RECT_F> {
+) {
     let family = prefs.typeface.as_deref();
+    let hc = crate::theme::system_high_contrast();
 
     let shell = D2D_RECT_F { left: ox, top: oy, right: ox + w, bottom: oy + h };
-    if crate::theme::system_high_contrast() {
-        gfx.contrast_panel(shell, pal.shell_border, pal.canvas);
+    let surf = chrome::surface(pal);
+    if hc {
+        gfx.contrast_panel(shell, pal.shell_border, surf);
     } else {
         for step in 1..=10 {
             let spread = step as f32;
@@ -2669,144 +3287,188 @@ fn draw_popup_shell(
             let shadow = D2D_RECT_F { left: ox - spread, top: oy - spread + 2.0,
                 right: ox + w + spread, bottom: oy + h + spread + 2.0 };
             if let Ok(b) = gfx.brush(hex_with_alpha("#000000", alpha * if light { 1.0 } else { 1.4 })) {
-                unsafe { gfx.dc_target.FillRoundedRectangle(&round_rect(shadow, 8.0 + spread), &b); }
+                unsafe { gfx.dc_target.FillRoundedRectangle(&round_rect(shadow, 9.0 + spread), &b); }
             }
         }
-        if let Ok(b) = gfx.brush(hex_color(pal.canvas)) {
-            unsafe { gfx.dc_target.FillRoundedRectangle(&round_rect(shell, 8.0), &b); }
+        // Unified single surface across top bar, body sections, and footer.
+        if let Ok(b) = gfx.brush(hex_color(surf)) {
+            unsafe { gfx.dc_target.FillRoundedRectangle(&round_rect(shell, 9.0), &b); }
         }
         if let Ok(bd) = gfx.brush(hex_color(pal.shell_border)) {
-            unsafe { gfx.dc_target.DrawRoundedRectangle(&round_rect(shell, 8.0), &bd, 1.0, None); }
+            unsafe { gfx.dc_target.DrawRoundedRectangle(&round_rect(shell, 9.0), &bd, 1.0, None); }
         }
     }
 
-    let badge_rect = D2D_RECT_F {
-        left: ox + CARD_PAD, top: oy + 9.0, right: ox + CARD_PAD + 28.0, bottom: oy + 37.0,
+    let refresh_right = extras.selector.is_some() && extras.refresh.is_some();
+    let compact = refresh_right && w < 296.0;
+    let icon_rect = |index: f32| {
+        let (edge, step, size) = if compact { (8.0, 24.0, 24.0) } else { (12.0, 30.0, 26.0) };
+        let right = ox + w - edge - index * step;
+        D2D_RECT_F { left: right - size, top: oy + 9.0, right, bottom: oy + 35.0 }
     };
-    let mut title_left = badge_rect.right + 4.0;
-    let mut title_right = ox + w - 108.0;
-    let title = match key {
-        "system:CPU" => "处理器".into(),
-        "system:MEM" => "内存".into(),
-        "system:GPU" => "GPU".into(),
-        "system:DISK" => "磁盘".into(),
-        "system:NET" => "网络".into(),
-        "weather" => {
-            let rect = D2D_RECT_F { left: badge_rect.left, top: oy + 8.0, right: title_right, bottom: oy + 38.0 };
-            let inner = popup_action_row(gfx, pal, rect, Icon::ChevronRight, PopupAction::OpenCitySearch, hits);
-            let label_w = measure_ui_text(gfx, family, "切换", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
-            let title = format!("天气 · {}", prefs.city);
-            let title_w = |s: &str| measure_ui_text(gfx, family, s, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
-            title_right = inner.right - label_w - 8.0;
-            if title_w(&title) <= title_right - title_left {
-                draw_label(gfx, family, "切换", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    D2D_RECT_F { left: title_right + 4.0, ..inner }, hex_color(pal.accent));
-                title
-            } else {
-                title_right = inner.right;
-                if title_w(&prefs.city) > title_right - title_left { title_left = inner.left; }
-                prefs.city.clone()
-            }
+    let gear_rect = icon_rect(2.0);
+    let pin_rect = icon_rect(1.0);
+    let close_rect = icon_rect(0.0);
+
+    // Actions at the leading edge of the title bar.
+    let mut left_x = ox + CARD_PAD;
+    if let Some(loading) = extras.refresh {
+        let r = if refresh_right { icon_rect(3.0) } else { D2D_RECT_F {
+            left: left_x,
+            top: oy + 9.0,
+            right: left_x + 26.0,
+            bottom: oy + 35.0,
+        }};
+        let fg = if loading { pal.dim } else if hc { pal.ink } else { pal.muted };
+        draw_vector_icon(gfx, Icon::Reset, 14.0, r, hex_color(fg));
+        if !loading {
+            hits.push(PopupHit { rect: r, action: PopupAction::RefreshCurrent });
         }
-        k if k.starts_with("power:") => "设备电量".into(),
-        k if k.starts_with("ai:") => "AI 用量".into(),
-        _ => "详情".into(),
-    };
-    let mut trigger_rect = None;
-    if key.starts_with("system:") && title_right - badge_rect.left >= 28.0 {
-        let period = history_period_spec(prefs.period_seconds(key)).pill_label;
-        let left = title_left + 8.0
-            + measure_ui_text(gfx, family, &title, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
-        let text_w = measure_ui_text(gfx, family, period, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0);
-        let compact = title_right - left < text_w + 30.0;
-        let width = if compact { 28.0 } else { text_w + 30.0 };
-        if left + width > title_right {
-            title_left = badge_rect.left;
-        }
-        let left = left.min(title_right - width);
-        let pill = D2D_RECT_F { left, top: oy + 8.0, right: left + width, bottom: oy + 38.0 };
-        let arrow = if history_menu_open { Icon::ChevronUp } else { Icon::ChevronDown };
-        let style = ButtonStyle::choice(history_menu_open);
-        if compact {
-            button::icon(gfx, pal, pill, arrow, style);
-        } else {
-            let fg_hex = button::face(gfx, pal, pill, style);
-            draw_label(
-                gfx,
-                family,
-                period,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: pill.left + 8.0, right: pill.right - 18.0, ..pill },
-                hex_color(fg_hex),
-            );
-            draw_vector_icon(
-                gfx,
-                arrow,
-                9.5,
-                D2D_RECT_F { left: pill.right - 17.0, right: pill.right - 5.0, ..pill },
-                hex_color(fg_hex),
-            );
-        }
-        title_right = left - 4.0;
-        hits.push(PopupHit { rect: pill, action: PopupAction::ToggleHistoryMenu });
-        trigger_rect = Some(pill);
+        if !refresh_right { left_x = r.right + 4.0; }
     }
-    if badge_rect.right < title_left {
-        draw_vector_icon(gfx, icon, 17.0, badge_rect, hex_color(pal.accent));
+    if let Some(url) = extras.link {
+        let r = D2D_RECT_F {
+            left: left_x,
+            top: oy + 9.0,
+            right: left_x + 26.0,
+            bottom: oy + 35.0,
+        };
+        draw_vector_icon(gfx, Icon::ArrowUpRight, 13.5, r, hex_color(if hc { pal.ink } else { pal.muted }));
+        hits.push(PopupHit { rect: r, action: PopupAction::OpenUrl(url) });
+        left_x = r.right + 4.0;
+    }
+    let left_end = if key == "weather" {
+        let loc_rect = D2D_RECT_F {
+            left: left_x,
+            top: oy + 9.0,
+            right: left_x + 26.0,
+            bottom: oy + 35.0,
+        };
+        if hc {
+            button::icon(gfx, pal, loc_rect, Icon::Location, ButtonStyle::Normal);
+        } else {
+            draw_vector_icon(gfx, Icon::Location, 14.0, loc_rect, hex_color(pal.muted));
+        }
+        hits.push(PopupHit { rect: loc_rect, action: PopupAction::OpenCitySearch });
+        loc_rect.right
+    } else if (extras.refresh.is_some() && !refresh_right) || extras.link.is_some() {
+        left_x - 4.0
+    } else {
+        ox + CARD_PAD
+    };
+
+    // Centered top bar title with safe clamping against both side slots.
+    let title_size = 14.5;
+    let safe_left = left_end + 8.0;
+    let safe_right = if refresh_right { icon_rect(3.0).left } else { gear_rect.left } - 8.0;
+    let measure_title = |text| measure_ui_text(gfx, family, text, title_size, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 4.0;
+    let mut title = match key {
+        "system:CPU" => "CPU",
+        "system:MEM" => "RAM",
+        "system:GPU" => "GPU",
+        "system:DISK" => "Disk",
+        "system:NET" => "Network",
+        "weather" if !prefs.city.trim().is_empty() => &prefs.city,
+        "weather" => "Weather",
+        k if k.starts_with("power:") => "Power",
+        k if k.starts_with("ai:") => "AI",
+        _ => "Details",
+    };
+    let mut title_w = measure_title(title);
+    if key == "system:NET" && title_w > safe_right - safe_left {
+        title = "网络";
+        title_w = measure_title(title);
+    }
+    let title_rect = super::section::centered(
+        D2D_RECT_F { top: oy + 7.0, bottom: oy + 37.0, ..shell }, title_w, safe_left, safe_right,
+    );
+    if let Some((kind, name)) = extras.selector {
+        // Fit the selector into the remaining space without moving the centered title.
+        let bounds = D2D_RECT_F { left: ox + 8.0, right: title_rect.left - 8.0, ..title_rect };
+        selector::draw_trigger(gfx, family, pal, &name, bounds, kind, menu == Some(kind), hits);
     }
     draw_label(
         gfx,
         family,
-        &title,
-        18.0,
+        title,
+        title_size,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F {
-            left: title_left,
-            top: oy + 8.0,
-            right: title_right,
-            bottom: oy + 38.0,
-        },
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        title_rect,
         hex_color(pal.ink),
     );
 
-    let gear_rect = D2D_RECT_F {
-        left: ox + w - 104.0,
-        top: oy + 9.0,
-        right: ox + w - 76.0,
-        bottom: oy + 37.0,
-    };
-    let pin_rect = D2D_RECT_F {
-        left: ox + w - 72.0,
-        top: oy + 9.0,
-        right: ox + w - 44.0,
-        bottom: oy + 37.0,
-    };
-    let close_rect = D2D_RECT_F {
-        left: ox + w - 40.0,
-        top: oy + 9.0,
-        right: ox + w - 12.0,
-        bottom: oy + 37.0,
-    };
-
-    let settings_target = match key {
-        "power:@all" => DEVICES_KEY,
-        "ai:@overview" => SOURCES_KEY,
-        _ => key,
-    }.to_owned();
+    let settings_target = extras.settings_target.unwrap_or_else(|| key.to_owned());
     let pin_icon = if pinned { Icon::PinFilled } else { Icon::Pin };
     for (rect, icon, action, active) in [
         (gear_rect, Icon::General, PopupAction::OpenSettings(settings_target), false),
         (pin_rect, pin_icon, PopupAction::TogglePin, pinned),
         (close_rect, Icon::Close, PopupAction::Close, false),
     ] {
-        let fg = button::segment(gfx, pal, rect, active);
+        let fg = if active {
+            button::segment(gfx, pal, rect, true)
+        } else if hc {
+            pal.ink
+        } else {
+            pal.muted
+        };
         draw_vector_icon(gfx, icon, 14.0, rect, hex_color(fg));
         hits.push(PopupHit { rect, action });
     }
-    trigger_rect
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_period_pill(
+    gfx: &Graphics,
+    family: Option<&str>,
+    pal: &Palette,
+    prefs: &Prefs,
+    key: &str,
+    right: f32,
+    top: f32,
+    max_w: f32,
+    open: bool,
+    hits: &mut Vec<PopupHit>,
+) -> D2D_RECT_F {
+    let period = history_period_spec(prefs.period_seconds(key)).pill_label;
+    let text_w = measure_ui_text(gfx, family, period, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0);
+    let compact = max_w < text_w + 18.0;
+    let width = if compact { 22.0 } else { (text_w + 18.0).min(max_w) };
+    let pill = D2D_RECT_F { left: right - width, top, right, bottom: top + 24.0 };
+    let arrow = if open { Icon::ChevronUp } else { Icon::ChevronDown };
+    let hc = crate::theme::system_high_contrast();
+    let fg_hex = if hc {
+        button::face(gfx, pal, pill, ButtonStyle::choice(open))
+    } else if open {
+        super::meter::fill_shape(gfx, &pill, 6.0, hex_color(pal.selected));
+        pal.accent
+    } else {
+        pal.muted
+    };
+    if compact {
+        draw_vector_icon(gfx, arrow, 9.5, pill, hex_color(fg_hex));
+    } else {
+        let weight = if open { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        draw_label(
+            gfx,
+            family,
+            period,
+            11.0,
+            weight,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            D2D_RECT_F { left: pill.left + 2.0, right: pill.right - 13.0, ..pill },
+            hex_color(fg_hex),
+        );
+        draw_vector_icon(
+            gfx,
+            arrow,
+            8.5,
+            D2D_RECT_F { left: pill.right - 12.0, right: pill.right - 2.0, ..pill },
+            hex_color(fg_hex),
+        );
+    }
+    hits.push(PopupHit { rect: pill, action: PopupAction::ToggleMenu(MenuKind::History) });
+    pill
 }
 
 fn format_recorded_span(span_ms: Option<i64>) -> String {
@@ -2832,7 +3494,7 @@ fn format_recorded_span(span_ms: Option<i64>) -> String {
     }
 }
 
-fn dropdown_period_hint(period: HistoryPeriod, recorded_span_ms: Option<i64>) -> String {
+fn dropdown_period_hint(key: &str, period: HistoryPeriod, recorded_span_ms: Option<i64>) -> String {
     if period.secs > 60 {
         if let Some(ms) = recorded_span_ms {
             if ms * 10 < (period.secs as i64) * 8000 {
@@ -2846,62 +3508,15 @@ fn dropdown_period_hint(period: HistoryPeriod, recorded_span_ms: Option<i64>) ->
             }
         }
     }
-    period.resolution_hint.to_string()
+    if matches!(key, "system:NET" | "system:DISK") && period.secs > 300 {
+        "区间峰值".into()
+    } else {
+        period.resolution_hint.to_string()
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_history_dropdown(
-    gfx: &Graphics,
-    prefs: &Prefs,
-    key: &str,
-    recorded_span_ms: Option<i64>,
-    pal: &Palette,
-    light: bool,
-    shell: D2D_RECT_F,
-    trigger: D2D_RECT_F,
-    hovered_idx: Option<usize>,
-    pressed_idx: Option<usize>,
-    focused_idx: Option<usize>,
-    menu_hits: &mut Vec<PopupHit>,
-) -> D2D_RECT_F {
-    let family = prefs.typeface.as_deref();
-    let hc = crate::theme::system_high_contrast();
-    let current_secs = prefs.period_seconds(key);
-    let footer_text = format!(
-        "每 {} 秒采集 · {}",
-        prefs.interval.max(1),
-        format_recorded_span(recorded_span_ms)
-    );
-    let row_hints: Vec<String> = HISTORY_PERIODS
-        .iter()
-        .map(|&p| dropdown_period_hint(p, recorded_span_ms))
-        .collect();
-
-    let max_row_w = HISTORY_PERIODS
-        .iter()
-        .zip(&row_hints)
-        .map(|(p, hint)| {
-            let lw = measure_ui_text(gfx, family, p.pill_label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0);
-            let rw = measure_ui_text(gfx, family, hint, 11.0, DWRITE_FONT_WEIGHT_NORMAL, 24.0);
-            26.0 + lw + 18.0 + rw + 20.0
-        })
-        .fold(0.0f32, f32::max);
-    let footer_w = measure_ui_text(gfx, family, &footer_text, 11.0, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 24.0;
-    let max_avail_w = (shell.right - shell.left - 16.0).max(0.0);
-    let menu_w = max_row_w.max(footer_w).max(204.0).min(max_avail_w);
-    let menu_h = HISTORY_MENU_TOTAL_H.min((shell.bottom - trigger.bottom - 10.0).max(0.0));
-    let left = trigger
-        .left
-        .clamp(shell.left + 8.0, (shell.right - menu_w - 8.0).max(shell.left + 8.0));
-    let top = (trigger.bottom + 4.0).min((shell.bottom - menu_h - 6.0).max(shell.top + 4.0));
-    let menu_rect = D2D_RECT_F {
-        left,
-        top,
-        right: left + menu_w,
-        bottom: top + menu_h,
-    };
-
-    if hc {
+fn draw_menu_surface(gfx: &Graphics, pal: &Palette, light: bool, menu_rect: D2D_RECT_F) {
+    if crate::theme::system_high_contrast() {
         gfx.contrast_panel(menu_rect, pal.ink, pal.canvas);
     } else {
         for step in 1..=6 {
@@ -2932,6 +3547,66 @@ fn draw_history_dropdown(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_history_dropdown(
+    gfx: &Graphics,
+    prefs: &Prefs,
+    key: &str,
+    recorded_span_ms: Option<i64>,
+    pal: &Palette,
+    light: bool,
+    shell: D2D_RECT_F,
+    trigger: D2D_RECT_F,
+    hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    focused_idx: Option<usize>,
+    menu_hits: &mut Vec<PopupHit>,
+) -> D2D_RECT_F {
+    let family = prefs.typeface.as_deref();
+    let current_secs = prefs.period_seconds(key);
+    let footer_text = format!(
+        "每 {} 秒采集 · {}",
+        prefs.interval.max(1),
+        format_recorded_span(recorded_span_ms)
+    );
+    let row_hints: Vec<String> = HISTORY_PERIODS
+        .iter()
+        .map(|&p| dropdown_period_hint(key, p, recorded_span_ms))
+        .collect();
+
+    let max_row_w = HISTORY_PERIODS
+        .iter()
+        .zip(&row_hints)
+        .map(|(p, hint)| {
+            let lw = measure_ui_text(gfx, family, p.pill_label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0);
+            let rw = measure_ui_text(gfx, family, hint, 11.0, DWRITE_FONT_WEIGHT_NORMAL, 24.0);
+            26.0 + lw + 18.0 + rw + 20.0
+        })
+        .fold(0.0f32, f32::max);
+    let footer_w = measure_ui_text(gfx, family, &footer_text, 11.0, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 24.0;
+    let max_avail_w = (shell.right - shell.left - 16.0).max(0.0);
+    let menu_w = max_row_w.max(footer_w).max(204.0).min(max_avail_w);
+    let below = (shell.bottom - trigger.bottom - 10.0).max(0.0);
+    let above = (trigger.top - shell.top - 10.0).max(0.0);
+    let open_above = below < HISTORY_MENU_TOTAL_H && above > below;
+    let menu_h = HISTORY_MENU_TOTAL_H.min(if open_above { above } else { below });
+    let left = (trigger.right - menu_w)
+        .clamp(shell.left + 8.0, (shell.right - menu_w - 8.0).max(shell.left + 8.0));
+    let top = if open_above {
+        (trigger.top - 4.0 - menu_h).max(shell.top + 6.0)
+    } else {
+        (trigger.bottom + 4.0).min((shell.bottom - menu_h - 6.0).max(shell.top + 4.0))
+    };
+    let menu_rect = D2D_RECT_F {
+        left,
+        top,
+        right: left + menu_w,
+        bottom: top + menu_h,
+    };
+
+    draw_menu_surface(gfx, pal, light, menu_rect);
 
     let inner_l = menu_rect.left + HISTORY_MENU_PAD;
     let inner_r = menu_rect.right - HISTORY_MENU_PAD;
@@ -2976,7 +3651,7 @@ fn draw_history_dropdown(
 
         let fg = button::segment(gfx, pal, row, selected);
         if hovered {
-            let state = if pressed { Feedback::Pressed } else { Feedback::Hover };
+            let state = Feedback::pointer(pressed, selected);
             button::draw_feedback(gfx, pal, row, state, None);
         }
         if focused {
@@ -3074,143 +3749,52 @@ fn draw_popup_contents(
     gfx: &Graphics, key: &str, monitor: &MonitorModule, weather: &WeatherModule,
     power: &PowerModule, ai: &AiModule, prefs: &Prefs, pal: &Palette, light: bool,
     x: f32, y: f32, cw: f32, layout: &BodyLayout, anim_secs: f32,
-    hits: &mut Vec<PopupHit>, charts: &mut ChartInput<'_>, page: usize,
+    menu: Option<MenuKind>, hits: &mut Vec<PopupHit>, charts: &mut ChartInput<'_>, page: usize,
 ) {
     let family = prefs.typeface.as_deref();
     if key == "weather" {
-        draw_weather_detail(gfx, family, pal, light, weather, prefs, x, y, cw, layout, anim_secs);
-    } else if key == "power:@all" {
-        devices::draw_devices(gfx, family, pal, power, prefs, x, y, cw, hits, page);
+        draw_weather_detail(gfx, family, pal, light, weather, prefs, x, y, cw, layout, anim_secs, hits);
     } else if key.starts_with("ai:") {
-        ai_detail::draw_ai_detail(gfx, family, pal, ai, prefs, key, x, y, cw, hits, charts);
-    } else if let Some(id) = key.strip_prefix("power:") {
-        draw_power_detail(gfx, family, pal, power, prefs, id, layout, x, y, cw, hits, charts);
+        ai_detail::draw_ai_detail(gfx, family, pal, ai, prefs, key, x, y, cw, menu, hits, charts);
+    } else if key.starts_with("power:") {
+        draw_power_detail(gfx, family, pal, power, prefs, key, layout, x, y, cw, hits, charts, page);
     } else {
-        draw_monitor_detail(gfx, family, pal, monitor, prefs, key, x, y, cw, layout, hits, charts);
+        draw_monitor_detail(gfx, family, pal, monitor, prefs, key, x, y, cw, layout, menu == Some(MenuKind::History), hits, charts);
     }
     if let Some(y) = layout.top("processes", y) {
-        draw_process_table_card(gfx, family, pal, monitor, key, prefs.process_count(key), x, y, cw, hits);
+        draw_process_table_card(gfx, family, pal, prefs, monitor, key, prefs.process_count(key), x, y, cw, hits);
     }
 }
 
 fn footer_layout(key: &str, power: &PowerModule, prefs: &Prefs, page: usize) -> (f32, usize) {
-    if key == "power:@all" {
-        devices::footer_layout(power, prefs, page)
-    } else if key == "weather"
-        || key == "system:NET"
-        || key.starts_with("power:")
-        || key.starts_with("ai:")
-    {
-        (layout::FOOTER, 0)
+    if key.starts_with("power:") {
+        devices::footer_layout(power, prefs, page, devices::expanded_id(key))
     } else {
         (0.0, 0)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_popup_footer(gfx: &Graphics, key: &str, weather: &WeatherModule, power: &PowerModule,
-    ai: &AiModule, prefs: &Prefs, pal: &Palette, x: f32, top: f32, cw: f32, bottom: f32,
+fn draw_popup_footer(gfx: &Graphics, key: &str, _weather: &WeatherModule, power: &PowerModule,
+    _ai: &AiModule, prefs: &Prefs, pal: &Palette, x: f32, top: f32, cw: f32, bottom: f32,
     page: usize, hits: &mut Vec<PopupHit>,
 ) {
-    if bottom - top < 30.0 { return; }
+    if !key.starts_with("power:") || bottom - top < 30.0 { return; }
     let family = prefs.typeface.as_deref();
-    if key == "power:@all" && bottom - top >= layout::PAGING_FOOTER - 1.0 {
-        devices::draw_footer(gfx, family, pal, power, prefs, x, top + 3.0, cw, hits, page);
+    if !crate::theme::system_high_contrast() {
+        let rule = D2D_RECT_F {
+            left: x + 2.0,
+            right: x + cw - 2.0,
+            top: top + 2.0,
+            bottom: top + 3.0,
+        };
+        super::meter::fill_shape(gfx, &rule, 0.0, hex_with_alpha(pal.line, 0.65));
     }
-    let refresh_w = (measure_ui_text(gfx, family, "刷新中…", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 16.0).clamp(72.0, 92.0);
-    let (items, loading): (Vec<(&str, PopupAction)>, _) = match key {
-        "weather" => (vec![("Open-Meteo", PopupAction::OpenUrl("https://open-meteo.com/"))], weather.loading),
-        k if k.starts_with("power:") => {
-            let link_w = measure_ui_text(gfx, family, "蓝牙设置", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + 26.0;
-            let compact = (cw - refresh_w) * 0.5 - 8.0 < link_w;
-            (devices::footer_actions(power, k.trim_start_matches("power:"), compact), power.is_loading())
-        }
-        k if k.starts_with("ai:") => (vec![("AI 服务", PopupAction::OpenSettings(SOURCES_KEY.into()))], ai.is_loading()),
-        "system:NET" => (vec![("网络设置", PopupAction::OpenUrl("ms-settings:network-status"))], false),
-        _ => return,
-    };
-    let y = bottom - 39.0;
-    let per_max = ((cw - refresh_w) / items.len() as f32 - 8.0).max(0.0);
-    let mut left = x;
-    for (text, action) in items {
-        let extra = if matches!(action, PopupAction::OpenUrl(_)) { 38.0 } else { 24.0 };
-        let w_btn = (measure_ui_text(gfx, family, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30.0) + extra)
-            .clamp(78.0, 132.0)
-            .min(per_max);
-        let btn_rect = D2D_RECT_F { left, top: y, right: left + w_btn, bottom: y + 30.0 };
-        popup_button(gfx, family, pal, text, btn_rect, action, false, hits);
-        left += w_btn + 8.0;
-    }
-    if key == "system:NET" && !network::can_refresh(prefs) {
-        return;
-    }
-    let rect = D2D_RECT_F { left: x + cw - refresh_w, top: y, right: x + cw, bottom: y + button::HEIGHT };
-    if key == "weather" {
-        if let Some(data) = &weather.data {
-            let status_rect = D2D_RECT_F {
-                left,
-                top: y,
-                right: rect.left - 8.0,
-                bottom: y + 30.0,
-            };
-            if status_rect.right - status_rect.left >= 40.0 {
-                let status = data.updated_hhmm();
-                draw_label_tabular(
-                    gfx,
-                    family,
-                    &status,
-                    11.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    status_rect,
-                    hex_color(pal.muted),
-                );
-            }
-        }
-    }
-    if loading {
-        button::text(gfx, family, pal, rect, "刷新中…", ButtonStyle::Disabled);
-    } else {
-        popup_button(gfx, family, pal, "刷新", rect, PopupAction::RefreshCurrent, true, hits);
-    }
+    devices::draw_footer(gfx, family, pal, power, prefs, x, bottom - 38.0, cw, hits, page);
 }
 
 fn round_rect(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
-}
-
-fn draw_vertical_fade(g: &Graphics, rect: D2D_RECT_F, color_hex: &str, top_to_bottom: bool) {
-    if rect.right <= rect.left || rect.bottom <= rect.top {
-        return;
-    }
-    let stops = if top_to_bottom {
-        [
-            D2D1_GRADIENT_STOP { position: 0.0, color: hex_with_alpha(color_hex, 1.0) },
-            D2D1_GRADIENT_STOP { position: 0.42, color: hex_with_alpha(color_hex, 0.78) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: hex_with_alpha(color_hex, 0.0) },
-        ]
-    } else {
-        [
-            D2D1_GRADIENT_STOP { position: 0.0, color: hex_with_alpha(color_hex, 0.0) },
-            D2D1_GRADIENT_STOP { position: 0.58, color: hex_with_alpha(color_hex, 0.78) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: hex_with_alpha(color_hex, 1.0) },
-        ]
-    };
-    let Ok(collection) = (unsafe {
-        g.dc_target
-            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-    }) else {
-        return;
-    };
-    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-        startPoint: D2D_POINT_2F { x: rect.left, y: rect.top },
-        endPoint: D2D_POINT_2F { x: rect.left, y: rect.bottom },
-    };
-    if let Ok(brush) = unsafe { g.dc_target.CreateLinearGradientBrush(&props, None, &collection) } {
-        unsafe {
-            g.dc_target.FillRectangle(&rect, &brush);
-        }
-    }
 }
 
 fn draw_scroll_fades(
@@ -3221,6 +3805,8 @@ fn draw_scroll_fades(
     max_scroll: f32,
     has_footer: bool,
 ) {
+    use super::section::{fade, Edge};
+
     if max_scroll <= 0.5 || crate::theme::system_high_contrast() {
         return;
     }
@@ -3229,16 +3815,17 @@ fn draw_scroll_fades(
     let right = viewport.right - 1.0;
     if right <= left || view_h <= 0.0 { return; }
 
-    // Fade only the edge with hidden content. The fixed footer needs no separator.
+    // Fade only the edge with hidden content onto the unified popup surface.
+    let surf = chrome::surface(pal);
     if scroll > 1.0 {
         let top = viewport.top;
         let bottom = top + 26.0f32.min(view_h * 0.25);
-        draw_vertical_fade(g, D2D_RECT_F { left, top, right, bottom }, pal.canvas, true);
+        fade(g, D2D_RECT_F { left, top, right, bottom }, surf, Edge::Top);
     }
     if max_scroll - scroll > 1.0 {
         let bottom = if has_footer { viewport.bottom } else { (viewport.bottom - 4.0).max(viewport.top) };
         let top = (bottom - 30.0f32.min(view_h * 0.28)).max(viewport.top);
-        draw_vertical_fade(g, D2D_RECT_F { left, top, right, bottom }, pal.canvas, false);
+        fade(g, D2D_RECT_F { left, top, right, bottom }, surf, Edge::Bottom);
     }
 }
 
@@ -3288,38 +3875,47 @@ fn draw_weather_detail(
     cw: f32,
     layout: &BodyLayout,
     anim_secs: f32,
+    hits: &mut Vec<PopupHit>,
 ) {
+    let left = x + 2.0;
+    let right = x + cw - 2.0;
+    let inner_w = (right - left).max(1.0);
     if let Some(ref f) = weather.data {
         let c = &f.current;
         let hour_idx = f.current_hour_index();
         let uv = hour_idx.and_then(|i| f.hourly.uv_index.get(i).copied().flatten());
         let dew = hour_idx.and_then(|i| f.hourly.dew_point_2m.get(i).copied().flatten());
 
-        let hero_h = 140.0;
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + hero_h,
-            },
-        );
+        // Hero Overview: Big Temperature + Weather Icon + 4-Column KPI Strip
         draw_label_tabular(
             gfx,
             family,
             &format!("{:.1}°", c.temperature_2m),
-            36.0,
+            34.0,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             D2D_RECT_F {
-                left: x + CARD_PAD,
-                top: y + 8.0,
-                right: x + cw - 82.0,
-                bottom: y + 58.0,
+                left,
+                top: y + 2.0,
+                right: right - 70.0,
+                bottom: y + 46.0,
             },
             hex_color(pal.ink),
+        );
+        draw_label(
+            gfx,
+            family,
+            &format!("{} · 体感 {:.1}°", describe_code(c.weather_code), c.apparent_temperature),
+            12.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            D2D_RECT_F {
+                left,
+                top: y + 46.0,
+                right: right - 70.0,
+                bottom: y + 66.0,
+            },
+            hex_color(pal.muted),
         );
         let anim = if prefs.weather_icon_mode == 2 && gfx.animations_enabled {
             Some(anim_secs)
@@ -3330,99 +3926,113 @@ fn draw_weather_detail(
             gfx,
             c.weather_code,
             c.is_day,
-            x + cw - 70.0,
-            y + 10.0,
-            56.0,
+            right - 58.0,
+            y + 6.0,
+            54.0,
             light,
             prefs.color_scheme,
             anim,
         );
-        draw_card_header(
-            gfx,
-            family,
-            pal,
-            describe_code(c.weather_code),
-            &format!("体感 {:.1}°", c.apparent_temperature),
-            x + CARD_PAD,
-            y + 64.0,
-            cw - CARD_PAD * 2.0,
+        if let Ok(line) = gfx.brush(hex_with_alpha(pal.line, 0.85)) {
+            unsafe {
+                gfx.dc_target.DrawLine(
+                    D2D_POINT_2F { x: left, y: y + 74.0 },
+                    D2D_POINT_2F { x: right, y: y + 74.0 },
+                    &line,
+                    1.0,
+                    None,
+                );
+            }
+        }
+        let uv_val = uv.map_or_else(
+            || format!("{:.0}°", f.daily.temperature_2m_max.first().copied().unwrap_or(0.0)),
+            |v| format!("{v:.1}"),
         );
-        let uv_text = uv
-            .map(|v| format!("紫外线指数 {:.1}", v))
-            .unwrap_or_else(|| {
-                format!(
-                    "最高 {:.0}°",
-                    f.daily.temperature_2m_max.first().copied().unwrap_or(0.0)
-                )
-            });
-        draw_pair_row(
-            gfx,
-            family,
-            &format!("风速 {:.1} m/s", c.wind_speed_10m),
-            &uv_text,
-            x + CARD_PAD,
-            y + 88.0,
-            cw - CARD_PAD * 2.0,
-            hex_color(pal.muted),
-            hex_color(pal.muted),
-            false,
+        let uv_cap = if uv.is_some() { "紫外线" } else { "最高温" };
+        let dew_val = dew.map_or_else(
+            || format!("{:.0}°", f.daily.temperature_2m_min.first().copied().unwrap_or(0.0)),
+            |v| format!("{v:.1}°"),
         );
-        let dew_text = dew.map(|v| format!("露点 {:.1}°", v)).unwrap_or_else(|| {
-            format!(
-                "最低 {:.0}°",
-                f.daily.temperature_2m_min.first().copied().unwrap_or(0.0)
-            )
-        });
-        draw_pair_row(
-            gfx,
-            family,
-            &dew_text,
-            &format!("湿度 {}%", c.relative_humidity_2m),
-            x + CARD_PAD,
-            y + 112.0,
-            cw - CARD_PAD * 2.0,
-            hex_color(pal.muted),
-            hex_color(pal.muted),
-            false,
-        );
+        let dew_cap = if dew.is_some() { "露点" } else { "最低温" };
+        let kpis = [
+            (format!("{}%", c.relative_humidity_2m), "湿度"),
+            (format!("{:.1} m/s", c.wind_speed_10m), "风速"),
+            (uv_val, uv_cap),
+            (dew_val, dew_cap),
+        ];
+        let col_w = inner_w / 4.0;
+        for (i, (val, cap)) in kpis.iter().enumerate() {
+            let cx = left + i as f32 * col_w;
+            draw_label_tabular(
+                gfx,
+                family,
+                val,
+                12.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                D2D_RECT_F {
+                    left: cx,
+                    top: y + 82.0,
+                    right: cx + col_w,
+                    bottom: y + 102.0,
+                },
+                hex_color(pal.ink),
+            );
+            draw_label(
+                gfx,
+                family,
+                cap,
+                10.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                D2D_RECT_F {
+                    left: cx,
+                    top: y + 102.0,
+                    right: cx + col_w,
+                    bottom: y + 120.0,
+                },
+                hex_color(pal.muted),
+            );
+        }
 
         let start = hour_idx.map(|i| i + 1).unwrap_or(0);
         let compact = cw < 288.0;
         if let Some(y) = layout.top("hourly", y) {
-            let hourly_h = 124.0;
-            draw_card(
-                gfx,
-                pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + hourly_h,
-                },
-            );
-            draw_card_header(
+            draw_section_header(
                 gfx,
                 family,
                 pal,
+                prefs,
                 "逐小时预报",
-                if compact { "降水概率 (%)" } else { "百分比为降水概率" },
-                x + CARD_PAD,
-                y + 8.0,
-                cw - CARD_PAD * 2.0,
+                HeaderSlot::Empty,
+                HeaderSlot::Empty,
+                left,
+                y,
+                inner_w,
+                hits,
             );
             let count = (f.hourly.time.len() - start).min(7);
-            let slot_w = (cw - 16.0) / count.max(1) as f32;
+            let slot_w = inner_w / count.max(1) as f32;
             let row_top = y + 26.0;
             let time_end = if compact { 13 } else { 16 };
             for k in 0..count {
                 let idx = start + k;
-                let sx = x + 8.0 + k as f32 * slot_w;
+                let sx = left + k as f32 * slot_w;
+                if k == 0 && !crate::theme::system_high_contrast() {
+                    let hi = D2D_RECT_F {
+                        left: sx + 1.0,
+                        top: row_top + 1.0,
+                        right: sx + slot_w - 1.0,
+                        bottom: row_top + 90.0,
+                    };
+                    super::meter::fill_shape(gfx, &hi, 6.0, hex_with_alpha(pal.ink, 0.045));
+                }
                 let hour = f.hourly.time[idx].get(11..time_end).unwrap_or("");
                 draw_label(
                     gfx,
                     family,
                     hour,
-                    11.5,
+                    11.0,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     D2D_RECT_F {
@@ -3445,14 +4055,14 @@ fn draw_weather_detail(
                     gfx,
                     family,
                     &prob,
-                    11.5,
+                    11.0,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     D2D_RECT_F {
                         left: sx,
                         top: row_top + 22.0,
                         right: sx + slot_w,
-                        bottom: row_top + 40.0,
+                        bottom: row_top + 38.0,
                     },
                     hex_color(pal.accent),
                 );
@@ -3461,7 +4071,7 @@ fn draw_weather_detail(
                     f.hourly.weather_code[idx],
                     f.hourly.is_day[idx],
                     sx + (slot_w - 20.0) * 0.5,
-                    row_top + 45.0,
+                    row_top + 43.0,
                     20.0,
                     light,
                     prefs.color_scheme,
@@ -3476,9 +4086,9 @@ fn draw_weather_detail(
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     D2D_RECT_F {
                         left: sx,
-                        top: row_top + 70.0,
+                        top: row_top + 68.0,
                         right: sx + slot_w,
-                        bottom: row_top + 92.0,
+                        bottom: row_top + 88.0,
                     },
                     hex_color(pal.ink),
                 );
@@ -3487,106 +4097,61 @@ fn draw_weather_detail(
 
         if let Some(y) = layout.top("daily", y) {
             let days = f.daily.time.len().min(5);
-            let daily_h = 42.0 + days as f32 * 28.0;
-            draw_card(
+            draw_section_header(
                 gfx,
+                family,
                 pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + daily_h,
-                },
-            );
-            let rain_left = x + cw * if compact { 0.50 } else { 0.52 };
-            let range_left = x + cw * 0.67;
-            let condition_left = x + if compact { 54.0 } else { 88.0 };
-            draw_label(
-                gfx,
-                family,
+                prefs,
                 "五日预报",
-                13.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: x + CARD_PAD,
-                    top: y + 10.0,
-                    right: rain_left - 4.0,
-                    bottom: y + 30.0,
-                },
-                hex_color(pal.ink),
+                HeaderSlot::Empty,
+                HeaderSlot::Empty,
+                left,
+                y,
+                inner_w,
+                hits,
             );
-            draw_label(
-                gfx,
-                family,
-                "降水",
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                D2D_RECT_F {
-                    left: rain_left,
-                    top: y + 10.0,
-                    right: range_left - 4.0,
-                    bottom: y + 30.0,
-                },
-                hex_color(pal.muted),
-            );
-            draw_label(
-                gfx,
-                family,
-                if compact { "低 / 高" } else { "最低 / 最高" },
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                D2D_RECT_F {
-                    left: range_left,
-                    top: y + 10.0,
-                    right: x + cw - CARD_PAD,
-                    bottom: y + 30.0,
-                },
-                hex_color(pal.muted),
-            );
+            let global_min = f.daily.temperature_2m_min[..days]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let global_max = f.daily.temperature_2m_max[..days]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let temp_span = (global_max - global_min).max(1.0);
+            let show_range_bar = inner_w >= 260.0 * gfx.ui_font_scale;
+
             for i in 0..days {
-                let dy = y + 36.0 + i as f32 * 28.0;
+                let dy = y + 28.0 + i as f32 * 28.0;
                 let lbl = weekday_zh(&f.daily.time[i], i);
                 draw_label(
                     gfx,
                     family,
                     &lbl,
-                    if compact { 11.0 } else { 12.5 },
-                    if i == 0 {
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD
-                    } else {
-                        DWRITE_FONT_WEIGHT_NORMAL
-                    },
+                    if compact { 11.0 } else { 12.0 },
+                    if i == 0 { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     D2D_RECT_F {
-                        left: x + CARD_PAD,
+                        left,
                         top: dy,
-                        right: if compact { condition_left - 4.0 } else { x + 64.0 },
+                        right: left + 46.0,
                         bottom: dy + 24.0,
                     },
                     hex_color(pal.ink),
                 );
                 if !compact {
-                    draw_weather_icon(gfx, f.daily.weather_code[i], 1, x + 64.0, dy + 3.0, 18.0,
-                        light, prefs.color_scheme, None);
+                    draw_weather_icon(
+                        gfx,
+                        f.daily.weather_code[i],
+                        1,
+                        left + 48.0,
+                        dy + 3.0,
+                        18.0,
+                        light,
+                        prefs.color_scheme,
+                        None,
+                    );
                 }
-                draw_label(
-                    gfx,
-                    family,
-                    describe_code(f.daily.weather_code[i]),
-                    if compact { 10.5 } else { 12.0 },
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    D2D_RECT_F {
-                        left: condition_left,
-                        top: dy,
-                        right: rain_left - 4.0,
-                        bottom: dy + 24.0,
-                    },
-                    hex_color(pal.muted),
-                );
                 let rain = f
                     .daily
                     .precipitation_probability_max
@@ -3595,52 +4160,89 @@ fn draw_weather_detail(
                     .flatten()
                     .map(|p| format!("{p}%"))
                     .unwrap_or_else(|| "—".into());
+                let rain_l = left + if compact { 50.0 } else { 70.0 };
                 draw_label_tabular(
                     gfx,
                     family,
                     &rain,
-                    if compact { 10.5 } else { 12.0 },
+                    11.5,
                     DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
                     D2D_RECT_F {
-                        left: rain_left,
+                        left: rain_l,
                         top: dy,
-                        right: range_left - 4.0,
+                        right: rain_l + 36.0,
                         bottom: dy + 24.0,
                     },
                     hex_color(pal.accent),
                 );
-                draw_label_tabular(
-                    gfx,
-                    family,
-                    &format!(
-                        "{:.0}°{}{:.0}°",
-                        f.daily.temperature_2m_min[i], if compact { "/" } else { " / " }, f.daily.temperature_2m_max[i]
-                    ),
-                    if compact { 11.0 } else { 12.5 },
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    D2D_RECT_F {
-                        left: range_left,
-                        top: dy,
-                        right: x + cw - CARD_PAD,
-                        bottom: dy + 24.0,
-                    },
-                    hex_color(pal.ink),
-                );
+
+                let lo = f.daily.temperature_2m_min[i];
+                let hi = f.daily.temperature_2m_max[i];
+                if show_range_bar {
+                    let lo_l = rain_l + 40.0;
+                    let hi_r = right;
+                    let hi_l = hi_r - 34.0;
+                    let bar_l = lo_l + 34.0;
+                    let bar_r = hi_l - 6.0;
+                    draw_label_tabular(
+                        gfx,
+                        family,
+                        &format!("{lo:.0}°"),
+                        11.5,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        D2D_RECT_F { left: lo_l, top: dy, right: bar_l - 6.0, bottom: dy + 24.0 },
+                        hex_color(pal.muted),
+                    );
+                    if bar_r - bar_l >= 24.0 {
+                        let tr = D2D_RECT_F { left: bar_l, top: dy + 9.0, right: bar_r, bottom: dy + 15.0 };
+                        super::meter::fill_shape(gfx, &tr, 3.0, hex_color(pal.track));
+                        let f0 = ((lo - global_min) / temp_span).clamp(0.0, 1.0) as f32;
+                        let f1 = ((hi - global_min) / temp_span).clamp(f0 as f64, 1.0) as f32;
+                        let bw = bar_r - bar_l;
+                        let seg = D2D_RECT_F {
+                            left: bar_l + bw * f0,
+                            top: tr.top,
+                            right: (bar_l + bw * f1).max(bar_l + bw * f0 + 4.0).min(bar_r),
+                            bottom: tr.bottom,
+                        };
+                        let col = if hi >= 26.0 {
+                            pal.warm
+                        } else if lo <= 10.0 {
+                            pal.chart_blue
+                        } else if pal.legacy_colors {
+                            pal.chart_mint
+                        } else {
+                            pal.chart_pink
+                        };
+                        super::meter::fill_shape(gfx, &seg, 3.0, hex_color(chart_mark(col, pal)));
+                    }
+                    draw_label_tabular(
+                        gfx,
+                        family,
+                        &format!("{hi:.0}°"),
+                        12.0,
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        D2D_RECT_F { left: hi_l, top: dy, right: hi_r, bottom: dy + 24.0 },
+                        hex_color(pal.ink),
+                    );
+                } else {
+                    draw_label_tabular(
+                        gfx,
+                        family,
+                        &format!("{lo:.0}°/{hi:.0}°"),
+                        11.5,
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        D2D_RECT_F { left: rain_l + 36.0, top: dy, right, bottom: dy + 24.0 },
+                        hex_color(pal.ink),
+                    );
+                }
             }
         }
     } else {
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + 60.0,
-            },
-        );
         draw_label(
             gfx,
             family,
@@ -3652,12 +4254,7 @@ fn draw_weather_detail(
             12.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + 60.0,
-            },
+            D2D_RECT_F { left, top: y, right, bottom: y + 60.0 },
             hex_color(if weather.failed { pal.danger } else { pal.muted }),
         );
     }
@@ -3671,15 +4268,50 @@ fn draw_weather_detail(
             11.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F {
-                left: x + 4.0,
-                top: y,
-                right: x + cw - 4.0,
-                bottom: y + 18.0,
-            },
+            D2D_RECT_F { left, top: y, right, bottom: y + 18.0 },
             hex_color(pal.warning),
         );
     }
+}
+
+fn component_power_rows(power: &PowerModule) -> impl Iterator<Item = (&'static str, f64)> {
+    let latest = power.watt_history.back();
+    let cpu = latest.and_then(|s| s.cpu_w);
+    let gpu = latest.and_then(|s| s.gpu_w);
+    // Battery wattage can be charging input, so it is not a measure of system consumption.
+    [
+        ("CPU 功耗", cpu),
+        ("GPU 功耗", gpu),
+        ("CPU + GPU 合计", cpu.zip(gpu).map(|(c, g)| c + g)),
+    ]
+    .into_iter()
+    .filter_map(|(label, watts)| watts.map(|w| (label, w)))
+}
+
+fn power_capacity_height(power: &PowerModule) -> f32 {
+    let Some(info) = power.data.as_ref() else { return 0.0 };
+    let detail_rows = 2 + usize::from(info.saver == 1 && info.ac_line == 0)
+        + component_power_rows(power).count();
+    let mut h = 26.0 + detail_rows as f32 * 20.0;
+
+    if !info.no_battery() {
+        let mut batt_rows = 0usize;
+        if info.health().is_some() { batt_rows += 1; }
+        if info.cycle_count.is_some() { batt_rows += 1; }
+        if info.temperature_c.is_some() { batt_rows += 1; }
+        if info.remaining_mwh.is_some() { batt_rows += 1; }
+        if info.rate_mw.is_some() { batt_rows += 1; }
+        if info.current_ma().is_some() { batt_rows += 1; }
+        if info.voltage_mv.is_some() { batt_rows += 1; }
+        let has_bar = info.full_mwh.is_some() && info.design_mwh.is_some_and(|d| d > 0);
+        if has_bar || batt_rows > 0 {
+            h += 10.0 + 26.0;
+            if has_bar { h += 48.0; }
+            h += batt_rows as f32 * 20.0;
+        }
+    }
+
+    h
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3689,25 +4321,19 @@ fn draw_power_detail(
     pal: &Palette,
     power: &PowerModule,
     prefs: &Prefs,
-    dev_id: &str,
+    key: &str,
     layout: &BodyLayout,
     x: f32,
     y: f32,
     cw: f32,
     hits: &mut Vec<PopupHit>,
     charts: &mut ChartInput<'_>,
+    page: usize,
 ) {
+    let left = x + 2.0;
+    let right = x + cw - 2.0;
+    let inner_w = (right - left).max(1.0);
     let Some(ref info) = power.data else {
-        draw_card(
-            gfx,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + 60.0,
-            },
-        );
         draw_label(
             gfx,
             family,
@@ -3715,594 +4341,311 @@ fn draw_power_detail(
             12.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + cw,
-                bottom: y + 60.0,
-            },
+            D2D_RECT_F { left, top: y, right, bottom: y + 60.0 },
             hex_color(pal.muted),
         );
         return;
     };
 
+    let expanded = devices::expanded_id(key);
     let origin = y;
-    let devices = info.ordered_devices(prefs);
-    devices::draw_tabs(gfx, pal, prefs, &devices, dev_id, x, origin, cw, hits);
-    let y = origin + devices::TABS_HEIGHT;
-    if dev_id == "pc" {
+    if let Some(y) = layout.top("battery", origin) {
         let level = info.level();
-        let low = !info.charging() && level.is_some_and(|v| v <= prefs.low_battery_threshold);
-        let ring_col = if low { pal.warning } else if info.charging() { pal.success } else { chart_mark(pal.chart_mint, pal) };
-        let big_ring = MeterStyle {
-            shape: MeterKind::Ring as i32,
-            weight: 2,
-            diameter: Some(74),
-            ..Default::default()
+        let state = info.charge_state();
+        let status = info.charge_status_text();
+        let plugged_in = info.ac_line == 1;
+        let low = state != BatteryState::Charging && level.is_some_and(|v| v <= prefs.low_battery_threshold);
+        let batt_col = if low {
+            pal.warning
+        } else if state == BatteryState::Charging || plugged_in {
+            pal.success
+        } else {
+            chart_mark(pal.chart_mint, pal)
         };
+        let compact = inner_w < 252.0 * gfx.ui_font_scale;
+        let half = inner_w * 0.5;
 
-        let inner = D2D_RECT_F { left: x, top: y, right: x + cw, bottom: y + 116.0 };
-        draw_card(gfx, pal, inner);
-        let compact = cw < 256.0 * gfx.ui_font_scale;
+        // Section 1: 50/50 Symmetrical Large Horizontal Battery Hero (exact macOS Stats replica)
+        let batt_w = if compact { 96.0 } else { 124.0 };
+        let batt_h = if compact { 44.0 } else { 54.0 };
+        let batt_cx = left + half * 0.5;
+        let batt_cy = y + 44.0;
+        let batt_rect = D2D_RECT_F {
+            left: (batt_cx - batt_w * 0.5).max(left + 2.0),
+            top: batt_cy - batt_h * 0.5,
+            right: (batt_cx + batt_w * 0.5).max(left + 2.0 + batt_w),
+            bottom: batt_cy + batt_h * 0.5,
+        };
+        let right_l = (left + half).max(batt_rect.right + 8.0);
         if info.no_battery() {
-            let supply = info.supply_text();
+            draw_hero_battery(gfx, pal, batt_rect, None, plugged_in, pal.muted);
             draw_label_tabular(
                 gfx,
                 family,
-                supply,
-                22.0,
+                info.supply_text(),
+                20.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: inner.left + CARD_PAD,
-                    top: y + 20.0,
-                    right: inner.right - CARD_PAD,
-                    bottom: y + 54.0,
-                },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                D2D_RECT_F { left: right_l, top: batt_cy - 22.0, right, bottom: batt_cy + 6.0 },
                 hex_color(pal.ink),
             );
             draw_label(
                 gfx,
                 family,
                 "未检测到内置电池",
-                12.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: inner.left + CARD_PAD,
-                    top: y + 60.0,
-                    right: inner.right - CARD_PAD,
-                    bottom: y + 84.0,
-                },
-                hex_color(pal.muted),
-            );
-        } else if info.health().is_some() {
-            let lx = inner.left + cw * 0.25 - 37.0;
-            let rx = inner.left + cw * 0.75 - 37.0;
-            draw_meter(
-                gfx,
-                &big_ring,
-                ring_col,
-                level.map(|v| v as f64),
-                lx,
-                y + 10.0,
-                74.0,
-                74.0,
-                is_light(prefs.theme_mode),
-                false,
-            );
-            draw_meter(
-                gfx,
-                &big_ring,
-                pal.chart_blue,
-                info.health(),
-                rx,
-                y + 10.0,
-                74.0,
-                74.0,
-                is_light(prefs.theme_mode),
-                false,
-            );
-            draw_label_tabular(
-                gfx,
-                family,
-                &level.map_or("—".into(), |v| format!("{v}%")),
-                16.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: lx,
-                    top: y + 23.0,
-                    right: lx + 74.0,
-                    bottom: y + 46.0,
-                },
-                hex_color(pal.ink),
-            );
-            draw_label(
-                gfx,
-                family,
-                "电量",
-                11.0,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: lx,
-                    top: y + 46.0,
-                    right: lx + 74.0,
-                    bottom: y + 62.0,
-                },
-                hex_color(pal.muted),
-            );
-            draw_label_tabular(
-                gfx,
-                family,
-                &format_percent(info.health()),
-                16.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: rx,
-                    top: y + 23.0,
-                    right: rx + 74.0,
-                    bottom: y + 46.0,
-                },
-                hex_color(pal.ink),
-            );
-            draw_label(
-                gfx,
-                family,
-                "健康度",
-                11.0,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: rx,
-                    top: y + 46.0,
-                    right: rx + 74.0,
-                    bottom: y + 62.0,
-                },
-                hex_color(pal.muted),
-            );
-            draw_label(
-                gfx,
-                family,
-                info.supply_text(),
                 11.5,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: inner.left,
-                    top: y + 90.0,
-                    right: inner.left + cw * 0.5,
-                    bottom: y + 110.0,
-                },
-                hex_color(pal.muted),
-            );
-            let cap_sub = match (info.full_mwh, info.design_mwh) {
-                (Some(f), Some(d)) => {
-                    format!("{:.1} / {:.1} Wh", f as f64 / 1000.0, d as f64 / 1000.0)
-                }
-                _ => "电池健康度".into(),
-            };
-            draw_label_tabular(
-                gfx,
-                family,
-                &cap_sub,
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: inner.left + cw * 0.5,
-                    top: y + 90.0,
-                    right: inner.right,
-                    bottom: y + 110.0,
-                },
+                D2D_RECT_F { left: right_l, top: batt_cy + 6.0, right, bottom: batt_cy + 24.0 },
                 hex_color(pal.muted),
             );
         } else {
-            draw_meter(
-                gfx,
-                &big_ring,
-                ring_col,
-                level.map(|v| v as f64),
-                inner.left + 22.0,
-                y + 21.0,
-                74.0,
-                74.0,
-                is_light(prefs.theme_mode),
-                false,
-            );
+            draw_hero_battery(gfx, pal, batt_rect, level, plugged_in, batt_col);
+            let pct_txt = level.map_or("—".into(), |v| format!("{v}%"));
             draw_label_tabular(
                 gfx,
                 family,
-                &level.map_or("—".into(), |v| format!("{v}%")),
-                16.0,
+                &pct_txt,
+                26.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F {
-                    left: inner.left + 22.0,
-                    top: y + 21.0,
-                    right: inner.left + 96.0,
-                    bottom: y + 95.0,
-                },
-                hex_color(pal.ink),
+                D2D_RECT_F { left: right_l, top: batt_cy - 25.0, right, bottom: batt_cy + 8.0 },
+                hex_color(if low { pal.warning } else { pal.ink }),
             );
-            draw_label(
+            draw_label_tabular(
                 gfx,
                 family,
-                "本机电池",
-                14.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: inner.left + 114.0,
-                    top: y + 32.0,
-                    right: inner.right - CARD_PAD,
-                    bottom: y + 56.0,
-                },
-                hex_color(pal.ink),
-            );
-            draw_label(
-                gfx,
-                family,
-                info.supply_text(),
+                &status,
                 12.0,
                 DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: inner.left + 114.0,
-                    top: y + 58.0,
-                    right: inner.right - CARD_PAD,
-                    bottom: y + 80.0,
-                },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                D2D_RECT_F { left: right_l, top: batt_cy + 8.0, right, bottom: batt_cy + 26.0 },
                 hex_color(pal.muted),
             );
         }
 
+        if let Some(top) = layout.top("devices", origin) {
+            let header = draw_section_header(
+                gfx, family, pal, prefs, "外设电量", HeaderSlot::Empty,
+                HeaderSlot::IconAction {
+                    icon: Icon::ArrowUpRight,
+                    action: Some(PopupAction::OpenUrl("ms-settings:bluetooth")),
+                },
+                left, top, inner_w, hits,
+            );
+            devices::draw_devices(gfx, family, pal, power, prefs, x, top + header, cw, hits, page, expanded);
+        }
+
+        // Battery history on laptops, power draw on desktops.
         if let Some(y) = layout.top("watts", origin) {
-            // Card 2: Current Power + Power History
-            let card2_h = 128.0;
-            draw_card(
-                gfx,
-                pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + card2_h,
-                },
-            );
-            let latest = power.watt_history.back();
-            let src_lbl = latest.map_or("功率", |s| s.source_label());
-            let cur_w_text = latest.map_or_else(|| "—".into(), |sample| format!("{:.1} W", sample.total_w));
-            let peak_w = observed_peak(power.watt_history.iter().map(|s| s.total_w));
-            let peak_label = if compact { "峰" } else { "峰值" };
-            let header_right = peak_w.map_or_else(|| format!("{peak_label} —"), |peak| format!("{peak_label} {peak:.1} W"));
-            let inner_w = cw - CARD_PAD * 2.0;
-            let lbl_w = measure_ui_text(gfx, family, src_lbl, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0)
-                .min(inner_w * 0.36);
-            let peak_w_dip = (measure_ui_text(gfx, family, &header_right, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 22.0) + 3.0)
-                .min(inner_w * 0.38);
-            let val_left = x + CARD_PAD + lbl_w + if compact { 4.0 } else { 8.0 };
-            let peak_left = (x + cw - CARD_PAD - peak_w_dip).max(val_left + 44.0);
-            draw_label(
-                gfx,
-                family,
-                src_lbl,
-                13.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: x + CARD_PAD,
-                    top: y + 8.0,
-                    right: x + CARD_PAD + lbl_w + 2.0,
-                    bottom: y + 30.0,
-                },
-                hex_color(pal.ink),
-            );
-            draw_label_tabular(
-                gfx,
-                family,
-                &cur_w_text,
-                if compact { 13.0 } else { 16.0 },
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: val_left,
-                    top: y + 6.0,
-                    right: (peak_left - 6.0).max(val_left + 12.0),
-                    bottom: y + 32.0,
-                },
-                hex_color(pal.ink),
-            );
-            draw_label_tabular(
-                gfx,
-                family,
-                &header_right,
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                D2D_RECT_F {
-                    left: peak_left,
-                    top: y + 8.0,
-                    right: x + cw - CARD_PAD,
-                    bottom: y + 30.0,
-                },
-                hex_color(pal.muted),
-            );
-
-            let chart_rect = D2D_RECT_F {
-                left: x + CARD_PAD,
-                top: y + 36.0,
-                right: x + cw - CARD_PAD,
-                bottom: y + if compact { 80.0 } else { 94.0 },
-            };
-            draw_power_trend(gfx, family, pal, chart_rect, &power.watt_history, charts);
-
-            let col_w = if compact { inner_w } else { (inner_w - 12.0) * 0.5 };
-            let (left_lbl, left_val, left_col, right_lbl, right_val, right_col) = match latest {
-                Some(s) if s.battery_w.map_or(false, |b| b < -0.2) => {
-                    let rem = if info.remaining_seconds > 0 && info.remaining_seconds != u32::MAX {
-                        format!(
-                            "{}h {}m",
-                            info.remaining_seconds / 3600,
-                            (info.remaining_seconds % 3600) / 60
-                        )
-                    } else {
-                        "—".into()
-                    };
-                    (
-                        "电池放电",
-                        format!("{:.1} W", s.battery_w.unwrap().abs()),
-                        pal.chart_blue,
-                        "预计可用",
-                        rem,
-                        pal.chart_mint,
-                    )
-                }
-                Some(s) if s.battery_w.map_or(false, |b| b > 0.2) => {
-                    let comp = match (s.cpu_w, s.gpu_w) {
-                        (Some(c), Some(g)) => format!("{:.1} W", c + g),
-                        (Some(c), None) => format!("{c:.1} W"),
-                        (None, Some(g)) => format!("{g:.1} W"),
-                        _ => "—".into(),
-                    };
-                    (
-                        "电池充电",
-                        format!("{:.1} W", s.battery_w.unwrap()),
-                        pal.chart_mint,
-                        "CPU+GPU",
-                        comp,
-                        pal.chart_blue,
-                    )
-                }
-                Some(s) => (
-                    "CPU 功耗",
-                    s.cpu_w.map_or("—".into(), |w| format!("{w:.1} W")),
-                    pal.chart_blue,
-                    "GPU 功耗",
-                    s.gpu_w.map_or("—".into(), |w| format!("{w:.1} W")),
-                    pal.chart_amber,
-                ),
-                None => ("CPU 功耗", "—".into(), pal.chart_blue, "GPU 功耗", "—".into(), pal.chart_amber),
-            };
-            draw_stat_dot(
-                gfx,
-                family,
-                left_lbl,
-                &left_val,
-                x + CARD_PAD,
-                y + if compact { 82.0 } else { 100.0 },
-                col_w,
-                hex_color(left_col),
-                pal,
-            );
-            draw_stat_dot(
-                gfx,
-                family,
-                right_lbl,
-                &right_val,
-                x + cw - CARD_PAD - col_w,
-                y + if compact { 102.0 } else { 100.0 },
-                col_w,
-                hex_color(right_col),
-                pal,
-            );
-        }
-
-        if let Some(y) = layout.top("capacity", origin) {
-            // Card 3: Energy Mode & Battery Capacity Bar
-            let cap_h = if info.no_battery() {
-                64.0
-            } else if info.health().is_some() {
-                120.0
-            } else {
-                64.0
-            };
-            draw_card(
-                gfx,
-                pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + cap_h,
-                },
-            );
-            draw_pair_row(
-                gfx,
-                family,
-                "供电状态",
-                if low {
-                    "电池供电 · 低电量"
-                } else if info.saver == 1 && info.ac_line == 0 {
-                    "电池供电 · 节电模式"
-                } else {
-                    info.supply_text()
-                },
-                x + CARD_PAD,
-                y + 10.0,
-                cw - CARD_PAD * 2.0,
-                hex_color(pal.muted),
-                hex_color(pal.ink),
-                true,
-            );
-            if !info.no_battery() {
-                let cap_right = match (info.remaining_mwh, info.full_mwh) {
-                    (Some(r), Some(f)) if f > 0 => {
-                        format!("{:.1} / {:.1} Wh", r as f64 / 1000.0, f as f64 / 1000.0)
-                    }
-                    _ => info.supply_text().into(),
-                };
-                draw_pair_row(
+            if info.no_battery() {
+                let latest = power.watt_history.back();
+                let src_lbl = latest.map_or("实时功率", |s| s.source_label());
+                let cur_w_text = latest.map_or_else(|| "—".into(), |s| format!("{:.1} W", s.total_w));
+                draw_section_header(
                     gfx,
                     family,
-                    "当前 / 满充容量",
-                    &cap_right,
-                    x + CARD_PAD,
-                    y + 34.0,
-                    cw - CARD_PAD * 2.0,
-                    hex_color(pal.muted),
-                    hex_color(pal.ink),
-                    false,
+                    pal,
+                    prefs,
+                    &format!("{src_lbl} · {cur_w_text}"),
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
                 );
-                if let (Some(rem), Some(full), Some(des)) =
-                    (info.remaining_mwh, info.full_mwh, info.design_mwh)
-                {
-                    if des > 0 {
-                        let rem_f = (rem.max(0) as f32 / des as f32).clamp(0.0, 1.0);
-                        let full_extra = ((full - rem).max(0) as f32 / des as f32).clamp(0.0, 1.0);
+                let chart_rect = D2D_RECT_F { left, top: y + 28.0, right, bottom: y + 84.0 };
+                draw_power_trend(gfx, family, pal, chart_rect, &power.watt_history, charts);
+                let col_w = (inner_w - 12.0) * 0.5;
+                let cpu_v = latest.and_then(|s| s.cpu_w).map_or("—".into(), |w| format!("{w:.1} W"));
+                let gpu_v = latest.and_then(|s| s.gpu_w).map_or("—".into(), |w| format!("{w:.1} W"));
+                draw_stat_dot(gfx, family, "CPU 功耗", &cpu_v, left, y + 90.0, col_w, hex_color(pal.chart_blue), pal);
+                draw_stat_dot(gfx, family, "GPU 功耗", &gpu_v, right - col_w, y + 90.0, col_w, hex_color(pal.chart_amber), pal);
+            } else {
+                draw_section_header(
+                    gfx,
+                    family,
+                    pal,
+                    prefs,
+                    "本机电量历史",
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
+                );
+                let chart_rect = D2D_RECT_F { left, top: y + 28.0, right, bottom: y + 92.0 };
+                draw_battery_usage_history(gfx, family, pal, chart_rect, info, &power.level_history, charts);
+            }
+        }
+
+        if let Some(mut top) = layout.top("capacity", origin) {
+            draw_section_header(
+                gfx,
+                family,
+                pal,
+                prefs,
+                "电源与功耗",
+                HeaderSlot::Empty,
+                HeaderSlot::Empty,
+                left,
+                top,
+                inner_w,
+                hits,
+            );
+            top += 26.0;
+            draw_pair_row(gfx, family, "供电来源", info.supply_text(), left, top, inner_w, hex_color(pal.muted), hex_color(pal.ink), true);
+            top += 20.0;
+            let (status_lbl, detail) = if info.runtime().is_some() {
+                ("预计续航", status.as_str())
+            } else if matches!(state, BatteryState::Charging | BatteryState::Full) {
+                ("充电状态", state.label())
+            } else {
+                ("电池状态", state.label())
+            };
+            draw_pair_row(gfx, family, status_lbl, detail, left, top, inner_w, hex_color(pal.muted), hex_color(pal.ink), true);
+            top += 20.0;
+            if info.saver == 1 && info.ac_line == 0 {
+                draw_pair_row(gfx, family, "节电模式", "已开启", left, top, inner_w, hex_color(pal.muted), hex_color(pal.warning), true);
+                top += 20.0;
+            }
+
+            for (label, watts) in component_power_rows(power) {
+                draw_pair_row(gfx, family, label, &format!("{watts:.1} W"), left, top, inner_w,
+                    hex_color(pal.muted), hex_color(pal.ink), true);
+                top += 20.0;
+            }
+
+            if !info.no_battery() {
+                let mut rows: Vec<(&'static str, String)> = Vec::new();
+                if let Some(health) = info.health() {
+                    rows.push(("健康度", format_percent(Some(health))));
+                }
+                if let Some(cycles) = info.cycle_count {
+                    rows.push(("循环次数", cycles.to_string()));
+                }
+                if let Some(temp) = info.temperature_c {
+                    rows.push(("温度", format!("{temp:.0}°C")));
+                }
+                if let Some(rem) = info.remaining_mwh {
+                    rows.push(("当前电量", format!("{:.1} Wh", rem as f64 / 1000.0)));
+                }
+                if let Some(mw) = info.rate_mw {
+                    rows.push(("电池功率", format!("{:.2} W", mw as f64 / 1000.0)));
+                }
+                if let Some(ma) = info.current_ma() {
+                    rows.push(("电流", format!("{ma} mA")));
+                }
+                if let Some(mv) = info.voltage_mv {
+                    rows.push(("电压", format!("{:.2} V", mv as f64 / 1000.0)));
+                }
+                let has_bar = info.full_mwh.is_some() && info.design_mwh.is_some_and(|d| d > 0);
+                if has_bar || !rows.is_empty() {
+                    top += 10.0;
+                    draw_section_header(
+                        gfx,
+                        family,
+                        pal,
+                        prefs,
+                        "本机电池",
+                        HeaderSlot::Empty,
+                        HeaderSlot::Empty,
+                        left,
+                        top,
+                        inner_w,
+                        hits,
+                    );
+                    top += 26.0;
+                    if let (Some(full), Some(des)) = (info.full_mwh, info.design_mwh.filter(|&d| d > 0)) {
+                        let col_h = (inner_w - 8.0) * 0.5;
+                        draw_label(
+                            gfx, family, "满充容量", 10.5, DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            D2D_RECT_F { left, top, right: left + col_h, bottom: top + 14.0 },
+                            hex_color(pal.muted),
+                        );
+                        draw_label(
+                            gfx, family, "设计容量", 10.5, DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            D2D_RECT_F { left: right - col_h, top, right, bottom: top + 14.0 },
+                            hex_color(pal.muted),
+                        );
+                        draw_label_tabular(
+                            gfx, family, &format!("{:.1} Wh", full as f64 / 1000.0), 12.5,
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+                            D2D_RECT_F { left, top: top + 14.0, right: left + col_h, bottom: top + 32.0 },
+                            hex_color(pal.ink),
+                        );
+                        draw_label_tabular(
+                            gfx, family, &format!("{:.1} Wh", des as f64 / 1000.0), 12.5,
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            D2D_RECT_F { left: right - col_h, top: top + 14.0, right, bottom: top + 32.0 },
+                            hex_color(pal.ink),
+                        );
+                        let health_frac = (full.max(0) as f32 / des as f32).clamp(0.0, 1.0);
                         draw_segmented_bar(
                             gfx,
-                            D2D_RECT_F {
-                                left: x + CARD_PAD,
-                                top: y + 60.0,
-                                right: x + cw - CARD_PAD,
-                                bottom: y + 68.0,
-                            },
+                            D2D_RECT_F { left, top: top + 35.0, right, bottom: top + 41.0 },
                             hex_color(pal.track),
-                            &[
-                                (rem_f, hex_color(pal.chart_mint)),
-                                (full_extra, hex_color(pal.chart_blue)),
-                            ],
+                            &[(health_frac, hex_color(pal.success))],
                         );
+                        top += 48.0;
+                    }
+                    for (k, v) in &rows {
                         draw_pair_row(
-                            gfx,
-                            family,
-                            &format!("设计容量 {:.1} Wh", des as f64 / 1000.0),
-                            &format!("损耗 {:.1}%", (100.0 - info.health().unwrap_or(100.0)).max(0.0)),
-                            x + CARD_PAD,
-                            y + 73.0,
-                            cw - CARD_PAD * 2.0,
-                            hex_color(pal.muted),
-                            hex_color(pal.muted),
-                            false,
+                            gfx, family, k, v, left, top, inner_w,
+                            hex_color(pal.muted), hex_color(pal.ink), true,
                         );
-                        let third = (cw - CARD_PAD * 2.0 - 12.0) / 3.0;
-                        for (idx, (lbl, fill, border)) in [
-                            (if compact { "当前" } else { "当前电量" }, hex_color(pal.chart_mint), None),
-                            (if compact { "可充" } else { "可充余量" }, hex_color(pal.chart_blue), None),
-                            (if compact { "损耗" } else { "容量损耗" }, hex_color(pal.track), Some(hex_color(pal.muted))),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let lx = x + CARD_PAD + idx as f32 * (third + 6.0);
-                            draw_stat_swatch(gfx, family, lbl, "", lx, y + 95.0, third, fill, border, pal);
-                        }
+                        top += 20.0;
                     }
                 }
-            } else {
-                draw_pair_row(
-                    gfx,
-                    family,
-                    "内置电池",
-                    "未检测到内置电池",
-                    x + CARD_PAD,
-                    y + 34.0,
-                    cw - CARD_PAD * 2.0,
-                    hex_color(pal.muted),
-                    hex_color(pal.muted),
-                    false,
-                );
             }
         }
-
-        // Card 4: Peripheral Battery Quick Preview
-        if let Some(y) = layout.top("devices", origin) {
-            let ph = 38.0 + devices.len().min(2) as f32 * 34.0;
-            draw_card(
-                gfx,
-                pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + ph,
-                },
-            );
-            let count = format!("共 {} 台", devices.len());
-            draw_card_header(gfx, family, pal, "外设电量", &count, x + CARD_PAD, y + 8.0, cw - CARD_PAD * 2.0);
-            for (i, d) in devices.iter().take(2).enumerate() {
-                let ry = y + 34.0 + i as f32 * 34.0;
-                let rect = D2D_RECT_F { left: x + 6.0, top: ry - 2.0, right: x + cw - 6.0, bottom: ry + 28.0 };
-                let inner = popup_action_row(gfx, pal, rect, Icon::ChevronRight,
-                    PopupAction::OpenSection(format!("power:{}", d.id)), hits);
-                draw_compact_device_bar(gfx, prefs, pal, inner.left, ry, inner.right - inner.left, d);
-            }
-        }
-        return;
-    }
-
-    if let Some(dev) = devices.into_iter().find(|d| d.id == dev_id) {
-        devices::draw_detail(gfx, pal, power, prefs, dev, x, y, cw, layout.top("info", origin));
+    } else {
+        devices::draw_devices(gfx, family, pal, power, prefs, x, y, cw, hits, page, expanded);
     }
 }
 
-fn draw_compact_device_bar(
+/// macOS Stats-style green vertical battery level bar chart (0–100%).
+#[allow(clippy::too_many_arguments)]
+fn draw_battery_usage_history(
     gfx: &Graphics,
-    prefs: &Prefs,
+    family: Option<&str>,
     pal: &Palette,
-    x: f32,
-    y: f32,
-    w: f32,
-    dev: &crate::power::Peripheral,
+    rect: D2D_RECT_F,
+    info: &crate::power::PowerInfo,
+    history: &std::collections::VecDeque<(chrono::DateTime<chrono::Local>, u8, BatteryState)>,
+    charts: &mut ChartInput<'_>,
 ) {
-    let (ink, col, _) = devices::level_colors(pal, prefs, dev.level, dev.charging, dev.cached);
-    let right_txt = match (dev.level, dev.charging) {
-        (Some(v), _) if dev.cached => format!("上次记录 · {v}%"),
-        (Some(v), true) => format!("{} · 充电 {v}%", dev.link_badge()),
-        (Some(v), false) => format!("{} · {v}%", dev.link_badge()),
-        _ => dev.state_text(),
-    };
-    draw_pair_row(
+    let mut bars = sample_bars(crate::power::LEVEL_HISTORY_LEN, history.iter().map(|(time, pct, _)| {
+        (time.timestamp_millis(), Some(f64::from(*pct)), None)
+    }));
+    if history.is_empty() {
+        bars.last_mut().unwrap().first = info.level().map(f64::from);
+    }
+    draw_bar_history(
         gfx,
-        prefs.typeface.as_deref(),
-        devices::display_name(dev, prefs),
-        &right_txt,
-        x,
-        y,
-        w,
-        hex_color(pal.ink),
-        hex_color(ink),
-        true,
-    );
-    let Some(level) = dev.level else { return };
-    draw_segmented_bar(
-        gfx,
-        D2D_RECT_F {
-            left: x,
-            top: y + 20.0,
-            right: x + w,
-            bottom: y + 25.0,
+        family,
+        pal,
+        rect,
+        &bars,
+        100.0,
+        hex_color(pal.success),
+        hex_color(pal.chart_mint),
+        |bar| {
+            let pct = format_percent_precise(bar.first);
+            let Some((time, _, state)) = history.get(bar.range.start) else {
+                return format!("当前 · {pct}");
+            };
+            format!("{} · {pct} · {}", time.format("%H:%M"), state.label())
         },
-        hex_color(pal.track),
-        &[(
-            (level as f32 / 100.0).clamp(0.0, 1.0),
-            hex_color(col),
-        )],
+        charts,
+        false,
     );
 }
+
 
 #[allow(clippy::too_many_arguments)]
 fn draw_monitor_detail(
@@ -4316,6 +4659,7 @@ fn draw_monitor_detail(
     y: f32,
     cw: f32,
     layout: &BodyLayout,
+    history_menu_open: bool,
     hits: &mut Vec<PopupHit>,
     charts: &mut ChartInput<'_>,
 ) {
@@ -4348,6 +4692,14 @@ fn draw_monitor_detail(
         return;
     };
 
+    if key == "system:DISK" {
+        for id in ["trend", "disks", "volumes"] {
+            if let Some(top) = layout.top(id, y) {
+                disks::draw(gfx, family, pal, monitor, prefs, id, x, top, cw, history_menu_open, hits, charts);
+            }
+        }
+        return;
+    }
     let style = prefs.style_for(key);
     let data_color = |automatic: &'static str| {
         if crate::theme::system_high_contrast() {
@@ -4358,141 +4710,191 @@ fn draw_monitor_detail(
     };
     let period = prefs.period_seconds(key);
     let query = monitor.series_for_window(period, prefs.interval.max(1) as u64);
-    let timed = build_timed_slots(&query.points, query.now_ms, query.effective_window_secs, query.gap_ms);
-    let axis_start_text = format_axis_start(&query);
-    let axis_start = Some(axis_start_text.as_str());
+    let axis_start_text = history_period_spec(query.window_secs).axis_start;
     let fixed_scale = prefs.fixed_scale.iter().any(|k| k == key);
-    let time_of = |pt: &HistoryPoint| format_sample_time(query.now_ms, pt.ts, query.effective_window_secs);
+    let percent_ceiling = |peak: Option<f64>| {
+        if fixed_scale { 100.0 } else { ((peak.unwrap_or(0.0) / 10.0).ceil() * 10.0).clamp(10.0, 100.0) }
+    };
+
+    let left = x + 2.0;
+    let right = x + cw - 2.0;
+    let inner_w = (right - left).max(1.0);
 
     match key {
         "system:CPU" => {
             let peak = observed_peak(query.points.iter().filter_map(|p| p.cpu_peak()));
-            let max_y = if fixed_scale {
-                100.0
-            } else {
-                ((peak.unwrap_or(0.0) / 10.0).ceil() * 10.0).clamp(10.0, 100.0)
-            };
-
-            // Card 1: load, temperature and trend
-            draw_card(
-                gfx,
-                pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + CPU_TREND_CARD_HEIGHT,
-                },
-            );
-            let meta_left = draw_load_reading(gfx, family, pal, x + CARD_PAD, y, snap.cpu, snap.cpu_temp_c, "系统 ");
-            if let Some(f) = snap.frequency_mhz.filter(|&f| f > 0.0) {
-                let ghz = f / 1000.0;
-                let label = if x + cw - CARD_PAD - meta_left < 90.0 * gfx.ui_font_scale {
-                    format!("{ghz:.2}GHz")
-                } else {
-                    format!("频率 {ghz:.2} GHz")
-                };
-                draw_label_tabular(
-                    gfx,
-                    family,
-                    &label,
-                    11.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    D2D_RECT_F {
-                        left: meta_left,
-                        top: y + 12.0,
-                        right: x + cw - CARD_PAD,
-                        bottom: y + 32.0,
-                    },
-                    hex_color(pal.muted),
-                );
-            }
-            let mut user_vals = Vec::with_capacity(timed.slots.len());
-            let mut kern_vals = Vec::with_capacity(timed.slots.len());
-            let mut cpu_peaks = Vec::with_capacity(timed.slots.len());
-            let mut labels = Vec::with_capacity(timed.slots.len());
-            for slot in &timed.slots {
-                if let Some(p) = slot {
-                    let u = p.user_avg();
-                    let k = p.kernel_avg();
-                    let pk = p.cpu_peak();
-                    user_vals.push(u.unwrap_or(f64::NAN));
-                    kern_vals.push(k.unwrap_or(f64::NAN));
-                    cpu_peaks.push(pk.unwrap_or(f64::NAN));
-                    let avg_total = u.unwrap_or(0.0) + k.unwrap_or(0.0);
-                    let pk_note = match (query.is_aggregated, pk) {
-                        (true, Some(mx)) if mx > avg_total + 2.0 => format!(" · 峰 {}", format_percent_precise(Some(mx))),
-                        _ => String::new(),
-                    };
-                    labels.push(format!(
-                        "{} · 程序 {} · 系统 {}{pk_note}",
-                        time_of(p),
-                        format_percent_precise(u),
-                        format_percent_precise(k)
-                    ));
-                } else {
-                    user_vals.push(f64::NAN);
-                    kern_vals.push(f64::NAN);
-                    cpu_peaks.push(f64::NAN);
-                    labels.push(String::new());
-                }
-            }
             let user_color = data_color(pal.chart_blue);
             let kern_color = hex_color(pal.chart_pink);
-            draw_percent_trend(
+            let compact = inner_w < 252.0 * gfx.ui_font_scale;
+
+            // Hero Overview: Multi-segment Ring (User + System) + 3 Stacked KPIs
+            let ring_d = if compact { 84.0 } else { 104.0 };
+            let (ring_cx, kpi_left) = hero_split(left, right, ring_d);
+            let ring_cy = y + RING_OVERVIEW_H * 0.5;
+            let ring_segs = snap.cpu.map_or_else(Vec::new, |_| {
+                vec![
+                    ((snap.user / 100.0) as f32, user_color),
+                    ((snap.kernel / 100.0) as f32, kern_color),
+                ]
+            });
+            draw_hero_ring(
+                gfx,
+                family,
+                pal,
+                ring_cx,
+                ring_cy,
+                ring_d,
+                10.5,
+                &ring_segs,
+                &format_percent(snap.cpu),
+                "总占用",
+            );
+
+            let (kpi1_val, kpi1_cap, kpi1_ink) = match (snap.cpu_temp_c, snap.cpu_power_w) {
+                (Some(t), Some(w)) => {
+                    let ink = if t >= 78.0 { Some(pal.danger) } else if t >= 58.0 { Some(pal.warning) } else { None };
+                    (format!("{t:.0}°C · {w:.1} W"), "温度与封装功耗", ink)
+                }
+                (Some(t), None) => {
+                    let ink = if t >= 78.0 { Some(pal.danger) } else if t >= 58.0 { Some(pal.warning) } else { None };
+                    (format!("{t:.0}°C"), "系统温度", ink)
+                }
+                (None, Some(w)) => (format!("{w:.1} W"), "CPU 封装功耗", None),
+                (None, None) => (format_percent_precise(peak), "周期峰值", None),
+            };
+            let freq_val = snap
+                .frequency_mhz
+                .filter(|&f| f > 0.0)
+                .map_or_else(|| "—".into(), |f| format!("{:.2} GHz", f / 1000.0));
+            let uptime_val = format_uptime(WindowsStats::uptime_duration().as_secs());
+            let kpis = [
+                HeroKpi {
+                    value: kpi1_val,
+                    caption: kpi1_cap,
+                    accent: hex_color(kpi1_ink.unwrap_or(pal.secondary_marker(pal.chart_amber))),
+                    value_ink: kpi1_ink,
+                },
+                HeroKpi {
+                    value: freq_val,
+                    caption: "当前主频",
+                    accent: if pal.legacy_colors { user_color } else { hex_color(pal.muted) },
+                    value_ink: None,
+                },
+                HeroKpi {
+                    value: uptime_val,
+                    caption: "已开机时间",
+                    accent: hex_color(pal.muted),
+                    value_ink: None,
+                },
+            ];
+            draw_hero_kpi_stack(
                 gfx,
                 family,
                 pal,
                 D2D_RECT_F {
-                    left: x + CARD_PAD,
-                    top: y + 42.0,
-                    right: x + cw - CARD_PAD,
-                    bottom: y + 134.0,
+                    left: kpi_left,
+                    top: y + 8.0,
+                    right,
+                    bottom: y + RING_OVERVIEW_H - 8.0,
                 },
-                &user_vals,
-                Some(&kern_vals),
-                0.0,
-                max_y,
-                user_color,
-                kern_color,
-                &labels,
-                charts,
-                TrendStyle {
-                    times: &timed.times,
-                    gaps: &timed.gaps,
-                    peak_upper: query.is_aggregated.then_some(cpu_peaks.as_slice()),
-                    fill_area: true,
-                    mid_guide: true,
-                },
-                axis_start,
-            );
-            let half = (cw - CARD_PAD * 2.0 - 12.0) * 0.5;
-            draw_stat_dot(
-                gfx,
-                family,
-                "程序",
-                &format_percent_precise(snap.cpu.map(|_| snap.user)),
-                x + CARD_PAD,
-                y + 142.0,
-                half,
-                user_color,
-                pal,
-            );
-            draw_stat_dot(
-                gfx,
-                family,
-                "系统",
-                &format_percent_precise(snap.cpu.map(|_| snap.kernel)),
-                x + CARD_PAD + half + 12.0,
-                y + 142.0,
-                half,
-                kern_color,
-                pal,
+                &kpis,
             );
 
+            let plot = draw_history_header(gfx, family, pal, prefs, key, "负载历史",
+                left, y + RING_TREND_TOP, right, history_menu_open, hits);
+
+            let bars = timed_bars(&query, |points| (
+                mean(points.iter().filter_map(HistoryPoint::user_avg)),
+                mean(points.iter().filter_map(HistoryPoint::kernel_avg)),
+            ));
+            draw_bar_history(
+                gfx,
+                family,
+                pal,
+                plot,
+                &bars,
+                percent_ceiling(peak),
+                user_color,
+                kern_color,
+                |bar| {
+                    let avg = bar.first.unwrap_or_default() + bar.second.unwrap_or_default();
+                    let peak = observed_peak(query.points[bar.range.clone()].iter().filter_map(HistoryPoint::cpu_peak));
+                    let note = peak_note(&query, peak, avg, 2.0);
+                    format!("{} · 程序 {} · 系统 {}{note}", bar.time(&query, "均值"),
+                        format_percent_precise(bar.first), format_percent_precise(bar.second))
+                },
+                charts,
+                true,
+            );
+            draw_history_axis(gfx, family, pal, plot, axis_start_text,
+                &format!("峰值 {}", format_percent_precise(peak)));
+
+            let legend_y = y + RING_TREND_TOP + TREND_HEIGHT;
+            let idle = snap.cpu.map(|c| (100.0 - c).max(0.0));
+            if compact {
+                let half = (inner_w - 10.0) * 0.5;
+                draw_stat_dot(
+                    gfx,
+                    family,
+                    "程序",
+                    &format_percent_precise(snap.cpu.map(|_| snap.user)),
+                    left,
+                    legend_y,
+                    half,
+                    user_color,
+                    pal,
+                );
+                draw_stat_dot(
+                    gfx,
+                    family,
+                    "系统",
+                    &format_percent_precise(snap.cpu.map(|_| snap.kernel)),
+                    left + half + 10.0,
+                    legend_y,
+                    half,
+                    kern_color,
+                    pal,
+                );
+            } else {
+                let third = (inner_w - 16.0) / 3.0;
+                draw_stat_dot(
+                    gfx,
+                    family,
+                    "程序",
+                    &format_percent_precise(snap.cpu.map(|_| snap.user)),
+                    left,
+                    legend_y,
+                    third,
+                    user_color,
+                    pal,
+                );
+                draw_stat_dot(
+                    gfx,
+                    family,
+                    "系统",
+                    &format_percent_precise(snap.cpu.map(|_| snap.kernel)),
+                    left + third + 8.0,
+                    legend_y,
+                    third,
+                    kern_color,
+                    pal,
+                );
+                draw_stat_swatch(
+                    gfx,
+                    family,
+                    "空闲",
+                    &format_percent_precise(idle),
+                    left + (third + 8.0) * 2.0,
+                    legend_y,
+                    third,
+                    hex_color(pal.track),
+                    Some(hex_color(pal.muted)),
+                    pal,
+                );
+            }
+
             if let Some(y) = layout.top("cores", y) {
-                // Card 2: P-Core (left) / E-Core (right) Vertical Load Bars
+                // Section 2: Categorized Core Load Vertical Bars (P-Core / E-Core)
                 let cores = aggregate_cores(snap, monitor.core_topology());
                 let mut by_class: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
                 for &(_, cls, load) in &cores {
@@ -4500,26 +4902,18 @@ fn draw_monitor_detail(
                 }
                 let max_class = by_class.keys().copied().max().unwrap_or(0);
                 let hybrid = by_class.len() > 1;
-                let core_h = 84.0 + by_class.len().max(1) as f32 * 22.0;
-                draw_card(
-                    gfx,
-                    pal,
-                    D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + core_h,
-                    },
-                );
-                draw_card_header(
+                draw_section_header(
                     gfx,
                     family,
                     pal,
-                    "核心占用",
-                    &format!("{} 核心", cores.len()),
-                    x + CARD_PAD,
-                    y + 10.0,
-                    cw - CARD_PAD * 2.0,
+                    prefs,
+                    "核心负载",
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
                 );
                 if cores.is_empty() {
                     draw_label(
@@ -4530,26 +4924,25 @@ fn draw_monitor_detail(
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         D2D_RECT_F {
-                            left: x + CARD_PAD,
-                            top: y + 36.0,
-                            right: x + cw - CARD_PAD,
-                            bottom: y + 70.0,
+                            left,
+                            top: y + 28.0,
+                            right,
+                            bottom: y + 66.0,
                         },
                         hex_color(pal.muted),
                     );
                 } else {
-                    let bar_area_w = cw - CARD_PAD * 2.0;
                     let n = cores.len() as f32;
-                    let group_sep = if hybrid { (bar_area_w / n * 0.6).min(5.0) } else { 0.0 };
+                    let group_sep = if hybrid { (inner_w / n * 0.65).min(6.0) } else { 0.0 };
                     let used = group_sep * by_class.len().saturating_sub(1) as f32;
-                    let bw = (bar_area_w - used).max(0.0) / (n + (n - 1.0) / 3.0);
+                    let bw = (inner_w - used).max(0.0) / (n + (n - 1.0) / 3.0);
                     let gap = bw / 3.0;
-                    let top_y = y + 36.0;
-                    let bar_h = 34.0;
-                    let mut cur_x = x + CARD_PAD;
+                    let top_y = y + 30.0;
+                    let bar_h = 38.0;
+                    let mut cur_x = left;
                     let mut prev_cls: Option<u8> = None;
                     let p_core_col = data_color(pal.chart_blue);
-                    let e_core_col = checked_mark(hex_color(pal.chart_mint), pal.card, pal.ink);
+                    let e_core_col = hex_color(pal.efficiency_core());
                     for &(_, cls, load) in &cores {
                         if let Some(pc) = prev_cls {
                             if pc != cls {
@@ -4566,14 +4959,14 @@ fn draw_monitor_detail(
                         let fraction = (load as f32 / 100.0).clamp(0.0, 1.0);
                         let fh = bar_h * fraction;
                         let col = if !hybrid || cls == max_class { p_core_col } else { e_core_col };
-                        let rad = 2.0f32.min(bw * 0.5);
-                        if let Ok(tb) = gfx.brush(hex_with_alpha(pal.track, 0.55)) {
+                        let rad = 2.5f32.min(bw * 0.5);
+                        if let Ok(tb) = gfx.brush(hex_with_alpha(pal.track, 0.72)) {
                             unsafe {
                                 gfx.dc_target
                                     .FillRoundedRectangle(&round_rect(track_rect, rad), &tb);
                             }
                         }
-                        if fh >= 1.0 {
+                        if fh >= 1.5 {
                             if let Ok(fb) = gfx.brush(col) {
                                 unsafe {
                                     gfx.dc_target.FillRoundedRectangle(
@@ -4594,9 +4987,9 @@ fn draw_monitor_detail(
                         cur_x += bw + gap;
                     }
                 }
-                let mut gy = y + 78.0;
+                let mut gy = y + 74.0;
                 let p_core_col = data_color(pal.chart_blue);
-                let e_core_col = checked_mark(hex_color(pal.chart_mint), pal.card, pal.ink);
+                let e_core_col = hex_color(pal.efficiency_core());
                 for (&cls, loads) in by_class.iter().rev() {
                     let fast = cls == max_class;
                     let avg = loads.iter().sum::<f64>() / loads.len().max(1) as f64;
@@ -4612,9 +5005,9 @@ fn draw_monitor_detail(
                         family,
                         &lbl,
                         &format_percent_precise(Some(avg)),
-                        x + CARD_PAD,
+                        left,
                         gy,
-                        cw - CARD_PAD * 2.0,
+                        inner_w,
                         if !hybrid || fast { p_core_col } else { e_core_col },
                         pal,
                     );
@@ -4622,58 +5015,42 @@ fn draw_monitor_detail(
                 }
             }
             if let Some(y) = layout.top("hardware", y) {
-                // Card 4: Hardware Info Footer
-                draw_card(
+                // Section 4: Hardware Info Footer
+                let model = monitor.processor_name();
+                draw_section_header(
                     gfx,
+                    family,
                     pal,
-                    D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + CPU_HARDWARE_HEIGHT,
-                    },
+                    prefs,
+                    "处理器信息",
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
                 );
-                let rect = D2D_RECT_F { left: x + 6.0, top: y + 5.0, right: x + cw - 6.0, bottom: y + 5.0 + button::HEIGHT };
-                draw_model_name(gfx, family, pal, monitor.processor_name(), rect, hits);
-                let (sensor_lbl, sensor_val) = match (snap.cpu_temp_c, snap.cpu_power_w) {
-                    (Some(_), Some(w)) => ("CPU 功耗", format!("{w:.1} W")),
+                let model_rect = D2D_RECT_F {
+                    left: left - 6.0,
+                    top: y + 26.0,
+                    right: right + 2.0,
+                    bottom: y + 26.0 + button::HEIGHT,
+                };
+                draw_model_name(gfx, family, pal, model, model_rect, hits);
+                let (extra_lbl, extra_val) = match (snap.cpu_temp_c, snap.cpu_power_w) {
+                    (Some(_), Some(_)) => ("周期峰值", format_percent_precise(peak)),
                     (Some(t), None) => ("系统温度", format!("{t:.0}°C")),
-                    (None, Some(w)) => ("CPU 功耗", format!("{w:.1} W")),
+                    (None, Some(w)) => ("封装功耗", format!("{w:.1} W")),
                     (None, None) => ("传感器", "系统未提供数据".into()),
                 };
                 draw_pair_row(
                     gfx,
                     family,
-                    sensor_lbl,
-                    &sensor_val,
-                    x + CARD_PAD,
-                    rect.bottom + 3.0,
-                    cw - CARD_PAD * 2.0,
-                    hex_color(pal.muted),
-                    hex_color(pal.ink),
-                    false,
-                );
-                let up = WindowsStats::uptime_duration().as_secs();
-                draw_pair_row(
-                    gfx,
-                    family,
-                    "近期最高",
-                    &format_percent_precise(peak),
-                    x + CARD_PAD,
-                    rect.bottom + 25.0,
-                    cw - CARD_PAD * 2.0,
-                    hex_color(pal.muted),
-                    hex_color(pal.ink),
-                    false,
-                );
-                draw_pair_row(
-                    gfx,
-                    family,
-                    "已开机时间",
-                    &format_uptime(up),
-                    x + CARD_PAD,
-                    rect.bottom + 47.0,
-                    cw - CARD_PAD * 2.0,
+                    extra_lbl,
+                    &extra_val,
+                    left,
+                    y + 56.0,
+                    inner_w,
                     hex_color(pal.muted),
                     hex_color(pal.ink),
                     false,
@@ -4686,70 +5063,178 @@ fn draw_monitor_detail(
                 (Some(c), Some(l)) if l > 0.0 => Some((c * 100.0 / l).clamp(0.0, 100.0)),
                 _ => None,
             };
+            let compact = inner_w < 252.0 * gfx.ui_font_scale;
+            let bytes = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format_bytes(v, compact));
+            let total_str = bytes(mem_pct.map(|_| snap.total_memory));
+            let track = hex_color(pal.track);
+            let used_col = bar_mark(data_color(pal.chart_purple), track);
+            let commit_col = bar_mark(hex_color(pal.chart_blue), track);
+            let used_frac = mem_pct.unwrap_or_default() as f32 / 100.0;
 
-            // Cache and nonpaged pool are not additional slices of physical RAM.
-            let card1_h = 136.0;
-            draw_card(
+            // Commit has its own limit and is not a slice of physical RAM.
+            let ring_d = if compact { 84.0 } else { 104.0 };
+            let (ring_cx, kpi_left) = hero_split(left, right, ring_d);
+            let ring_cy = y + RING_OVERVIEW_H * 0.5;
+            draw_hero_ring(
                 gfx,
+                family,
+                pal,
+                ring_cx,
+                ring_cy,
+                ring_d,
+                10.5,
+                &[(used_frac, used_col)],
+                &format_percent(mem_pct),
+                &format!("共 {total_str}"),
+            );
+            let commit_kpi = match (commit_pct, snap.committed) {
+                (Some(p), Some(c)) => format!("{} · {}", format_percent(Some(p)), format_bytes(c, compact)),
+                _ => "—".into(),
+            };
+            let kpis = [
+                HeroKpi {
+                    value: bytes(mem_pct.map(|_| snap.memory)),
+                    caption: "物理内存已用",
+                    accent: used_col,
+                    value_ink: None,
+                },
+                HeroKpi {
+                    value: bytes(mem_pct.map(|_| (snap.total_memory - snap.memory).max(0.0))),
+                    caption: "立即可用",
+                    accent: hex_color(pal.secondary_marker(pal.chart_mint)),
+                    value_ink: None,
+                },
+                HeroKpi {
+                    value: commit_kpi,
+                    caption: "已提交内存",
+                    accent: commit_col,
+                    value_ink: None,
+                },
+            ];
+            draw_hero_kpi_stack(
+                gfx,
+                family,
                 pal,
                 D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + card1_h,
+                    left: kpi_left,
+                    top: y + 8.0,
+                    right,
+                    bottom: y + RING_OVERVIEW_H - 8.0,
                 },
+                &kpis,
             );
-            let left = x + CARD_PAD;
-            let right = x + cw - CARD_PAD;
-            let half = (right - left - 12.0) * 0.5;
-            let second = left + half + 12.0;
-            let compact = cw < 256.0 * gfx.ui_font_scale;
-            let bytes = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format_bytes(v, compact));
-            let total = bytes(mem_pct.map(|_| snap.total_memory));
-            draw_label_tabular(gfx, family, &format_percent(mem_pct), 20.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left, top: y + 6.0, right: left + 78.0, bottom: y + 38.0 }, hex_color(pal.ink));
-            let total_label = if compact { format!("共 {total}") } else { format!("内存 · 共 {total}") };
-            draw_label_tabular(gfx, family, &total_label, 13.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                D2D_RECT_F { left: left + 82.0, top: y + 10.0, right, bottom: y + 34.0 }, hex_color(pal.ink));
 
-            let track = hex_color(pal.track);
-            let used = bar_mark(data_color(pal.chart_purple), track);
-            if let Some(pct) = mem_pct {
-                draw_segmented_bar(gfx, D2D_RECT_F { left, top: y + 44.0, right, bottom: y + 56.0 },
-                    track, &[(pct as f32 / 100.0, used)]);
-            }
-            draw_stat_dot(gfx, family, "已用", &bytes(mem_pct.map(|_| snap.memory)),
-                left, y + 64.0, half, used, pal);
-            draw_stat_swatch(gfx, family, "可用", &bytes(mem_pct.map(|_| snap.total_memory - snap.memory)),
-                second, y + 64.0, half, track, Some(hex_color(pal.muted)), pal);
-            if let Ok(line) = gfx.brush(hex_color(pal.line)) {
-                unsafe { gfx.dc_target.DrawLine(D2D_POINT_2F { x: left, y: y + 94.0 },
-                    D2D_POINT_2F { x: right, y: y + 94.0 }, &line, 1.0, None); }
-            }
-            for (xx, label, value) in [
-                (left, if compact { "缓存" } else { "系统缓存" }, snap.cache),
-                (second, if compact { "非分页" } else { "内核常驻" }, snap.nonpaged),
-            ] {
-                draw_pair_row(gfx, family, label, &bytes(value), xx, y + 104.0, half,
-                    hex_color(pal.muted), hex_color(pal.ink), true);
+            // Categorized Memory Composition Bar (standalone reorderable section)
+            if let Some(y) = layout.top("composition", y) {
+                draw_section_header(
+                    gfx,
+                    family,
+                    pal,
+                    prefs,
+                    "内存构成",
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
+                );
+                let pool_col = bar_mark(hex_color(pal.chart_pink), track);
+                let pool = snap.nonpaged.filter(|v| (0.0..=snap.memory).contains(v));
+                let other = mem_pct.map(|_| snap.memory - pool.unwrap_or_default());
+                if let Some(other) = other {
+                    let other_frac = (other / snap.total_memory) as f32;
+                    draw_segmented_bar_styled(
+                        gfx,
+                        D2D_RECT_F {
+                            left,
+                            top: y + 30.0,
+                            right,
+                            bottom: y + 40.0,
+                        },
+                        track,
+                        hex_color(chrome::surface(pal)),
+                        &[(other_frac, used_col), (used_frac - other_frac, pool_col)],
+                    );
+                }
+                let half = (inner_w - 12.0) * 0.5;
+                let second = left + half + 12.0;
+                draw_stat_dot(
+                    gfx,
+                    family,
+                    if pool.is_none() { "已用" } else if compact { "其他" } else { "其他已用" },
+                    &bytes(other),
+                    left,
+                    y + 48.0,
+                    half,
+                    used_col,
+                    pal,
+                );
+                draw_stat_dot(
+                    gfx,
+                    family,
+                    if compact { "非分页" } else { "非分页池" },
+                    &bytes(pool),
+                    second,
+                    y + 48.0,
+                    half,
+                    pool_col,
+                    pal,
+                );
+                draw_stat_swatch(
+                    gfx,
+                    family,
+                    if compact { "缓存" } else { "系统缓存" },
+                    &bytes(snap.cache),
+                    left,
+                    y + 72.0,
+                    half,
+                    hex_color(chrome::surface(pal)),
+                    Some(hex_color(pal.muted)),
+                    pal,
+                );
+                draw_stat_swatch(
+                    gfx,
+                    family,
+                    if compact { "可用" } else { "可用余量" },
+                    &bytes(mem_pct.map(|_| (snap.total_memory - snap.memory).max(0.0))),
+                    second,
+                    y + 72.0,
+                    half,
+                    track,
+                    Some(hex_color(pal.muted)),
+                    pal,
+                );
             }
 
             if let Some(y) = layout.top("commit", y) {
-                // Card 2: Dedicated System Commit Card (Physical RAM + Pagefile)
-                let card2_h = 74.0;
-                draw_card(
+                draw_section_header(
                     gfx,
+                    family,
                     pal,
-                    D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + card2_h,
-                    },
+                    prefs,
+                    if compact { "已提交" } else { "已提交内存" },
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
                 );
-                let comm_right = match (snap.committed, snap.commit_limit) {
+                if let Some(pct) = commit_pct {
+                    draw_segmented_bar(
+                        gfx,
+                        D2D_RECT_F {
+                            left,
+                            top: y + 30.0,
+                            right,
+                            bottom: y + 38.0,
+                        },
+                        track,
+                        &[(pct as f32 / 100.0, commit_col)],
+                    );
+                }
+                let comm_used = match (snap.committed, snap.commit_limit) {
                     (Some(c), Some(l)) => format!(
                         "{} · {} / {}",
                         format_percent(commit_pct),
@@ -4758,149 +5243,62 @@ fn draw_monitor_detail(
                     ),
                     _ => "—".into(),
                 };
-                draw_card_header(
-                    gfx,
-                    family,
-                    pal,
-                    if compact { "已提交" } else { "已提交内存" },
-                    &comm_right,
-                    x + CARD_PAD,
-                    y + 10.0,
-                    cw - CARD_PAD * 2.0,
-                );
-                if let Some(pct) = commit_pct {
-                    draw_segmented_bar(gfx, D2D_RECT_F { left, top: y + 36.0, right, bottom: y + 43.0 },
-                        track, &[(pct as f32 / 100.0, hex_color(pal.chart_pink))]);
-                }
                 let comm_avail = match (snap.committed, snap.commit_limit) {
-                    (Some(c), Some(l)) if compact => format!("可用 {}", format_bytes((l - c).max(0.0), true)),
-                    (Some(c), Some(l)) => format!("剩余可用 {}", format_bytes((l - c).max(0.0), false)),
+                    (Some(c), Some(l)) if compact => format!("余 {}", format_bytes((l - c).max(0.0), true)),
+                    (Some(c), Some(l)) => format!("剩余 {}", format_bytes((l - c).max(0.0), false)),
                     _ => "—".into(),
                 };
                 draw_pair_row(
                     gfx,
                     family,
-                    "已分配 / 上限",
+                    &comm_used,
                     &comm_avail,
-                    x + CARD_PAD,
-                    y + 48.0,
-                    cw - CARD_PAD * 2.0,
-                    hex_color(pal.muted),
+                    left,
+                    y + 44.0,
+                    inner_w,
+                    hex_color(pal.ink),
                     hex_color(pal.muted),
                     false,
                 );
             }
             if let Some(y) = layout.top("trend", y) {
-                // Card 4: Dynamic Memory Trend
-                let trend_h = 136.0;
-                draw_card(
-                    gfx,
-                    pal,
-                    D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + trend_h,
-                    },
-                );
-                let mut mem_vals = Vec::with_capacity(timed.slots.len());
-                let mut mem_peaks = Vec::with_capacity(timed.slots.len());
-                let mut labels = Vec::with_capacity(timed.slots.len());
-                for slot in &timed.slots {
-                    if let Some(p) = slot {
-                        let pct = p.mem_pct_avg();
-                        let pk = p.mem_pct_peak();
-                        mem_vals.push(pct.unwrap_or(f64::NAN));
-                        mem_peaks.push(pk.unwrap_or(f64::NAN));
-                        let reading = match (pct, p.mem_bytes) {
-                            (Some(pct), Some(bytes)) => format!(
-                                "{} ({})",
-                                format_bytes(bytes, false),
-                                format_percent_precise(Some(pct))
-                            ),
-                            (Some(pct), None) => format_percent_precise(Some(pct)),
-                            _ => "暂无数据".into(),
-                        };
-                        let pk_note = match (query.is_aggregated, pct, pk) {
-                            (true, Some(avg), Some(mx)) if mx > avg + 1.0 => format!(" · 峰 {}", format_percent_precise(Some(mx))),
-                            _ => String::new(),
-                        };
-                        labels.push(format!("{} · 内存 {reading}{pk_note}", time_of(p)));
-                    } else {
-                        mem_vals.push(f64::NAN);
-                        mem_peaks.push(f64::NAN);
-                        labels.push(String::new());
-                    }
-                }
-                let mem_peak = observed_peak(query.points.iter().filter_map(|p| p.mem_pct_peak()));
-                let (y_min, y_max) = if fixed_scale || mem_peak.is_none() {
-                    (0.0, 100.0)
-                } else {
-                    let raw_min = mem_vals.iter().copied().filter(|v| v.is_finite()).fold(100.0f64, f64::min);
-                    let raw_max = mem_vals.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max)
-                        .max(mem_peak.unwrap_or(0.0));
-                    let span = (raw_max - raw_min).max(2.0);
-                    let pad = (span * 0.35).max(0.8);
-                    let mut lo = (raw_min - pad).floor().max(0.0);
-                    let mut hi = (raw_max + pad).ceil().min(100.0);
-                    if hi - lo < 4.0 {
-                        let mid = ((raw_min + raw_max) * 0.5).clamp(2.0, 98.0);
-                        lo = (mid - 2.0).floor().max(0.0);
-                        hi = (lo + 4.0).min(100.0);
-                    }
-                    (lo, hi)
-                };
-                let peak_lbl = format!("峰值 {}", format_percent_precise(mem_peak));
-                draw_card_header(
+                let bars = timed_bars(&query, |points| (mean(points.iter().filter_map(HistoryPoint::mem_pct_avg)), None));
+                let mem_peak = observed_peak(query.points.iter().filter_map(HistoryPoint::mem_pct_peak));
+                let y_max = percent_ceiling(mem_peak);
+                let plot = draw_history_header(gfx, family, pal, prefs, key, "占用历史",
+                    left, y, right, history_menu_open, hits);
+                draw_bar_history(
                     gfx,
                     family,
                     pal,
-                    "内存趋势",
-                    &peak_lbl,
-                    x + CARD_PAD,
-                    y + 10.0,
-                    cw - CARD_PAD * 2.0,
-                );
-                draw_percent_trend(
-                    gfx,
-                    family,
-                    pal,
-                    D2D_RECT_F {
-                        left: x + CARD_PAD,
-                        top: y + 36.0,
-                        right: x + cw - CARD_PAD,
-                        bottom: y + trend_h - 8.0,
-                    },
-                    &mem_vals,
-                    None,
-                    y_min,
+                    plot,
+                    &bars,
                     y_max,
-                    data_color(pal.chart_purple),
-                    hex_color(pal.chart_pink),
-                    &labels,
-                    charts,
-                    TrendStyle {
-                        times: &timed.times,
-                        gaps: &timed.gaps,
-                        peak_upper: query.is_aggregated.then_some(mem_peaks.as_slice()),
-                        fill_area: true,
-                        mid_guide: true,
+                    used_col,
+                    used_col,
+                    |bar| {
+                        let points = &query.points[bar.range.clone()];
+                        let bytes = mean(points.iter().filter_map(|p| p.mem_bytes));
+                        let pct = format_percent_precise(bar.first);
+                        let reading = bytes.map(|v| format!("{} ({pct})", format_bytes(v, false))).unwrap_or(pct);
+                        let peak = observed_peak(points.iter().filter_map(HistoryPoint::mem_pct_peak));
+                        let note = peak_note(&query, peak, bar.first.unwrap_or_default(), 1.0);
+                        format!("{} · 内存 {reading}{note}", bar.time(&query, "均值"))
                     },
-                    axis_start,
+                    charts,
+                    false,
                 );
+                draw_history_axis(gfx, family, pal, plot, axis_start_text,
+                    &format!("峰值 {} · 0%–{y_max:.0}%", format_percent_precise(mem_peak)));
             }
         }
         "system:GPU" => {
             let gpu_idx = monitor.active_gpu.min(snap.gpus.len().saturating_sub(1));
             let active_gpu = snap.gpu_at(gpu_idx);
             let gpu_load = active_gpu.map(|g| g.load).unwrap_or(snap.gpu);
-            let gpu_temp = active_gpu.map(|g| g.temp_c).unwrap_or(snap.gpu_temp_c);
-            let gpu_power = active_gpu.map(|g| g.power_w).unwrap_or(snap.gpu_power_w);
-            let gpu_vram = active_gpu.map(|g| g.video_memory).unwrap_or(snap.video_memory);
-            let gpu_vram_total = active_gpu
-                .map(|g| g.video_memory_total)
-                .unwrap_or(snap.video_memory_total);
-            let gpu_shared = active_gpu.map(|g| g.shared_video).unwrap_or(snap.shared_video);
+            let gpu_temp = active_gpu.map_or(snap.gpu_temp_c, |g| g.temp_c);
+            let gpu_power = active_gpu.map_or(snap.gpu_power_w, |g| g.power_w);
+            let memory = GpuMemory::for_adapter(snap, gpu_idx);
             let gpu_engines = active_gpu.map(|g| &g.engines).unwrap_or(&snap.engines);
             let gpu_model = active_gpu
                 .map(|g| g.name.as_str())
@@ -4908,223 +5306,161 @@ fn draw_monitor_detail(
                 .unwrap_or("显卡");
 
             let luid = active_gpu.map(|g| g.luid.as_str());
-            let mut gpu_vals = Vec::with_capacity(timed.slots.len());
-            let mut gpu_peaks = Vec::with_capacity(timed.slots.len());
-            let mut labels = Vec::with_capacity(timed.slots.len());
-            let mut peak: Option<f64> = None;
-            for slot in &timed.slots {
-                if let Some(sample) = slot {
-                    let (load, load_max, temp) = sample.gpu_readings(luid);
-                    gpu_vals.push(load.unwrap_or(f64::NAN));
-                    gpu_peaks.push(load_max.unwrap_or(f64::NAN));
-                    if let Some(v) = load_max.filter(|v| v.is_finite() && *v >= 0.0) {
-                        peak = Some(peak.map_or(v, |m| m.max(v)));
-                    }
-                    let t_part = temp.map(|t| format!(" · {t:.0}°C")).unwrap_or_default();
-                    let pk_note = match (query.is_aggregated, load, load_max) {
-                        (true, Some(avg), Some(mx)) if mx > avg + 2.0 => format!(" · 峰 {}", format_percent_precise(Some(mx))),
-                        _ => String::new(),
-                    };
-                    labels.push(format!("{} · GPU {}{t_part}{pk_note}", time_of(sample), format_percent_precise(load)));
-                } else {
-                    gpu_vals.push(f64::NAN);
-                    gpu_peaks.push(f64::NAN);
-                    labels.push(String::new());
-                }
-            }
-            let max_y = if fixed_scale {
-                100.0
-            } else {
-                ((peak.unwrap_or(0.0) / 10.0).ceil() * 10.0).clamp(10.0, 100.0)
-            };
+            let bars = timed_bars(&query, |points| (mean(points.iter().filter_map(|p| p.gpu_readings(luid).0)), None));
+            let peak = observed_peak(query.points.iter().filter_map(|p| p.gpu_readings(luid).1));
 
-            // Card 1: Optional multi-GPU switcher + GPU Utilization + Temp + Power + Model Name
-            let multi_gpu = snap.gpus.len() > 1;
-            let switcher_h = gpu_switcher_height(snap);
-            let card1_h = GPU_TREND_CARD_HEIGHT + switcher_h;
-            draw_card(
-                gfx,
-                pal,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + card1_h,
-                },
-            );
-            if multi_gpu {
-                let count = snap.gpus.len().min(3);
-                let width = (cw - CARD_PAD * 2.0) / count as f32;
-                for (row, adapters) in snap.gpus.chunks(count).enumerate() {
-                    let top = y + 8.0 + row as f32 * tabs::ROW_H;
-                    let left = x + CARD_PAD;
-                    let r = D2D_RECT_F { left, top, right: left + adapters.len() as f32 * width,
-                        bottom: top + tabs::HEIGHT };
-                    let mut group = button::Tabs::new(gfx, family, pal, r);
-                    for (col, adapter) in adapters.iter().enumerate() {
-                        let i = row * count + col;
-                        let rect = group.item(left + (col + 1) as f32 * width,
-                            &short_gpu_name(&adapter.name), i == gpu_idx);
-                        hits.push(PopupHit { rect, action: PopupAction::SelectGpu(i) });
-                    }
+            let compact = inner_w < 252.0 * gfx.ui_font_scale;
+            let gpu_col = data_color(pal.chart_amber);
+
+            let engines = format_gpu_engines(gpu_engines);
+            let mut kpis = Vec::with_capacity(3);
+            if let Some(t) = gpu_temp {
+                let ink = if t >= 78.0 { Some(pal.danger) } else if t >= 58.0 { Some(pal.warning) } else { None };
+                kpis.push(HeroKpi {
+                    value: format!("{t:.0}°C"), caption: "核心温度",
+                    accent: hex_color(ink.unwrap_or(pal.secondary_marker(pal.chart_amber))), value_ink: ink,
+                });
+            }
+            if let Some(w) = gpu_power {
+                kpis.push(HeroKpi {
+                    value: format!("{w:.1} W"), caption: "实时功耗",
+                    accent: hex_color(pal.secondary_marker(pal.chart_blue)), value_ink: None,
+                });
+            }
+            if let Some(used) = memory.dedicated {
+                let mut value = format_bytes(used, compact);
+                if let Some(total) = memory.total {
+                    value.push_str(&format!(" / {}", format_bytes(total, compact)));
                 }
+                kpis.push(HeroKpi { value, caption: "专用显存", accent: gpu_col, value_ink: None });
             }
-            let body_y = y + switcher_h;
-            let meta_left = draw_load_reading(gfx, family, pal, x + CARD_PAD, body_y, gpu_load, gpu_temp, "");
-            draw_label_tabular(
+            if let Some(shared) = memory.shared.filter(|_| kpis.len() < 3) {
+                kpis.push(HeroKpi {
+                    value: format_bytes(shared, compact), caption: "共享显存",
+                    accent: hex_color(pal.chart_purple), value_ink: None,
+                });
+            }
+            if let Some((engine, _, load)) = engines.first().filter(|_| kpis.len() < 3) {
+                kpis.push(HeroKpi {
+                    value: format_percent_precise(Some(*load)), caption: engine,
+                    accent: hex_color(pal.muted), value_ink: None,
+                });
+            }
+            if let Some(value) = peak.filter(|_| kpis.len() < 3) {
+                kpis.push(HeroKpi {
+                    value: format_percent_precise(Some(value)), caption: "周期峰值",
+                    accent: gpu_col, value_ink: None,
+                });
+            }
+            let ring_d = if compact { 84.0 } else { 104.0 };
+            let (ring_cx, kpi_left) = hero_split(left, right, ring_d);
+            let ring_cx = if kpis.is_empty() { (left + right) * 0.5 } else { ring_cx };
+            let ring_cy = y + RING_OVERVIEW_H * 0.5;
+            let segs = gpu_load.map_or_else(Vec::new, |v| vec![((v / 100.0) as f32, gpu_col)]);
+            draw_hero_ring(
                 gfx,
                 family,
-                &format!("峰值 {}", format_percent_precise(peak)),
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                D2D_RECT_F {
-                    left: meta_left,
-                    top: body_y + 12.0,
-                    right: x + cw - CARD_PAD,
-                    bottom: body_y + 32.0,
-                },
-                hex_color(pal.muted),
+                pal,
+                ring_cx,
+                ring_cy,
+                ring_d,
+                10.5,
+                &segs,
+                &format_percent(gpu_load),
+                "GPU 负载",
             );
-            draw_percent_trend(
+            draw_hero_kpi_stack(
                 gfx,
                 family,
                 pal,
                 D2D_RECT_F {
-                    left: x + CARD_PAD,
-                    top: body_y + 42.0,
-                    right: x + cw - CARD_PAD,
-                    bottom: body_y + 140.0,
+                    left: kpi_left,
+                    top: y + 8.0,
+                    right,
+                    bottom: y + RING_OVERVIEW_H - 8.0,
                 },
-                &gpu_vals,
-                None,
-                0.0,
-                max_y,
-                data_color(pal.chart_amber),
-                hex_color(pal.chart_pink),
-                &labels,
-                charts,
-                TrendStyle {
-                    times: &timed.times,
-                    gaps: &timed.gaps,
-                    peak_upper: query.is_aggregated.then_some(gpu_peaks.as_slice()),
-                    fill_area: true,
-                    mid_guide: true,
-                },
-                axis_start,
+                &kpis,
             );
-            let mut model_rect = D2D_RECT_F {
-                left: x + 6.0, top: body_y + 144.0, right: x + cw - 6.0,
-                bottom: body_y + 144.0 + button::HEIGHT,
-            };
-            if let Some(watts) = gpu_power {
-                let power = format!("{watts:.1} W");
-                let width = measure_ui_text(gfx, family, &power, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, button::HEIGHT);
-                let right = x + cw - CARD_PAD;
-                let power_rect = D2D_RECT_F { left: right - width - 4.0, right, ..model_rect };
-                draw_label_tabular(gfx, family, &power, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING, power_rect, hex_color(pal.ink));
-                model_rect.right = power_rect.left - 4.0;
-            }
-            draw_model_name(gfx, family, pal, gpu_model, model_rect, hits);
+
+            let plot = draw_history_header(gfx, family, pal, prefs, key, "负载历史",
+                left, y + RING_TREND_TOP, right, history_menu_open, hits);
+            draw_bar_history(
+                gfx,
+                family,
+                pal,
+                plot,
+                &bars,
+                percent_ceiling(peak),
+                gpu_col,
+                gpu_col,
+                |bar| {
+                    let points = &query.points[bar.range.clone()];
+                    let temp = mean(points.iter().filter_map(|p| p.gpu_readings(luid).2));
+                    let temp = temp.map(|t| format!(" · {t:.0}°C")).unwrap_or_default();
+                    let peak = observed_peak(points.iter().filter_map(|p| p.gpu_readings(luid).1));
+                    let note = peak_note(&query, peak, bar.first.unwrap_or_default(), 2.0);
+                    format!("{} · GPU {}{temp}{note}", bar.time(&query, "均值"),
+                        format_percent_precise(bar.first))
+                },
+                charts,
+                false,
+            );
+            draw_history_axis(gfx, family, pal, plot, axis_start_text,
+                &format!("峰值 {}", format_percent_precise(peak)));
 
             if let Some(y) = layout.top("vram", y) {
-                // Card 2: Dedicated / Shared VRAM Card
-                let card2_h = 90.0;
-                draw_card(
+                let shared_col = hex_color(pal.chart_purple);
+                let bar = memory.proportions();
+                let title = if bar.is_some() && memory.total.is_none() { "显存分布" } else { "显存使用" };
+                draw_section_header(
                     gfx,
+                    family,
                     pal,
-                    D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + card2_h,
-                    },
+                    prefs,
+                    title,
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
                 );
-                let dedicated = data_color(pal.chart_amber);
-                let shared = hex_color(pal.chart_purple);
-                let total = gpu_vram_total.filter(|&t| t > 0.0);
-                let compact = cw < 256.0 * gfx.ui_font_scale;
-                let (title, summary, segments) = match (gpu_vram, total, gpu_shared) {
-                    (Some(used), Some(limit), _) => (
-                        "专用显存",
-                        format!("{} · {} / {}", format_percent(Some(used * 100.0 / limit)),
-                            format_bytes(used, compact), format_bytes(limit, compact)),
-                        vec![((used / limit) as f32, dedicated)],
-                    ),
-                    (Some(d), None, Some(s)) if d + s > 0.0 => (
-                        "显存分布", format!("共 {}", format_bytes(d + s, false)),
-                        vec![((d / (d + s)) as f32, dedicated), ((s / (d + s)) as f32, shared)],
-                    ),
-                    (Some(_), None, Some(_)) => ("显存使用", "共 0 B".into(), vec![]),
-                    (None, _, None) => ("显存使用", "暂无数据".into(), vec![]),
-                    _ => ("显存使用", "部分数据不可用".into(), vec![]),
-                };
-                draw_card_header(gfx, family, pal, title, &summary, x + CARD_PAD, y + 10.0, cw - CARD_PAD * 2.0);
-                if !segments.is_empty() {
-                    draw_segmented_bar_styled(gfx, D2D_RECT_F {
-                        left: x + CARD_PAD, top: y + 36.0, right: x + cw - CARD_PAD, bottom: y + 45.0,
-                    }, hex_color(pal.track), hex_color(pal.card), &segments);
+                let mut row_y = y + 28.0;
+                if let Some((dedicated, shared)) = bar {
+                    draw_segmented_bar_styled(
+                        gfx,
+                        D2D_RECT_F { left, top: y + 30.0, right, bottom: y + 39.0 },
+                        hex_color(pal.track),
+                        hex_color(chrome::surface(pal)),
+                        &[(dedicated, gpu_col), (shared, shared_col)],
+                    );
+                    row_y += GPU_VRAM_BAR_HEIGHT;
                 }
-                let half = (cw - CARD_PAD * 2.0 - 12.0) * 0.5;
-                draw_stat_dot(
-                    gfx,
-                    family,
-                    if compact { "专用" } else { "专用显存" },
-                    &gpu_vram.map_or("—".into(), |v| format_bytes(v, compact)),
-                    x + CARD_PAD,
-                    y + 56.0,
-                    half,
-                    data_color(pal.chart_amber),
-                    pal,
-                );
-                draw_stat_dot(
-                    gfx,
-                    family,
-                    if compact { "共享" } else { "共享显存" },
-                    &gpu_shared.map_or("—".into(), |v| format_bytes(v, compact)),
-                    x + CARD_PAD + half + 12.0,
-                    y + 56.0,
-                    half,
-                    hex_color(pal.chart_purple),
-                    pal,
-                );
+                let both = memory.dedicated.is_some() && memory.shared.is_some();
+                let width = if both { (inner_w - 12.0) * 0.5 } else { inner_w };
+                if let Some(used) = memory.dedicated {
+                    draw_stat_dot(gfx, family, if both && compact { "专用" } else { "专用显存" },
+                        &format_bytes(used, compact), left, row_y, width, gpu_col, pal);
+                }
+                if let Some(shared) = memory.shared {
+                    draw_stat_dot(gfx, family, if both && compact { "共享" } else { "共享显存" },
+                        &format_bytes(shared, compact), right - width, row_y, width, shared_col, pal);
+                }
             }
 
             if let Some(y) = layout.top("engines", y) {
-                // Card 3: Human-Readable GPU Engines with Inline Load Bars
-                let engines = format_gpu_engines(gpu_engines);
-                let eng_h = if engines.is_empty() {
-                    66.0
-                } else {
-                    42.0 + engines.len() as f32 * 24.0
-                };
-                draw_card(
-                    gfx,
-                    pal,
-                    D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + eng_h,
-                    },
-                );
-                let active_eng = engines.iter().filter(|e| e.2 >= 0.5).count();
-                draw_card_header(
+                draw_section_header(
                     gfx,
                     family,
                     pal,
+                    prefs,
                     "图形引擎",
-                    &if engines.is_empty() {
-                        String::new()
-                    } else if active_eng > 0 {
-                        format!("{active_eng} 项活跃")
-                    } else {
-                        "空闲".into()
-                    },
-                    x + CARD_PAD,
-                    y + 10.0,
-                    cw - CARD_PAD * 2.0,
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
                 );
                 if engines.is_empty() {
                     draw_label(
@@ -5135,17 +5471,16 @@ fn draw_monitor_detail(
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         D2D_RECT_F {
-                            left: x + CARD_PAD,
-                            top: y + 32.0,
-                            right: x + cw - CARD_PAD,
-                            bottom: y + eng_h - 8.0,
+                            left,
+                            top: y + 28.0,
+                            right,
+                            bottom: y + 52.0,
                         },
                         hex_color(pal.muted),
                     );
                 } else {
-                    let dot_rad = 3.0;
                     for (i, (label, col_kind, val)) in engines.iter().enumerate() {
-                        let ey = y + 34.0 + i as f32 * 24.0;
+                        let ey = y + 28.0 + i as f32 * 24.0;
                         let col = match col_kind {
                             0 => pal.chart_blue,
                             1 => pal.chart_purple,
@@ -5154,22 +5489,7 @@ fn draw_monitor_detail(
                             4 => pal.chart_pink,
                             _ => pal.chart_amber,
                         };
-                        if let Ok(b) = gfx.brush(hex_color(col)) {
-                            unsafe {
-                                gfx.dc_target.FillRoundedRectangle(
-                                    &round_rect(
-                                        D2D_RECT_F {
-                                            left: x + CARD_PAD,
-                                            top: ey + 7.0,
-                                            right: x + CARD_PAD + 6.0,
-                                            bottom: ey + 13.0,
-                                        },
-                                        dot_rad,
-                                    ),
-                                    &b,
-                                );
-                            }
-                        }
+                        chart_dot(gfx, D2D_POINT_2F { x: left + 3.5, y: ey + 10.0 }, 3.0, hex_color(col));
                         draw_label(
                             gfx,
                             family,
@@ -5178,25 +5498,26 @@ fn draw_monitor_detail(
                             DWRITE_FONT_WEIGHT_NORMAL,
                             DWRITE_TEXT_ALIGNMENT_LEADING,
                             D2D_RECT_F {
-                                left: x + CARD_PAD + 11.0,
+                                left: left + 11.0,
                                 top: ey,
-                                right: x + CARD_PAD + 94.0,
+                                right: left + 92.0,
                                 bottom: ey + 20.0,
                             },
                             hex_color(if *val >= 0.5 { pal.ink } else { pal.muted }),
                         );
-                        let bar_l = x + CARD_PAD + 98.0;
-                        let bar_r = x + cw - CARD_PAD - 48.0;
-                        draw_segmented_bar(
+                        let bar_l = left + 96.0;
+                        let bar_r = right - 48.0;
+                        draw_inline_bar(
                             gfx,
+                            pal,
                             D2D_RECT_F {
                                 left: bar_l,
-                                top: ey + 7.0,
+                                top: ey + 6.5,
                                 right: bar_r,
-                                bottom: ey + 13.0,
+                                bottom: ey + 13.5,
                             },
-                            hex_color(pal.track),
-                            &[((*val as f32 / 100.0).clamp(0.0, 1.0), hex_color(col))],
+                            (*val as f32 / 100.0).clamp(0.0, 1.0),
+                            hex_color(col),
                         );
                         draw_label_tabular(
                             gfx,
@@ -5212,7 +5533,7 @@ fn draw_monitor_detail(
                             D2D_RECT_F {
                                 left: bar_r + 4.0,
                                 top: ey,
-                                right: x + cw - CARD_PAD,
+                                right,
                                 bottom: ey + 20.0,
                             },
                             hex_color(if *val >= 0.5 { pal.ink } else { pal.muted }),
@@ -5220,133 +5541,134 @@ fn draw_monitor_detail(
                     }
                 }
             }
-        }
-        "system:DISK" => {
-            for id in ["trend", "disks", "volumes"] {
-                if let Some(top) = layout.top(id, y) {
-                    disks::draw(gfx, family, pal, monitor, prefs, id, x, top, cw, hits, charts);
-                }
+
+            if let Some(y) = layout.top("hardware", y) {
+                draw_section_header(
+                    gfx,
+                    family,
+                    pal,
+                    prefs,
+                    "显卡信息",
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
+                );
+                let model_rect = D2D_RECT_F {
+                    left: left - 6.0,
+                    top: y + 26.0,
+                    right: right + 2.0,
+                    bottom: y + 26.0 + button::HEIGHT,
+                };
+                draw_model_name(gfx, family, pal, gpu_model, model_rect, hits);
             }
         }
         _ => {
-            // Network Popup: Upload top / Download bottom (matching taskbar), hardware-priority totals
+            // Network Popup: Hero Dual Speed + iStat Bidirectional Mirrored Bars
             let include_virtual = prefs.network_all_interfaces;
-            let mut up_vals = Vec::with_capacity(timed.slots.len());
-            let mut down_vals = Vec::with_capacity(timed.slots.len());
-            let mut up_peaks = Vec::with_capacity(timed.slots.len());
-            let mut down_peaks = Vec::with_capacity(timed.slots.len());
-            let mut up_labels = Vec::with_capacity(timed.slots.len());
-            let mut down_labels = Vec::with_capacity(timed.slots.len());
-            let mut up_peak: Option<f64> = None;
-            let mut down_peak: Option<f64> = None;
-            for slot in &timed.slots {
-                if let Some(p) = slot {
-                    let (u_avg, u_max) = p.net_up(include_virtual);
-                    let (d_avg, d_max) = p.net_down(include_virtual);
-                    up_vals.push(u_avg);
-                    down_vals.push(d_avg);
-                    up_peaks.push(u_max);
-                    down_peaks.push(d_max);
-                    if u_max.is_finite() && u_max >= 0.0 {
-                        up_peak = Some(up_peak.map_or(u_max, |m| m.max(u_max)));
-                    }
-                    if d_max.is_finite() && d_max >= 0.0 {
-                        down_peak = Some(down_peak.map_or(d_max, |m| m.max(d_max)));
-                    }
-                    let ts_lbl = time_of(p);
-                    let u_pk_note = if query.is_aggregated && u_max > u_avg * 1.2 + 1024.0 {
-                        format!(" (峰 {})", format_speed(Some(u_max)))
-                    } else {
-                        String::new()
-                    };
-                    let d_pk_note = if query.is_aggregated && d_max > d_avg * 1.2 + 1024.0 {
-                        format!(" (峰 {})", format_speed(Some(d_max)))
-                    } else {
-                        String::new()
-                    };
-                    up_labels.push(format!("{ts_lbl} · 上传 {}{u_pk_note}", format_speed(Some(u_avg))));
-                    down_labels.push(format!("{ts_lbl} · 下载 {}{d_pk_note}", format_speed(Some(d_avg))));
-                } else {
-                    up_vals.push(f64::NAN);
-                    down_vals.push(f64::NAN);
-                    up_peaks.push(f64::NAN);
-                    down_peaks.push(f64::NAN);
-                    up_labels.push(String::new());
-                    down_labels.push(String::new());
-                }
-            }
+            let bars = throughput_bars(&query, |p| p.network_peaks(include_virtual));
+            let up_peak = observed_peak(bars.iter().filter_map(|bar| bar.first));
+            let down_peak = observed_peak(bars.iter().filter_map(|bar| bar.second));
 
-            let card1_h = network::TREND_HEIGHT;
-            draw_dual_lane_card(
+            let compact = inner_w < 244.0 * gfx.ui_font_scale;
+            let fmt_spd = if compact { format_speed_compact } else { format_speed };
+            let up_col = hex_color(pal.chart_pink);
+            let dn_col = hex_color(pal.chart_blue);
+            draw_dual_speed_hero(
                 gfx,
                 family,
                 pal,
                 D2D_RECT_F {
-                    left: x,
+                    left,
                     top: y,
-                    right: x + cw,
-                    bottom: y + card1_h,
+                    right,
+                    bottom: y + 50.0,
                 },
-                "上传",
-                snap.effective_net_up(include_virtual),
-                &up_vals,
-                up_peak,
-                query.is_aggregated.then_some(up_peaks.as_slice()),
-                &up_labels,
-                hex_color(pal.chart_pink),
-                "下载",
-                snap.effective_net_down(include_virtual),
-                &down_vals,
-                down_peak,
-                query.is_aggregated.then_some(down_peaks.as_slice()),
-                &down_labels,
-                hex_color(pal.chart_blue),
-                &timed.times,
-                &timed.gaps,
-                &axis_start_text,
+                "↑ 上传",
+                &fmt_spd(Some(snap.effective_net_up(include_virtual))),
+                up_col,
+                "↓ 下载",
+                &fmt_spd(Some(snap.effective_net_down(include_virtual))),
+                dn_col,
+            );
+
+            let plot = draw_history_header(gfx, family, pal, prefs, key, "速率峰值",
+                left, y + 56.0, right, history_menu_open, hits);
+
+            draw_mirrored_bar_history(
+                gfx,
+                family,
+                pal,
+                plot,
+                &bars,
+                up_peak.unwrap_or_default(),
+                down_peak.unwrap_or_default(),
+                up_col,
+                dn_col,
+                |bar| format!("{} · ↑ {} · ↓ {}", bar.time(&query, "峰值"),
+                    fmt_spd(bar.first), fmt_spd(bar.second)),
                 charts,
             );
+            draw_history_axis(gfx, family, pal, plot, axis_start_text,
+                &format!("↑{} · ↓{}", format_speed_compact(up_peak), format_speed_compact(down_peak)));
+
             for id in ["interfaces", "quality"] {
                 if let Some(top) = layout.top(id, y) {
                     network::draw(gfx, family, pal, monitor, prefs, id, x, top, cw, hits);
                 }
             }
             if let Some(y) = layout.top("totals", y) {
-                // Match the upload/download order and colors of the two trend lanes.
                 let (recv, sent) = snap.effective_net_totals(include_virtual);
-                let half = (cw - CARD_PAD * 2.0 - 12.0) * 0.5;
-                let compact = half < 124.0 * gfx.ui_font_scale;
-                let tot_h = network::TOTALS_HEIGHT;
-                draw_card(
+                draw_section_header(
                     gfx,
+                    family,
                     pal,
+                    prefs,
+                    "累计流量",
+                    HeaderSlot::Empty,
+                    HeaderSlot::Empty,
+                    left,
+                    y,
+                    inner_w,
+                    hits,
+                );
+                let sum = (sent + recv).max(1.0);
+                draw_segmented_bar_styled(
+                    gfx,
                     D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + cw,
-                        bottom: y + tot_h,
+                        left,
+                        top: y + 28.0,
+                        right,
+                        bottom: y + 34.0,
                     },
+                    hex_color(pal.track),
+                    hex_color(chrome::surface(pal)),
+                    &[((sent / sum) as f32, up_col), ((recv / sum) as f32, dn_col)],
                 );
+                let half = (inner_w - 12.0) * 0.5;
+                let tot_compact = half < 124.0 * gfx.ui_font_scale;
                 draw_stat_dot(
                     gfx,
                     family,
-                    if compact { "上传" } else { "累计上传" },
-                    &format_bytes(sent, compact),
-                    x + CARD_PAD,
-                    y + (tot_h - 20.0) * 0.5,
+                    if tot_compact { "上传" } else { "累计上传" },
+                    &format_bytes(sent, tot_compact),
+                    left,
+                    y + 38.0,
                     half,
-                    hex_color(pal.chart_pink),
+                    up_col,
                     pal,
                 );
                 draw_stat_dot(
                     gfx,
                     family,
-                    if compact { "下载" } else { "累计下载" },
-                    &format_bytes(recv, compact),
-                    x + CARD_PAD + half + 12.0,
-                    y + (tot_h - 20.0) * 0.5,
+                    if tot_compact { "下载" } else { "累计下载" },
+                    &format_bytes(recv, tot_compact),
+                    left + half + 12.0,
+                    y + 38.0,
                     half,
-                    hex_color(pal.chart_blue),
+                    dn_col,
                     pal,
                 );
             }
@@ -5359,6 +5681,7 @@ fn draw_process_table_card(
     gfx: &Graphics,
     family: Option<&str>,
     pal: &Palette,
+    prefs: &Prefs,
     monitor: &MonitorModule,
     key: &str,
     count: usize,
@@ -5368,31 +5691,26 @@ fn draw_process_table_card(
     hits: &mut Vec<PopupHit>,
 ) {
     let mode = match key { "system:MEM" => 1, "system:DISK" => 2, _ => 0 };
-    let ch = process_card_height(monitor, count);
-    draw_card(
-        gfx,
-        pal,
-        D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + cw,
-            bottom: y + ch,
-        },
-    );
-    let (head, col_lbl) = match mode {
-        1 => ("内存占用排行", "内存"),
-        2 => ("磁盘读写排行", "读 / 写"),
-        _ => ("CPU 占用排行", "CPU"),
+    let left = x + 2.0;
+    let right = x + cw - 2.0;
+    let inner_w = (right - left).max(1.0);
+    let (head, bar_hex) = match mode {
+        1 => ("内存占用排行", pal.chart_purple),
+        2 => ("磁盘读写排行", pal.chart_coral),
+        _ => ("CPU 占用排行", pal.chart_blue),
     };
-    draw_card_header(
+    draw_section_header(
         gfx,
         family,
         pal,
+        prefs,
         head,
-        col_lbl,
-        x + CARD_PAD,
-        y + 10.0,
-        cw - CARD_PAD * 2.0,
+        HeaderSlot::Empty,
+        HeaderSlot::Empty,
+        left,
+        y,
+        inner_w,
+        hits,
     );
     if monitor.ranked_apps.is_empty() {
         draw_label(
@@ -5403,52 +5721,161 @@ fn draw_process_table_card(
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             D2D_RECT_F {
-                left: x + CARD_PAD,
-                top: y + 34.0,
-                right: x + cw - CARD_PAD,
-                bottom: y + ch - 8.0,
+                left,
+                top: y + 28.0,
+                right,
+                bottom: y + 54.0,
             },
             hex_color(pal.muted),
         );
         return;
     }
-    for (i, app) in monitor.ranked_apps.iter().take(count).enumerate() {
-        let top = y + 34.0 + i as f32 * PROCESS_ROW_H;
-        let rect = D2D_RECT_F { left: x + 6.0, top, right: x + cw - 6.0, bottom: top + 30.0 };
-        let inner = popup_action_row(gfx, pal, rect, Icon::ChevronRight,
-            PopupAction::Process(app.pid, app.created, app.name.clone()), hits);
+
+    let visible: Vec<_> = monitor.ranked_apps.iter().take(count).collect();
+    let max_val: f64 = match mode {
+        1 => visible.iter().map(|a| a.memory_bytes as f64).fold(1.0, f64::max),
+        2 => visible
+            .iter()
+            .map(|a| a.read_bps.unwrap_or(0.0) + a.write_bps.unwrap_or(0.0))
+            .fold(1024.0, f64::max),
+        _ => visible
+            .iter()
+            .filter_map(|a| a.cpu_pct)
+            .fold(10.0, f64::max),
+    };
+    let bar_col = hex_color(chart_mark(bar_hex, pal));
+    let show_bar = inner_w >= if mode == 2 { 278.0 } else { 236.0 } * gfx.ui_font_scale;
+    let bar_w = if mode == 2 { 38.0 } else { 48.0 };
+
+    // Pre-format all row values so the inline proportion bars share one vertical column.
+    let rows: Vec<_> = visible
+        .iter()
+        .map(|app| {
+            let (val, frac) = match mode {
+                1 => (
+                    format_bytes(app.memory_bytes as f64, false),
+                    (app.memory_bytes as f64 / max_val) as f32,
+                ),
+                2 => {
+                    let fmt_io = |bps: Option<f64>| match bps {
+                        Some(v) if v >= 512.0 && cw < 245.0 * gfx.ui_font_scale => {
+                            format!("{}/s", format_bytes(v, true))
+                        }
+                        Some(v) if v >= 512.0 => format_speed(Some(v)),
+                        _ => "—".into(),
+                    };
+                    let io = app.read_bps.unwrap_or(0.0) + app.write_bps.unwrap_or(0.0);
+                    (
+                        format!("{} / {}", fmt_io(app.read_bps), fmt_io(app.write_bps)),
+                        (io / max_val) as f32,
+                    )
+                }
+                _ => (
+                    app.cpu_pct.map_or("—".into(), |c| format!("{c:.1}%")),
+                    (app.cpu_pct.unwrap_or(0.0) / max_val) as f32,
+                ),
+            };
+            (*app, val, frac)
+        })
+        .collect();
+    let max_val_w = rows
+        .iter()
+        .map(|(_, val, _)| measure_ui_text(gfx, family, val, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 4.0)
+        .fold(0.0f32, f32::max);
+
+    for (i, (app, val, frac)) in rows.iter().enumerate() {
+        let top = y + 28.0 + i as f32 * PROCESS_ROW_H;
+        let rect = D2D_RECT_F {
+            left: x,
+            top,
+            right: x + cw,
+            bottom: top + button::HEIGHT,
+        };
+        let inner = popup_action_row(
+            gfx,
+            pal,
+            rect,
+            Icon::ChevronRight,
+            PopupAction::Process(app.pid, app.created, app.name.clone()),
+            hits,
+        );
         let ry = top + 5.0;
-        let icon_rect = D2D_RECT_F { top: ry + 3.0, bottom: ry + 17.0, right: inner.left + 14.0, ..inner };
+        let icon_rect = D2D_RECT_F {
+            top: ry + 3.0,
+            bottom: ry + 17.0,
+            right: inner.left + 14.0,
+            ..inner
+        };
         if let Some(ref bgra) = app.icon_bgra {
             gfx.draw_bgra_icon(bgra, 16, 16, icon_rect);
         } else {
             draw_vector_icon(gfx, Icon::AppDefault, 13.0, icon_rect, hex_color(pal.muted));
         }
 
-        let val = match mode {
-            1 => format_bytes(app.memory_bytes as f64, false),
-            2 => {
-                let fmt_io = |bps: Option<f64>| match bps {
-                    Some(v) if v >= 512.0 && cw < 245.0 * gfx.ui_font_scale => format!("{}/s", format_bytes(v, true)),
-                    Some(v) if v >= 512.0 => format_speed(Some(v)),
-                    _ => "—".into(),
-                };
-                format!("{} / {}", fmt_io(app.read_bps), fmt_io(app.write_bps))
+        let text_left = inner.left + 20.0;
+        if show_bar {
+            let val_w = max_val_w.min((inner.right - text_left) * 0.48);
+            let val_left = inner.right - val_w;
+            let bar_r = val_left - 8.0;
+            let bar_l = bar_r - bar_w;
+            draw_label(
+                gfx,
+                family,
+                &app.name,
+                12.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: ry,
+                    right: (bar_l - 8.0).max(text_left + 20.0),
+                    bottom: ry + 20.0,
+                },
+                hex_color(pal.ink),
+            );
+            if bar_l > text_left + 24.0 {
+                draw_inline_bar(
+                    gfx,
+                    pal,
+                    D2D_RECT_F {
+                        left: bar_l,
+                        top: ry + 7.5,
+                        right: bar_r,
+                        bottom: ry + 12.5,
+                    },
+                    frac.clamp(0.0, 1.0),
+                    bar_col,
+                );
             }
-            _ => app.cpu_pct.map_or("—".into(), |c| format!("{:.1}%", c)),
-        };
-        draw_pair_row(
-            gfx,
-            family,
-            &app.name,
-            &val,
-            inner.left + 20.0,
-            ry,
-            inner.right - inner.left - 20.0,
-            hex_color(pal.ink),
-            hex_color(pal.ink),
-            true,
-        );
+            draw_label_tabular(
+                gfx,
+                family,
+                val,
+                12.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                D2D_RECT_F {
+                    left: val_left,
+                    top: ry,
+                    right: inner.right,
+                    bottom: ry + 20.0,
+                },
+                hex_color(pal.ink),
+            );
+        } else {
+            draw_pair_row(
+                gfx,
+                family,
+                &app.name,
+                val,
+                text_left,
+                ry,
+                inner.right - text_left,
+                hex_color(pal.ink),
+                hex_color(pal.ink),
+                true,
+            );
+        }
     }
 }
 
@@ -5483,6 +5910,43 @@ fn aggregate_cores(
             )
         })
         .collect()
+}
+
+struct GpuMemory {
+    dedicated: Option<f64>,
+    total: Option<f64>,
+    shared: Option<f64>,
+}
+
+impl GpuMemory {
+    fn for_adapter(snap: &Snapshot, index: usize) -> Self {
+        let (dedicated, total, shared) = match snap.gpu_at(index) {
+            Some(gpu) => (gpu.video_memory, gpu.video_memory_total, gpu.shared_video),
+            None if snap.gpus.is_empty() => (snap.video_memory, snap.video_memory_total, snap.shared_video),
+            None => (None, None, None),
+        };
+        Self { dedicated, total: total.filter(|&v| v > 0.0), shared }
+    }
+
+    fn proportions(&self) -> Option<(f32, f32)> {
+        let used = self.dedicated?;
+        if let Some(limit) = self.total {
+            return Some(((used / limit) as f32, 0.0));
+        }
+        let shared = self.shared?;
+        let sum = used + shared;
+        (sum > 0.0).then(|| ((used / sum) as f32, (shared / sum) as f32))
+    }
+
+    fn height(&self) -> f32 {
+        if self.dedicated.is_none() && self.shared.is_none() {
+            0.0
+        } else if self.proportions().is_some() {
+            GPU_VRAM_HEIGHT + GPU_VRAM_BAR_HEIGHT
+        } else {
+            GPU_VRAM_HEIGHT
+        }
+    }
 }
 
 /// Normalizes raw Windows PDH GPU engine names into clear Chinese labels, merges duplicates
@@ -5558,53 +6022,17 @@ fn measure_ui_text(
     })
 }
 
-fn draw_load_reading(gfx: &Graphics, family: Option<&str>, pal: &Palette, left: f32, y: f32,
-    load: Option<f64>, temperature: Option<f64>, prefix: &str) -> f32 {
-    // Reserve three digits so the adjacent temperature stays still as load changes.
-    let right = left + measure_ui_text(gfx, family, "888%", 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 32.0) + 3.0;
-    draw_label_tabular(gfx, family, &format_percent(load), 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING, D2D_RECT_F { left, right, top: y + 6.0, bottom: y + 38.0 },
-        hex_color(pal.ink));
-    let end = temperature.map_or(right, |t| right + 4.0 + draw_temperature(gfx, family, pal, right + 4.0, y + 12.0, t, prefix));
-    end + 8.0
-}
-
-fn draw_temperature(
+fn measure_tabular(
     gfx: &Graphics,
     family: Option<&str>,
-    pal: &Palette,
-    x: f32,
-    y: f32,
-    temp_c: f64,
-    prefix: &str,
+    text: &str,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    height: f32,
 ) -> f32 {
-    let col = if temp_c >= 78.0 {
-        pal.danger
-    } else if temp_c >= 58.0 {
-        pal.warning
-    } else {
-        pal.muted
-    };
-    let label = format!("{prefix}{temp_c:.0}°C");
-    let w = (measure_ui_text(gfx, family, &label, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 4.0)
-        .clamp(42.0, 104.0);
-    let rect = D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + 20.0,
-    };
-    draw_label_tabular(
-        gfx,
-        family,
-        &label,
-        11.5,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        rect,
-        hex_color(col),
-    );
-    w
+    let size = gfx.ui_size(size, height);
+    gfx.text_format(family, size, weight, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+        .map_or(text.chars().count() as f32 * size, |fmt| gfx.measure_tabular_width(text, &fmt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5675,13 +6103,56 @@ fn popup_button(gfx: &Graphics, family: Option<&str>, pal: &Palette, text: &str,
         PopupAction::OpenUrl(_) | PopupAction::OpenVolume(_) => ButtonStyle::Link,
         _ => ButtonStyle::choice(selected),
     };
-    button::text(gfx, family, pal, rect, text, style);
+    if crate::theme::system_high_contrast() {
+        button::text(gfx, family, pal, rect, text, style);
+    } else {
+        // Borderless, unified-surface flat controls (hover/focus feedback stays crisp via draw_feedback).
+        let (fill, fg) = match (&action, style) {
+            (PopupAction::OpenVolume(_), _) => (Some(hex_with_alpha(pal.ink, 0.055)), pal.accent),
+            (_, ButtonStyle::Primary) => (Some(hex_with_alpha(pal.accent, 0.12)), pal.accent),
+            (_, ButtonStyle::Danger) => (None, pal.danger),
+            (_, ButtonStyle::Link) => (None, pal.muted),
+            (_, ButtonStyle::Disabled) => (None, pal.dim),
+            (_, ButtonStyle::Normal) => (None, pal.muted),
+        };
+        if let Some(bg) = fill {
+            super::meter::fill_shape(gfx, &rect, button::radius(), bg);
+        }
+        let fg_col = hex_color(fg);
+        let weight = if matches!(style, ButtonStyle::Primary) || matches!(action, PopupAction::OpenVolume(_)) {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        if let Ok(fmt) = gfx.text_format(
+            family,
+            gfx.ui_size(12.0, rect.bottom - rect.top),
+            weight,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            let mut content = D2D_RECT_F { left: rect.left + 4.0, right: rect.right - 4.0, ..rect };
+            if style == ButtonStyle::Link {
+                let group_w = (gfx.measure_text_width(text, &fmt) + 15.0).min(content.right - content.left);
+                let start = (rect.left + rect.right - group_w) * 0.5;
+                content.left = start;
+                content.right = start + group_w - 13.0;
+                let arrow = D2D_RECT_F { left: content.right + 3.0, right: content.right + 13.0, ..rect };
+                draw_vector_icon(gfx, Icon::ArrowUpRight, 11.0, arrow, fg_col);
+            }
+            gfx.draw_text(text, &fmt, content, fg_col);
+        }
+    }
     hits.push(PopupHit { rect, action });
 }
 
 fn popup_icon_button(gfx: &Graphics, pal: &Palette, icon: Icon, rect: D2D_RECT_F,
     action: PopupAction, hits: &mut Vec<PopupHit>) {
-    button::icon(gfx, pal, rect, icon, ButtonStyle::Normal);
+    if crate::theme::system_high_contrast() {
+        button::icon(gfx, pal, rect, icon, ButtonStyle::Normal);
+    } else {
+        draw_vector_icon(gfx, icon, 14.0, rect, hex_color(pal.muted));
+    }
     hits.push(PopupHit { rect, action });
 }
 
@@ -5698,27 +6169,14 @@ fn draw_model_name(gfx: &Graphics, family: Option<&str>, pal: &Palette, model: &
     let label = if matches!(model, "" | "CPU" | "显卡") {
         D2D_RECT_F { left: rect.left + 6.0, ..rect }
     } else {
-        let width = measure_ui_text(gfx, family, model, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, button::HEIGHT);
-        let hit = D2D_RECT_F { right: rect.right.min(rect.left + width + 30.0), ..rect };
-        popup_action_row(gfx, pal, hit, Icon::Copy, PopupAction::Copy(model.to_owned()), hits)
+        popup_action_row(gfx, pal, rect, Icon::Copy, PopupAction::Copy(model.to_owned()), hits)
     };
     draw_label(gfx, family, model, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING, label, hex_color(pal.ink));
 }
 
-fn draw_card(gfx: &Graphics, pal: &Palette, rect: D2D_RECT_F) {
-    let rr = round_rect(rect, 8.0);
-    if let Ok(bg) = gfx.brush(hex_color(pal.card)) {
-        unsafe {
-            gfx.dc_target.FillRoundedRectangle(&rr, &bg);
-        }
-    }
-    if let Ok(bd) = gfx.brush(hex_color(pal.card_border)) {
-        unsafe {
-            gfx.dc_target.DrawRoundedRectangle(&rr, &bd, 1.0, None);
-        }
-    }
-}
+/// Sections share one unified clean surface (no nested bordered card boxes).
+fn draw_card(_gfx: &Graphics, _pal: &Palette, _rect: D2D_RECT_F) {}
 
 fn chart_dot(gfx: &Graphics, p: D2D_POINT_2F, radius: f32, color: D2D1_COLOR_F) {
     if let Ok(brush) = gfx.brush(color) {
@@ -5746,23 +6204,6 @@ fn gpu_readings(snap: &Snapshot, luid: Option<&str>) -> (Option<f64>, Option<f64
             .map_or((None, None), |g| (g.load, g.temp_c)),
         None if snap.gpus.is_empty() => (snap.gpu, snap.gpu_temp_c),
         None => (None, None),
-    }
-}
-
-fn short_gpu_name(name: &str) -> String {
-    let cleaned = name
-        .replace("NVIDIA GeForce ", "")
-        .replace("NVIDIA ", "")
-        .replace("AMD Radeon(TM) ", "Radeon ")
-        .replace("AMD Radeon ", "Radeon ")
-        .replace("Intel(R) ", "Intel ")
-        .replace("(TM)", "")
-        .replace(" Laptop GPU", "");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        name.to_string()
-    } else {
-        trimmed.to_string()
     }
 }
 
@@ -6042,345 +6483,74 @@ fn draw_stat_swatch(
     );
 }
 
-/// Two independently focusable trends use their own sqrt-scaled ranges and show the measured peaks.
-#[allow(clippy::too_many_arguments)]
-fn draw_dual_lane_card(
-    gfx: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    top_name: &str,
-    top_cur: f64,
-    top_vals: &[f64],
-    top_peak: Option<f64>,
-    top_peak_line: Option<&[f64]>,
-    top_labels: &[String],
-    top_color: D2D1_COLOR_F,
-    bot_name: &str,
-    bot_cur: f64,
-    bot_vals: &[f64],
-    bot_peak: Option<f64>,
-    bot_peak_line: Option<&[f64]>,
-    bot_labels: &[String],
-    bot_color: D2D1_COLOR_F,
-    times: &[f32],
-    gaps: &[(f32, f32)],
-    axis_start: &str,
-    charts: &mut ChartInput<'_>,
-) {
-    draw_card(gfx, pal, rect);
-    let x = rect.left + CARD_PAD;
-    let w = rect.right - rect.left - CARD_PAD * 2.0;
-
-    // Lane 1 (Top: Upload)
-    let top_peak = top_peak.or_else(|| observed_peak(top_vals.iter().copied()));
-    draw_lane_header(
-        gfx,
-        family,
-        pal,
-        x,
-        rect.top + 10.0,
-        w,
-        top_name,
-        Some(top_cur),
-        top_peak,
-        top_color,
-    );
-    let top_chart = D2D_RECT_F {
-        left: x,
-        top: rect.top + 34.0,
-        right: x + w,
-        bottom: (rect.top + rect.bottom) * 0.5 - 14.0,
-    };
-    draw_timed_trend_styled(
-        gfx,
-        family,
-        pal,
-        top_chart,
-        top_vals,
-        None,
-        0.0,
-        top_peak.unwrap_or(0.0).max(1024.0),
-        top_color,
-        top_color,
-        top_labels,
-        charts,
-        TrendStyle {
-            times,
-            gaps,
-            peak_upper: top_peak_line,
-            fill_area: true,
-            mid_guide: true,
-        },
-    );
-
-    // Lane 2 (Bottom: Download)
-    let bot_peak = bot_peak.or_else(|| observed_peak(bot_vals.iter().copied()));
-    draw_lane_header(
-        gfx,
-        family,
-        pal,
-        x,
-        top_chart.bottom + 14.0,
-        w,
-        bot_name,
-        Some(bot_cur),
-        bot_peak,
-        bot_color,
-    );
-    let bot_chart = D2D_RECT_F {
-        left: x,
-        top: top_chart.bottom + 38.0,
-        right: x + w,
-        bottom: rect.bottom - 24.0,
-    };
-    draw_timed_trend_styled(
-        gfx,
-        family,
-        pal,
-        bot_chart,
-        bot_vals,
-        None,
-        0.0,
-        bot_peak.unwrap_or(0.0).max(1024.0),
-        bot_color,
-        bot_color,
-        bot_labels,
-        charts,
-        TrendStyle {
-            times,
-            gaps,
-            peak_upper: bot_peak_line,
-            fill_area: true,
-            mid_guide: true,
-        },
-    );
-    draw_time_axis_pair(gfx, family, pal, x, x + w, bot_chart.bottom + 2.0, axis_start);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_lane_header(
-    gfx: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    x: f32,
-    y: f32,
-    w: f32,
-    name: &str,
-    current: Option<f64>,
-    peak: Option<f64>,
-    color: D2D1_COLOR_F,
-) {
-    let rad = 3.5;
-    if let Ok(b) = gfx.brush(color) {
-        unsafe {
-            gfx.dc_target.FillRoundedRectangle(
-                &round_rect(
-                    D2D_RECT_F {
-                        left: x,
-                        top: y + 6.5,
-                        right: x + 7.0,
-                        bottom: y + 13.5,
-                    },
-                    rad,
-                ),
-                &b,
-            );
-        }
-    }
-    let name_left = x + 12.0;
-    let name_w = (measure_ui_text(gfx, family, name, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0) + 2.0)
-        .min(w * 0.25);
-    // Reserve the live value and its unit before allocating the peak column.
-    let compact = w < 205.0 * gfx.ui_font_scale;
-    let speed = if compact { format_speed_compact } else { format_speed };
-    let live_val = speed(current);
-    let peak_txt = if compact { format!("峰 {}", speed(peak)) } else { format!("峰值 {}", speed(peak)) };
-    let peak_w = (measure_ui_text(gfx, family, &peak_txt, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 20.0) + 4.0)
-        .min(w * 0.44);
-    let val_left = name_left + name_w + if compact { 4.0 } else { 8.0 };
-    let live_w = measure_ui_text(gfx, family, &live_val, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0);
-    let peak_left = (x + w - peak_w).max(val_left + live_w + 9.0).min(x + w);
-    draw_label(
-        gfx,
-        family,
-        name,
-        12.5,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F {
-            left: name_left,
-            top: y,
-            right: name_left + name_w + 2.0,
-            bottom: y + 20.0,
-        },
-        hex_color(pal.ink),
-    );
-    draw_label_tabular(
-        gfx,
-        family,
-        &live_val,
-        13.0,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F {
-            left: val_left,
-            top: y,
-            right: (peak_left - 6.0).max(val_left + 12.0),
-            bottom: y + 20.0,
-        },
-        hex_color(pal.ink),
-    );
-    draw_label_tabular(
-        gfx,
-        family,
-        &peak_txt,
-        11.5,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_TRAILING,
-        D2D_RECT_F {
-            left: peak_left,
-            top: y,
-            right: x + w,
-            bottom: y + 20.0,
-        },
-        hex_color(pal.muted),
-    );
-}
-
 fn observed_peak(values: impl IntoIterator<Item = f64>) -> Option<f64> {
     values.into_iter().filter(|v| v.is_finite() && *v >= 0.0).reduce(f64::max)
 }
 
+fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let (sum, count) = values.filter(|v| v.is_finite()).fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
+    (count > 0).then(|| sum / count as f64)
+}
+
+fn peak_note(query: &SeriesQuery, peak: Option<f64>, average: f64, threshold: f64) -> String {
+    match peak {
+        Some(v) if query.is_aggregated && v > average + threshold => {
+            format!(" · 峰 {}", format_percent_precise(peak))
+        }
+        _ => String::new(),
+    }
+}
+
+fn bar_span(start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>, stat: &str) -> String {
+    format!("{}–{} {stat}", start.format("%H:%M:%S"), end.format("%H:%M:%S"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_power_trend(
-    gfx: &Graphics, family: Option<&str>, pal: &Palette, rect: D2D_RECT_F,
-    samples: &std::collections::VecDeque<crate::power::PowerWattSample>, charts: &mut ChartInput<'_>,
-) {
-    let values: Vec<_> = samples.iter().map(|s| s.total_w).collect();
-    let labels: Vec<_> = samples.iter().map(|s| {
-        let state = if s.charging { "充电" } else if s.on_ac { "交流供电" } else { "电池供电" };
-        format!("{} · {state} · {} {:.1} W", s.time.format("%H:%M:%S"), s.source_label(), s.total_w)
-    }).collect();
-    let peak = observed_peak(values.iter().copied()).unwrap_or(0.0);
-    let color = hex_color(chart_mark(pal.chart_blue, pal));
-    draw_trend(gfx, family, pal, rect, &values, None, 0.0, ((peak / 10.0).ceil() * 10.0).max(10.0), color, color, &labels, charts);
-}
-
-pub(super) fn draw_trend_polyline(
     gfx: &Graphics,
-    points: &[Option<D2D_POINT_2F>],
-    color: D2D1_COLOR_F,
-    width: f32,
-    dashed: bool,
+    family: Option<&str>,
+    pal: &Palette,
+    rect: D2D_RECT_F,
+    samples: &std::collections::VecDeque<crate::power::PowerWattSample>,
+    charts: &mut ChartInput<'_>,
 ) {
-    let Ok(brush) = gfx.brush(color) else { return };
-    let stroke = if dashed {
-        &gfx.dashed_stroke
-    } else {
-        &gfx.round_stroke
-    };
-    let mut i = 0;
-    while i < points.len() {
-        let Some(first) = points[i] else {
-            i += 1;
-            continue;
-        };
-        let mut end = i + 1;
-        while end < points.len() && points[end].is_some() {
-            end += 1;
+    let split = samples.back().is_some_and(|s| s.cpu_w.is_some() && s.gpu_w.is_some()
+        && s.battery_w.is_none_or(|b| b.abs() <= 0.2));
+    let bars = sample_bars(crate::power::WATT_HISTORY_LEN, samples.iter().map(|s| {
+        let (first, second) = if split { (s.cpu_w, s.gpu_w) } else { (Some(s.total_w), None) };
+        (s.time.timestamp_millis(), first, second)
+    }));
+    let peak = observed_peak(samples.iter().map(|s| s.total_w)).unwrap_or_default();
+    let charging = !split && samples.back().is_some_and(|s| s.charging);
+    draw_bar_history(
+        gfx, family, pal, rect, &bars, ((peak / 10.0).ceil() * 10.0).max(10.0),
+        hex_color(chart_mark(if charging { pal.chart_mint } else { pal.chart_blue }, pal)),
+        hex_color(chart_mark(pal.chart_amber, pal)),
+        |bar| {
+            let s = &samples[bar.range.start];
+            let state = if s.charging { "充电" } else if s.on_ac { "交流供电" } else { "电池供电" };
+            format!("{} · {state} · {} {:.1} W", s.time.format("%H:%M:%S"), s.source_label(), s.total_w)
+        },
+        charts, split,
+    );
+}
+
+impl HistoryBar {
+    fn time(&self, query: &SeriesQuery, stat: &str) -> String {
+        use chrono::{Local, TimeZone};
+        if !query.is_aggregated && self.range.len() == 1 {
+            return format_sample_time(query.now_ms, query.points[self.range.start].ts, query.window_secs);
         }
-        if end - i == 1 {
-            unsafe {
-                gfx.dc_target.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: first,
-                        radiusX: width,
-                        radiusY: width,
-                    },
-                    &brush,
-                );
-            }
-        } else if let Ok(geo) = unsafe { gfx.d2d.CreatePathGeometry() } {
-            if let Ok(sink) = unsafe { geo.Open() } {
-                unsafe {
-                    sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
-                    for p in points[i + 1..end].iter().flatten() {
-                        sink.AddLine(*p);
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    if sink.Close().is_ok() {
-                        gfx.dc_target
-                            .DrawGeometry(&geo, &brush, width, Some(stroke));
-                    }
-                }
-            }
+        let Some((left, right)) = self.span_ms else { return String::new() };
+        let stat = if self.first.is_none() && self.second.is_none() { "无采样" } else { stat };
+        match (Local.timestamp_millis_opt(left).single(), Local.timestamp_millis_opt(right).single()) {
+            (Some(start), Some(end)) => bar_span(start, end, stat),
+            _ => stat.to_owned(),
         }
-        i = end;
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct TrendStyle<'a> {
-    pub times: &'a [f32],
-    pub gaps: &'a [(f32, f32)],
-    pub peak_upper: Option<&'a [f64]>,
-    pub fill_area: bool,
-    pub mid_guide: bool,
-}
-
-pub(super) struct TimedSlots<'a> {
-    pub slots: Vec<Option<&'a HistoryPoint>>,
-    pub times: Vec<f32>,
-    pub gaps: Vec<(f32, f32)>,
-}
-
-pub(super) fn build_timed_slots<'a>(
-    points: &'a [HistoryPoint],
-    now_ms: i64,
-    window_secs: u64,
-    gap_ms: i64,
-) -> TimedSlots<'a> {
-    let window_ms = (window_secs.max(1) as f32) * 1000.0;
-    let mut slots = Vec::with_capacity(points.len());
-    let mut times = Vec::with_capacity(points.len());
-    let mut gaps = Vec::new();
-    let mut prev: Option<(i64, f32)> = None;
-    for pt in points {
-        let t = (1.0 - (now_ms - pt.ts) as f32 / window_ms).clamp(0.0, 1.0);
-        if let Some((prev_ts, prev_t)) = prev {
-            if pt.ts - prev_ts > gap_ms {
-                slots.push(None);
-                times.push(((prev_t + t) * 0.5).clamp(0.0, 1.0));
-                if t > prev_t {
-                    gaps.push((prev_t, t));
-                }
-            }
-        }
-        slots.push(Some(pt));
-        times.push(t);
-        prev = Some((pt.ts, t));
-    }
-    TimedSlots { slots, times, gaps }
-}
-
-pub(super) fn format_axis_start(query: &SeriesQuery) -> String {
-    if !query.is_partial {
-        return history_period_spec(query.target_window_secs)
-            .axis_start
-            .to_string();
-    }
-    let secs = query.effective_window_secs;
-    if secs <= 45 {
-        "-30 秒 · 积累中".into()
-    } else if secs < 90 {
-        "-1 分钟 · 积累中".into()
-    } else {
-        format!("-{} 分钟 · 积累中", (secs + 30) / 60)
-    }
-}
-
-pub(super) fn format_sample_time(now_ms: i64, ts_ms: i64, window_secs: u64) -> String {
+fn format_sample_time(now_ms: i64, ts_ms: i64, window_secs: u64) -> String {
     use chrono::{Local, TimeZone};
     let age_secs = ((now_ms - ts_ms).max(0)) / 1000;
     if age_secs < 2 {
@@ -6412,560 +6582,53 @@ pub(super) fn format_sample_time(now_ms: i64, ts_ms: i64, window_secs: u64) -> S
     }
 }
 
-pub(super) fn draw_time_axis_pair(
+#[allow(clippy::too_many_arguments)]
+fn draw_history_header(
     gfx: &Graphics,
     family: Option<&str>,
     pal: &Palette,
+    prefs: &Prefs,
+    key: &str,
+    title: &str,
     left: f32,
+    y: f32,
     right: f32,
-    top: f32,
+    open: bool,
+    hits: &mut Vec<PopupHit>,
+) -> D2D_RECT_F {
+    draw_section_header(
+        gfx, family, pal, prefs, title, HeaderSlot::Empty, HeaderSlot::PeriodPill { key, open },
+        left, y, right - left, hits,
+    );
+    let top = y + TREND_PLOT_OFFSET;
+    let height = if key == "system:NET" { 64.0 } else { TREND_PLOT_H };
+    D2D_RECT_F { left, top, right, bottom: top + height }
+}
+
+fn draw_history_axis(
+    gfx: &Graphics,
+    family: Option<&str>,
+    pal: &Palette,
+    plot: D2D_RECT_F,
     start_label: &str,
+    peak_label: &str,
 ) {
-    if right - left < 60.0 {
+    if plot.right - plot.left < 60.0 {
         return;
     }
-    let rect = D2D_RECT_F {
-        left,
-        top,
-        right,
-        bottom: top + 14.0,
-    };
-    draw_label_tabular(
-        gfx,
-        family,
-        start_label,
-        10.5,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        rect,
-        hex_color(pal.muted),
-    );
-    draw_label_tabular(
-        gfx,
-        family,
-        "现在",
-        10.5,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_TRAILING,
-        rect,
-        hex_color(pal.muted),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_percent_trend(
-    gfx: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    first: &[f64],
-    second: Option<&[f64]>,
-    min_val: f64,
-    max_val: f64,
-    first_color: D2D1_COLOR_F,
-    second_color: D2D1_COLOR_F,
-    hover_labels: &[String],
-    charts: &mut ChartInput<'_>,
-    style: TrendStyle<'_>,
-    axis_start: Option<&str>,
-) {
-    let x_axis_h = if axis_start.is_some() { 15.0 } else { 0.0 };
-    let plot_outer = D2D_RECT_F {
-        bottom: (rect.bottom - x_axis_h).max(rect.top + 8.0),
-        ..rect
-    };
-    let has_data = observed_peak(first.iter().copied()).is_some()
-        || second.is_some_and(|s| observed_peak(s.iter().copied()).is_some());
-    if !has_data {
-        draw_timed_trend_styled(
-            gfx,
-            family,
-            pal,
-            plot_outer,
-            first,
-            second,
-            min_val,
-            max_val,
-            first_color,
-            second_color,
-            hover_labels,
-            charts,
-            style,
-        );
-        if let Some(start_label) = axis_start {
-            draw_time_axis_pair(
-                gfx,
-                family,
-                pal,
-                plot_outer.left,
-                plot_outer.right,
-                plot_outer.bottom + 1.0,
-                start_label,
-            );
-        }
-        return;
-    }
-
-    let top_lbl = format!("{max_val:.0}%");
-    let bot_lbl = format!("{min_val:.0}%");
-    let tick_size = 10.5;
-    let tick_h = 15.0;
-    let axis_w = measure_ui_text(gfx, family, "100%", tick_size, DWRITE_FONT_WEIGHT_NORMAL, tick_h)
-        .max(measure_ui_text(gfx, family, &top_lbl, tick_size, DWRITE_FONT_WEIGHT_NORMAL, tick_h))
-        .max(measure_ui_text(gfx, family, &bot_lbl, tick_size, DWRITE_FONT_WEIGHT_NORMAL, tick_h))
-        .ceil()
-        + 2.0;
-    let axis_gap = 6.0;
-    let show_axis = plot_outer.right - plot_outer.left >= axis_w + axis_gap + 40.0;
-    let chart_rect = if show_axis {
-        D2D_RECT_F {
-            right: plot_outer.right - axis_w - axis_gap,
-            ..plot_outer
-        }
-    } else {
-        plot_outer
-    };
-
-    if show_axis {
-        if let Ok(guide) = gfx.brush(hex_color(pal.line)) {
-            let top_y = chart_rect.top + 1.0;
-            unsafe {
-                gfx.dc_target.DrawLine(
-                    D2D_POINT_2F { x: chart_rect.left, y: top_y },
-                    D2D_POINT_2F { x: chart_rect.right, y: top_y },
-                    &guide,
-                    1.0,
-                    Some(&gfx.dashed_stroke),
-                );
-            }
-        }
-    }
-
-    draw_timed_trend_styled(
-        gfx,
-        family,
-        pal,
-        chart_rect,
-        first,
-        second,
-        min_val,
-        max_val,
-        first_color,
-        second_color,
-        hover_labels,
-        charts,
-        style,
-    );
-
-    if let Some(start_label) = axis_start {
-        draw_time_axis_pair(
-            gfx,
-            family,
-            pal,
-            chart_rect.left,
-            chart_rect.right,
-            chart_rect.bottom + 1.0,
-            start_label,
-        );
-    }
-
-    if show_axis {
-        let (plot_top, plot_bottom) = (chart_rect.top + 1.0, chart_rect.bottom - 1.0);
-        let axis_left = chart_rect.right + axis_gap;
-        let axis_right = plot_outer.right;
-        let top_rect = D2D_RECT_F {
-            left: axis_left,
-            top: plot_top - 2.0,
-            right: axis_right,
-            bottom: plot_top - 2.0 + tick_h,
-        };
-        let bot_rect = D2D_RECT_F {
-            left: axis_left,
-            top: plot_bottom + 2.0 - tick_h,
-            right: axis_right,
-            bottom: plot_bottom + 2.0,
-        };
-        let (top_rect, bot_rect) = if top_rect.bottom > bot_rect.top {
-            let mid = (plot_top + plot_bottom) * 0.5;
-            (
-                D2D_RECT_F { top: mid - tick_h, bottom: mid, ..top_rect },
-                D2D_RECT_F { top: mid, bottom: mid + tick_h, ..bot_rect },
-            )
-        } else {
-            (top_rect, bot_rect)
-        };
-        draw_label_tabular(
-            gfx,
-            family,
-            &top_lbl,
-            tick_size,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            top_rect,
-            hex_color(pal.muted),
-        );
-        draw_label_tabular(
-            gfx,
-            family,
-            &bot_lbl,
-            tick_size,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            bot_rect,
-            hex_color(pal.muted),
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_trend(
-    gfx: &Graphics, family: Option<&str>, pal: &Palette, rect: D2D_RECT_F, first: &[f64],
-    second: Option<&[f64]>, min_val: f64, max_val: f64, first_color: D2D1_COLOR_F,
-    second_color: D2D1_COLOR_F, hover_labels: &[String], charts: &mut ChartInput<'_>,
-) {
-    draw_timed_trend_styled(
-        gfx,
-        family,
-        pal,
-        rect,
-        first,
-        second,
-        min_val,
-        max_val,
-        first_color,
-        second_color,
-        hover_labels,
-        charts,
-        TrendStyle::default(),
-    );
-}
-
-fn draw_area_fill(
-    gfx: &Graphics,
-    points: &[Option<D2D_POINT_2F>],
-    top: f32,
-    bottom: f32,
-    color: D2D1_COLOR_F,
-) {
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: D2D1_COLOR_F { a: 0.16, ..color },
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: D2D1_COLOR_F { a: 0.01, ..color },
-        },
-    ];
-    let Ok(collection) = (unsafe {
-        gfx.dc_target
-            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-    }) else {
-        return;
-    };
-    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-        startPoint: D2D_POINT_2F { x: 0.0, y: top },
-        endPoint: D2D_POINT_2F { x: 0.0, y: bottom },
-    };
-    let Ok(brush) = (unsafe { gfx.dc_target.CreateLinearGradientBrush(&props, None, &collection) }) else {
-        return;
-    };
-
-    let mut i = 0;
-    while i < points.len() {
-        let Some(first) = points[i] else {
-            i += 1;
-            continue;
-        };
-        let mut end = i + 1;
-        while end < points.len() && points[end].is_some() {
-            end += 1;
-        }
-        if end - i >= 2 {
-            let last = points[end - 1].unwrap();
-            if let Ok(geo) = unsafe { gfx.d2d.CreatePathGeometry() } {
-                if let Ok(sink) = unsafe { geo.Open() } {
-                    unsafe {
-                        sink.BeginFigure(D2D_POINT_2F { x: first.x, y: bottom }, D2D1_FIGURE_BEGIN_FILLED);
-                        for p in points[i..end].iter().flatten() {
-                            sink.AddLine(*p);
-                        }
-                        sink.AddLine(D2D_POINT_2F { x: last.x, y: bottom });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        if sink.Close().is_ok() {
-                            gfx.dc_target.FillGeometry(&geo, &brush, None);
-                        }
-                    }
-                }
-            }
-        }
-        i = end;
-    }
-}
-
-fn draw_peak_envelope(
-    gfx: &Graphics,
-    lower_pts: &[Option<D2D_POINT_2F>],
-    upper_pts: &[Option<D2D_POINT_2F>],
-    color: D2D1_COLOR_F,
-) {
-    let Ok(fill) = gfx.brush(D2D1_COLOR_F { a: 0.14, ..color }) else { return };
-    let Ok(ridge) = gfx.brush(D2D1_COLOR_F { a: 0.36, ..color }) else { return };
-    let n = lower_pts.len().min(upper_pts.len());
-    let mut i = 0;
-    while i < n {
-        let (Some(lo0), Some(hi0)) = (lower_pts[i], upper_pts[i]) else {
-            i += 1;
-            continue;
-        };
-        let mut end = i + 1;
-        while end < n && lower_pts[end].is_some() && upper_pts[end].is_some() {
-            end += 1;
-        }
-        if end - i == 1 {
-            if hi0.y < lo0.y - 0.5 {
-                unsafe {
-                    gfx.dc_target.DrawLine(lo0, hi0, &ridge, 1.5, Some(&gfx.round_stroke));
-                }
-            }
-        } else {
-            if let Ok(geo) = unsafe { gfx.d2d.CreatePathGeometry() } {
-                if let Ok(sink) = unsafe { geo.Open() } {
-                    unsafe {
-                        sink.BeginFigure(hi0, D2D1_FIGURE_BEGIN_FILLED);
-                        for k in (i + 1)..end {
-                            sink.AddLine(upper_pts[k].unwrap());
-                        }
-                        for k in (i..end).rev() {
-                            sink.AddLine(lower_pts[k].unwrap());
-                        }
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        if sink.Close().is_ok() {
-                            gfx.dc_target.FillGeometry(&geo, &fill, None);
-                        }
-                    }
-                }
-            }
-            let slice = &upper_pts[i..end];
-            draw_trend_polyline(gfx, slice, D2D1_COLOR_F { a: 0.36, ..color }, 0.9, false);
-        }
-        i = end;
-    }
-}
-
-fn draw_gap_bands(
-    gfx: &Graphics,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    bottom: f32,
-    gaps: &[(f32, f32)],
-    high_contrast: bool,
-) {
-    let plot_w = (rect.right - rect.left).max(1.0);
-    for &(t0, t1) in gaps {
-        let x0 = rect.left + plot_w * t0.clamp(0.0, 1.0);
-        let x1 = rect.left + plot_w * t1.clamp(0.0, 1.0);
-        if x1 - x0 < 4.0 {
-            continue;
-        }
-        if high_contrast {
-            if let Ok(b) = gfx.brush(hex_color(pal.muted)) {
-                unsafe {
-                    gfx.dc_target.DrawLine(
-                        D2D_POINT_2F { x: x0, y: bottom },
-                        D2D_POINT_2F { x: x1, y: bottom },
-                        &b,
-                        1.5,
-                        Some(&gfx.dashed_stroke),
-                    );
-                }
-            }
-        } else {
-            if let Ok(b) = gfx.brush(hex_with_alpha(pal.track, 0.36)) {
-                unsafe {
-                    gfx.dc_target.FillRectangle(
-                        &D2D_RECT_F {
-                            left: x0,
-                            top: rect.top + 1.0,
-                            right: x1,
-                            bottom,
-                        },
-                        &b,
-                    );
-                }
-            }
-            if let Ok(edge) = gfx.brush(hex_with_alpha(pal.line, 0.7)) {
-                for &ex in &[x0, x1] {
-                    unsafe {
-                        gfx.dc_target.DrawLine(
-                            D2D_POINT_2F { x: ex, y: rect.top + 2.0 },
-                            D2D_POINT_2F { x: ex, y: bottom },
-                            &edge,
-                            0.75,
-                            Some(&gfx.dashed_stroke),
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_timed_trend_styled(
-    gfx: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    first: &[f64],
-    second: Option<&[f64]>,
-    min_val: f64,
-    max_val: f64,
-    first_color: D2D1_COLOR_F,
-    second_color: D2D1_COLOR_F,
-    hover_labels: &[String],
-    charts: &mut ChartInput<'_>,
-    style: TrendStyle<'_>,
-) {
-    debug_assert!(style.times.is_empty() || style.times.len() == first.len());
-    if rect.right <= rect.left || rect.bottom <= rect.top { return; }
-    if observed_peak(first.iter().copied()).is_none()
-        && !second.is_some_and(|s| observed_peak(s.iter().copied()).is_some())
-    {
-        draw_label(gfx, family, "暂无趋势数据", 12.0, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER, rect, hex_color(pal.muted));
-        return;
-    }
-    let positions: Vec<_> = (0..first.len()).map(|i| {
-        let t = if !style.times.is_empty() { style.times[i].clamp(0.0, 1.0) }
-            else if first.len() > 1 { i as f32 / (first.len() - 1) as f32 }
-            else { 0.5 };
-        rect.left + (rect.right - rect.left) * t
-    }).collect();
-    let first_color = checked_mark(first_color, pal.card, pal.ink);
-    let second_color = checked_mark(second_color, pal.card, pal.muted);
-    let (hover_x, keyboard) = charts.select(rect, positions.len());
-    let has_value = |i: usize| {
-        first.get(i).is_some_and(|v| v.is_finite())
-            || second.and_then(|s| s.get(i)).is_some_and(|v| v.is_finite())
-    };
-    let selected = keyboard.or_else(|| {
-        hover_x.and_then(|x| {
-            positions
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| has_value(i))
-                .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
-                .map(|(i, _)| i)
-        })
-    });
-    let bottom = rect.bottom - 1.0;
-    let high_contrast = crate::theme::system_high_contrast();
-
-    if !style.gaps.is_empty() {
-        draw_gap_bands(gfx, pal, rect, bottom, style.gaps, high_contrast);
-    }
-    if style.mid_guide && !high_contrast && bottom - rect.top >= 32.0 {
-        let mid_y = (rect.top + 1.0 + bottom) * 0.5;
-        if let Ok(guide) = gfx.brush(hex_with_alpha(pal.line, 0.55)) {
-            unsafe {
-                gfx.dc_target.DrawLine(
-                    D2D_POINT_2F { x: rect.left, y: mid_y },
-                    D2D_POINT_2F { x: rect.right, y: mid_y },
-                    &guide,
-                    0.85,
-                    Some(&gfx.dashed_stroke),
-                );
-            }
-        }
-    }
-    if let Ok(axis) = gfx.brush(hex_color(pal.line)) {
-        unsafe {
-            gfx.dc_target.DrawLine(D2D_POINT_2F { x: rect.left, y: bottom },
-                D2D_POINT_2F { x: rect.right, y: bottom }, &axis, 1.0, None);
-        }
-    }
-
-    let to_y = |v: f64| {
-        let norm = ((v - min_val) / (max_val - min_val).max(0.001)).clamp(0.0, 1.0);
-        bottom - (bottom - rect.top - 1.0) * norm as f32
-    };
-
-    let first_pts: Vec<Option<D2D_POINT_2F>> = first
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            (v.is_finite() && i < positions.len()).then(|| D2D_POINT_2F {
-                x: positions[i],
-                y: to_y(v),
-            })
-        })
-        .collect();
-
-    // Subtle gradient fill beneath the primary average series
-    if style.fill_area && !high_contrast {
-        draw_area_fill(gfx, &first_pts, rect.top + 1.0, bottom, first_color);
-    }
-
-    // Translucent peak envelope above the average series on aggregated long windows
-    if let Some(upper_vals) = style.peak_upper.filter(|_| !high_contrast) {
-        let lower_pts: Vec<Option<D2D_POINT_2F>> = (0..positions.len())
-            .map(|i| {
-                let a = first.get(i).copied().filter(|v| v.is_finite());
-                let b = second.and_then(|s| s.get(i).copied()).filter(|v| v.is_finite());
-                let base = match (a, b) {
-                    (Some(x), Some(y)) => Some(x.max(y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => Some(y),
-                    (None, None) => None,
-                };
-                base.map(|v| D2D_POINT_2F { x: positions[i], y: to_y(v) })
-            })
-            .collect();
-        let upper_pts: Vec<Option<D2D_POINT_2F>> = (0..positions.len())
-            .map(|i| {
-                let u = upper_vals.get(i).copied().filter(|v| v.is_finite())?;
-                let lo = first.get(i).copied().filter(|v| v.is_finite()).unwrap_or(u);
-                Some(D2D_POINT_2F { x: positions[i], y: to_y(u.max(lo)) })
-            })
-            .collect();
-        draw_peak_envelope(gfx, &lower_pts, &upper_pts, first_color);
-    }
-
-    // Draw secondary series first (continuous solid PathGeometry in color schemes; continuous
-    // dashed PathGeometry only in High Contrast where all series share one foreground ink),
-    // then draw the primary series cleanly on top.
-    if let Some(values) = second {
-        let pts: Vec<Option<D2D_POINT_2F>> = values
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                (v.is_finite() && i < positions.len()).then(|| D2D_POINT_2F {
-                    x: positions[i],
-                    y: to_y(v),
-                })
-            })
-            .collect();
-        draw_trend_polyline(gfx, &pts, second_color, 2.0, high_contrast);
-    }
-    draw_trend_polyline(gfx, &first_pts, first_color, 2.0, false);
-
-    if let Some(i) = selected {
-        let y = first[i].is_finite().then(|| to_y(first[i]));
-        draw_hover_crosshair(gfx, family, pal, rect, positions[i], y, first_color,
-            hover_labels.get(i).map_or("", String::as_str));
-        if let Some(v) = second.and_then(|values| values.get(i)).filter(|v| v.is_finite()) {
-            chart_dot(gfx, D2D_POINT_2F { x: positions[i], y: to_y(*v) }, 2.8, second_color);
-        }
-        if let Some(pk) = style.peak_upper.and_then(|u| u.get(i)).copied().filter(|v| v.is_finite()) {
-            if !first[i].is_finite() || pk > first[i] + 0.5 {
-                chart_dot(
-                    gfx,
-                    D2D_POINT_2F { x: positions[i], y: to_y(pk) },
-                    2.4,
-                    D2D1_COLOR_F { a: 0.65, ..first_color },
-                );
-            }
+    let top = plot.bottom + 3.0;
+    let row = D2D_RECT_F { top, bottom: top + 14.0, ..plot };
+    let color = hex_color(pal.muted);
+    let format = |align| gfx.text_format(family, gfx.ui_size(10.5, 14.0), DWRITE_FONT_WEIGHT_NORMAL,
+        align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let edge = |label, align| format(align).map_or(0.0, |fmt| gfx.draw_text_tabular(label, &fmt, row, color));
+    let left = row.left + edge(start_label, DWRITE_TEXT_ALIGNMENT_LEADING) + 5.0;
+    let right = row.right - edge("现在", DWRITE_TEXT_ALIGNMENT_TRAILING) - 5.0;
+    if let Ok(fmt) = format(DWRITE_TEXT_ALIGNMENT_CENTER) {
+        let width = gfx.measure_tabular_width(peak_label, &fmt) + 2.0;
+        if width <= right - left {
+            let center = super::section::centered(row, width, left, right);
+            gfx.draw_text_tabular(peak_label, &fmt, center, color);
         }
     }
 }
@@ -6976,33 +6639,6 @@ fn checked_mark(color: D2D1_COLOR_F, bg: &str, fallback: &str) -> D2D1_COLOR_F {
 
 fn chart_mark(color: &'static str, pal: &Palette) -> &'static str {
     if rgb_contrast(hex_color(color), hex_color(pal.card)) >= 3.0 { color } else { pal.ink }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_hover_crosshair(
-    gfx: &Graphics,
-    family: Option<&str>,
-    pal: &Palette,
-    rect: D2D_RECT_F,
-    px: f32,
-    py: Option<f32>,
-    dot_color: D2D1_COLOR_F,
-    label: &str,
-) {
-    let crosshair = if crate::theme::system_high_contrast() { hex_color(pal.ink) } else { hex_color(pal.muted) };
-    if let Ok(lb) = gfx.brush(crosshair) {
-        unsafe {
-            gfx.dc_target.DrawLine(
-                D2D_POINT_2F { x: px, y: rect.top },
-                D2D_POINT_2F { x: px, y: rect.bottom },
-                &lb, 1.0, None,
-            );
-        }
-    }
-    if let Some(y) = py {
-        chart_dot(gfx, D2D_POINT_2F { x: px, y }, 3.2, dot_color);
-    }
-    draw_chart_tooltip(gfx, family, pal, rect, px, py, dot_color, label);
 }
 
 fn draw_chart_tooltip(
@@ -7019,17 +6655,28 @@ fn draw_chart_tooltip(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     ) {
-        let tw = (gfx.measure_text_width(label, &fmt) + 32.0).min(rect.right - rect.left);
+        let available = rect.right - rect.left;
+        let width = gfx.measure_tabular_width(label, &fmt);
+        let split = if width + 28.0 > available && rect.bottom - rect.top >= 44.0 {
+            label.split_once(" · ")
+        } else {
+            None
+        };
+        let (tw, height) = if let Some((time, values)) = split {
+            let widest = gfx.measure_tabular_width(time, &fmt).max(gfx.measure_tabular_width(values, &fmt));
+            ((widest + 32.0).min(available), 42.0)
+        } else {
+            ((width + 32.0).min(available), 22.0)
+        };
         let left = (px - tw * 0.5).clamp(rect.left, (rect.right - tw).max(rect.left));
-        // Auto-avoid hiding the curve peak: place tooltip at bottom if hovered point sits in upper half.
         let mid_y = (rect.top + rect.bottom) * 0.5;
         let place_bottom = py.is_some_and(|y| y < mid_y) && (rect.bottom - rect.top) >= 48.0;
-        let top = if place_bottom { rect.bottom - 24.0 } else { rect.top + 1.0 };
+        let top = if place_bottom { rect.bottom - height - 2.0 } else { rect.top + 1.0 };
         let pill = D2D_RECT_F {
             left,
             top,
             right: left + tw,
-            bottom: top + 22.0,
+            bottom: top + height,
         };
         let shape = round_rect(pill, 6.0);
         if let Ok(bg) = gfx.brush(hex_color(pal.card)) {
@@ -7038,8 +6685,14 @@ fn draw_chart_tooltip(
         if let Ok(bd) = gfx.brush(hex_color(pal.card_border)) {
             unsafe { gfx.dc_target.DrawRoundedRectangle(&shape, &bd, 1.0, None); }
         }
-        chart_dot(gfx, D2D_POINT_2F { x: left + 10.0, y: pill.top + 11.0 }, 3.0, dot_color);
+        chart_dot(gfx, D2D_POINT_2F { x: left + 10.0, y: top + height * 0.5 }, 3.0, dot_color);
         let text = D2D_RECT_F { left: left + 18.0, right: pill.right - 4.0, ..pill };
-        gfx.draw_text_tabular(label, &fmt, text, hex_color(pal.ink));
+        if let Some((time, values)) = split {
+            let middle = top + height * 0.5;
+            gfx.draw_text_tabular(time, &fmt, D2D_RECT_F { bottom: middle, ..text }, hex_color(pal.muted));
+            gfx.draw_text_tabular(values, &fmt, D2D_RECT_F { top: middle, ..text }, hex_color(pal.ink));
+        } else {
+            gfx.draw_text_tabular(label, &fmt, text, hex_color(pal.ink));
+        }
     }
 }

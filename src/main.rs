@@ -80,6 +80,7 @@ const TIMER_APP_PRIME: usize = 6;
 const TIMER_RAIL_AUTOSCROLL: usize = 7;
 const TIMER_STARTUP_CHECK: usize = 8;
 const TIMER_FEEDBACK: usize = 9;
+const TIMER_CHART_SLIDE: usize = 10;
 
 struct AppState {
     prefs: Prefs,
@@ -469,6 +470,9 @@ impl AppState {
     }
 
     fn redraw_popup(&mut self) {
+        if let Some(key) = self.popup.active_key.as_deref() {
+            self.ai.request_detail(key, self.host_hwnd);
+        }
         self.popup.render(&self.gfx, &self.monitor, &self.weather, &self.power, &self.ai, &self.prefs);
     }
 
@@ -529,8 +533,18 @@ impl AppState {
         if key.starts_with("power:") {
             self.power.poll_if_due(self.host_hwnd, true);
         } else if key.starts_with("ai:") {
-            self.ai.sync_provider_for_section(&key);
+            if key == ai::TOKEN_FALLBACK_KEY {
+                let period = if self.prefs.token_fallback == 1 {
+                    ai::magpie::MagpiePeriod::Week
+                } else {
+                    ai::magpie::MagpiePeriod::Today
+                };
+                self.ai.select_global_usage(period);
+            } else {
+                self.ai.sync_subscription_for_section(&key);
+            }
             self.ai.poll_if_due(self.host_hwnd, false);
+            self.ai.request_detail(&key, self.host_hwnd);
         }
         self.popup.open(
             key,
@@ -998,7 +1012,6 @@ unsafe extern "system" fn host_wnd_proc(
     if msg == WM_AI_DONE {
         with_app(|app| {
             app.ai.on_poll_done();
-            app.ai.flush_queued_period(app.host_hwnd);
             app.check_alerts();
             app.sync_ui();
         });
@@ -1100,6 +1113,12 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                     BalloonTarget::Detail(key) => key,
                 };
+                // A daily usage alert is about the gateway total, even if another account is pinned.
+                if key == "ai:@overview" {
+                    app.ai.select_global_usage(ai::magpie::MagpiePeriod::Today);
+                } else if key.starts_with("ai:") {
+                    app.ai.sync_subscription_for_section(&key);
+                }
                 if let Some(luid) = key.strip_prefix("system:GPU:") {
                     if !app.monitor.select_gpu_by_luid(luid) {
                         if let Some(tray) = &mut app.tray {
@@ -1481,6 +1500,9 @@ unsafe extern "system" fn popup_wnd_proc(
                 with_app(|app| {
                     if !app.popup.pinned {
                         app.close_popup();
+                    } else if app.popup.is_menu_open() {
+                        app.popup.close_menu();
+                        app.redraw_popup();
                     }
                 });
             }
@@ -1517,6 +1539,15 @@ unsafe extern "system" fn popup_wnd_proc(
             if msg == WM_CANCELMODE && GetCapture() == hwnd { let _ = ReleaseCapture(); }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_CHART_SLIDE => {
+            let _ = KillTimer(hwnd, TIMER_CHART_SLIDE);
+            with_app(|app| {
+                if app.popup.hwnd == hwnd && app.popup.is_sliding() {
+                    app.popup.render(&app.gfx, &app.monitor, &app.weather, &app.power, &app.ai, &app.prefs);
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_FEEDBACK => {
             let _ = KillTimer(hwnd, TIMER_FEEDBACK);
             with_app(|app| {
@@ -1543,7 +1574,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     let Some(request) = app.popup.process_menu(lo_i16(lparam), hi_i16(lparam)) else { return };
                     shortcut = Some(request);
                     return;
-                } else if app.popup.is_history_menu_open() {
+                } else if app.popup.is_menu_open() {
                     match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wparam.0 as u16) {
                         VK_ESCAPE if GetCapture() == hwnd => {
                             app.popup.cancel_press();
@@ -1551,30 +1582,30 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.redraw_popup();
                             return;
                         }
-                        VK_ESCAPE => PopupAction::CloseHistoryMenu,
+                        VK_ESCAPE => PopupAction::CloseMenu,
                         VK_UP => {
-                            app.popup.move_history_menu_focus(-1);
+                            app.popup.move_menu_focus(-1);
                             app.redraw_popup();
                             return;
                         }
                         VK_DOWN => {
-                            app.popup.move_history_menu_focus(1);
+                            app.popup.move_menu_focus(1);
                             app.redraw_popup();
                             return;
                         }
                         VK_HOME => {
-                            app.popup.set_history_menu_focus(0);
+                            app.popup.set_menu_focus(0);
                             app.redraw_popup();
                             return;
                         }
                         VK_END => {
-                            app.popup.set_history_menu_focus(usize::MAX);
+                            app.popup.set_menu_focus(usize::MAX);
                             app.redraw_popup();
                             return;
                         }
-                        VK_RETURN | VK_SPACE => app.popup.focused_history_menu_action(),
+                        VK_RETURN | VK_SPACE => app.popup.focused_menu_action(),
                         VK_TAB => {
-                            app.popup.close_history_menu();
+                            app.popup.close_menu();
                             app.popup.focus_next(GetKeyState(VK_SHIFT.0 as i32) < 0);
                             app.redraw_popup();
                             return;
@@ -1591,6 +1622,9 @@ unsafe extern "system" fn popup_wnd_proc(
                         }
                         VK_ESCAPE => PopupAction::Close,
                         VK_RETURN | VK_SPACE => app.popup.focused_action(),
+                        VK_DOWN if matches!(app.popup.focused_action(), PopupAction::ToggleMenu(_)) => {
+                            app.popup.focused_action()
+                        }
                         VK_TAB => {
                             app.popup.focus_next(GetKeyState(VK_SHIFT.0 as i32) < 0);
                             app.redraw_popup();
@@ -1639,8 +1673,10 @@ unsafe extern "system" fn popup_wnd_proc(
                         app.settings.invalidate();
                     }
                     PopupAction::Page(page) => {
-                        app.popup.set_page(page);
+                        app.popup.change_device_page(page);
+                        app.band.active_key = app.popup.active_key.clone();
                         app.redraw_popup();
+                        app.band.render(&app.gfx, &app.visible_items, &app.prefs);
                     }
                     PopupAction::ToggleItem(key) => {
                         if let Err(e) = app.prefs.update_and_save(|p| p.toggle_item(&key)) {
@@ -1651,32 +1687,22 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.sync_ui();
                         }
                     }
-                    PopupAction::SelectDevice(ref sec) if app.popup.active_key.as_ref() == Some(sec) => {}
-                    PopupAction::OpenSection(sec) | PopupAction::SelectDevice(sec) => {
-                        let _ = KillTimer(app.host_hwnd, TIMER_APP_PRIME);
-                        app.monitor.clear_apps();
-                        if app.monitor.sample_apps(&sec, &app.prefs) {
-                            let _ = SetTimer(app.host_hwnd, TIMER_APP_PRIME, 350, None);
-                        }
-                        app.popup.switch_section(sec, &app.gfx, &app.monitor, &app.weather, &app.power, &app.ai, &app.prefs);
+                    PopupAction::SelectDevice(key) => {
+                        app.popup.toggle_device(key);
                         app.band.active_key = app.popup.active_key.clone();
+                        app.redraw_popup();
                         app.band.render(&app.gfx, &app.visible_items, &app.prefs);
                     }
-                    PopupAction::ToggleHistoryMenu => {
-                        let current = app
-                            .popup
-                            .active_key
-                            .as_deref()
-                            .map_or(config::DEFAULT_HISTORY_SECS, |k| app.prefs.period_seconds(k));
-                        app.popup.toggle_history_menu(current);
+                    PopupAction::ToggleMenu(kind) => {
+                        app.popup.toggle_menu(kind, &app.monitor, &app.ai, &app.prefs);
                         app.redraw_popup();
                     }
-                    PopupAction::CloseHistoryMenu => {
-                        app.popup.close_history_menu();
+                    PopupAction::CloseMenu => {
+                        app.popup.close_menu();
                         app.redraw_popup();
                     }
                     PopupAction::SelectHistoryPeriod(key, next) => {
-                        app.popup.close_history_menu();
+                        app.popup.close_menu();
                         if let Err(e) = app.prefs.update_and_save(|p| {
                             p.history_seconds.insert(key.clone(), next);
                         }) {
@@ -1688,23 +1714,31 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.sync_ui();
                         }
                     }
-                    PopupAction::SelectGpu(idx) => {
-                        app.monitor.set_active_gpu(idx);
-                        app.sync_ui();
+                    PopupAction::SelectGpu(luid) => {
+                        app.popup.close_menu();
+                        if app.monitor.select_gpu_by_luid(&luid) {
+                            app.sync_ui();
+                        } else {
+                            app.redraw_popup();
+                        }
                     }
                     PopupAction::SelectDisk(id) => {
                         app.monitor.active_disk = id;
                         app.redraw_popup();
                     }
-                    PopupAction::SelectAiProvider(provider) => {
-                        app.ai.active_provider = Some(provider);
+                    PopupAction::SelectAiSubscription(selection) => {
+                        app.popup.close_menu();
+                        app.ai.active_subscription = Some(selection);
+                        app.popup.scroll_to_top();
                         app.redraw_popup();
                     }
                     PopupAction::SelectAiPeriod(period) => {
-                        app.ai.select_period(period, app.host_hwnd);
+                        app.popup.close_menu();
+                        app.ai.active_period = Some(period);
                         app.redraw_popup();
                     }
                     PopupAction::SelectAiMetric(metric) => {
+                        app.popup.close_menu();
                         app.ai.active_metric = metric;
                         app.redraw_popup();
                     }

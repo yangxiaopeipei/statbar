@@ -131,6 +131,7 @@ impl Forecast {
             .rposition(|t| t.as_str() <= self.current.time.as_str())
     }
 
+    #[allow(dead_code)]
     pub fn updated_hhmm(&self) -> String {
         if self.updated <= 0 {
             return "等待更新".into();

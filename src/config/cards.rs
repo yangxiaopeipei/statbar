@@ -72,20 +72,22 @@ pub fn popup_cards(key: &str) -> &'static [(&'static str, &'static str)] {
     match layout_key(key) {
         "system:CPU" => &[
             ("trend", "实时占用与趋势"),
-            ("cores", "核心占用"),
+            ("cores", "核心负载"),
             ("processes", "CPU 占用排行"),
             ("hardware", "处理器信息"),
         ],
         "system:MEM" => &[
-            ("memory", "内存使用"),
+            ("memory", "内存总览"),
+            ("trend", "占用历史"),
+            ("composition", "内存构成"),
             ("commit", "已提交内存"),
             ("processes", "内存占用排行"),
-            ("trend", "内存趋势"),
         ],
         "system:GPU" => &[
             ("trend", "实时占用与趋势"),
             ("vram", "显存使用"),
             ("engines", "图形引擎"),
+            ("hardware", "显卡信息"),
         ],
         "system:DISK" => &[
             ("trend", "读写速度与趋势"),
@@ -105,10 +107,9 @@ pub fn popup_cards(key: &str) -> &'static [(&'static str, &'static str)] {
             ("daily", "五日预报"),
         ],
         "power:pc" => &[
-            ("battery", "电量与健康度"),
-            ("watts", "实时功率"),
-            ("capacity", "供电与容量"),
-            ("devices", "外设电量"),
+            ("battery", "电量总览"),
+            ("watts", "电量或功耗历史"),
+            ("capacity", "电源与电池详情"),
         ],
         "power:@all" => &[],
         k if k.starts_with("power:") => &[
@@ -245,7 +246,7 @@ mod tests {
         assert!(p.card_visible("system:MEM", "memory"));
         assert_eq!(
             p.card_order("system:MEM"),
-            ["memory", "trend", "commit", "processes"]
+            ["memory", "trend", "composition", "commit", "processes"]
         );
         assert_eq!(p.process_count("system:MEM"), 6);
     }
@@ -289,7 +290,7 @@ mod tests {
             "power:pc":{"Order":["processes","capacity","watts"],"ProcessCount":8},
             "power:mouse":{"Order":["trend","info"]}
         }}"#).unwrap();
-        assert_eq!(p.card_order("power:pc"), ["battery", "capacity", "watts", "devices"]);
+        assert_eq!(p.card_order("power:pc"), ["battery", "capacity", "watts"]);
         assert_eq!(p.card_order("power:mouse"), ["device", "info"]);
         assert!(!p.card_visible("power:pc", "processes"));
         assert!(!p.card_visible("power:mouse", "trend"));

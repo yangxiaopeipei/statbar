@@ -317,7 +317,18 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 enum PollResult {
     Full(Instant, Snapshot),
-    Period(MagpiePeriod, Result<GatewayUsage, String>),
+    Detail(UsageRequest, Result<GatewayUsage, String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subscription {
+    Account(String),
+    All,
+}
+
+struct CachedUsage {
+    fetched: Instant,
+    result: Result<GatewayUsage, String>,
 }
 
 #[derive(Default)]
@@ -329,15 +340,14 @@ pub struct AiModule {
     pub week: Option<GatewayUsage>,
     pub month: Option<GatewayUsage>,
     pub all: Option<GatewayUsage>,
-    pub active_provider: Option<String>,
+    pub active_subscription: Option<Subscription>,
     pub active_period: Option<MagpiePeriod>,
     pub active_metric: AiActivityMetric,
-    period_errors: HashMap<MagpiePeriod, String>,
+    // Global usage continues to drive the taskbar and daily alerts independently of this cache.
+    detail_usage: HashMap<UsageRequest, CachedUsage>,
     polling: bool,
-    loading_period: Option<MagpiePeriod>,
-    queued_period: Option<MagpiePeriod>,
     next_poll: Option<Instant>,
-    alert_polled_at: Option<Instant>,
+    last_full_poll: Option<Instant>,
     pending: Arc<Mutex<Option<PollResult>>>,
 }
 
@@ -369,31 +379,13 @@ impl AiModule {
         }
     }
 
-    pub fn usage_for(&self, period: MagpiePeriod) -> Option<&GatewayUsage> {
+    fn global_usage(&self, period: MagpiePeriod) -> Option<&GatewayUsage> {
         match period {
             MagpiePeriod::Today => self.today(),
             MagpiePeriod::Week => self.week.as_ref(),
             MagpiePeriod::Month => self.month.as_ref(),
             MagpiePeriod::All => self.all.as_ref(),
         }
-    }
-
-    fn set_usage(&mut self, period: MagpiePeriod, usage: Option<GatewayUsage>) {
-        match period {
-            MagpiePeriod::Today => self.today = usage,
-            MagpiePeriod::Week => self.week = usage,
-            MagpiePeriod::Month => self.month = usage,
-            MagpiePeriod::All => self.all = usage,
-        }
-    }
-
-    pub fn period_error(&self, period: MagpiePeriod) -> Option<&str> {
-        self.period_errors.get(&period).map(String::as_str)
-    }
-
-    pub fn is_loading_period(&self, period: MagpiePeriod) -> bool {
-        self.loading_period == Some(period)
-            || (self.polling && self.loading_period.is_none() && self.usage_for(period).is_none())
     }
 
     pub fn gateway_reachable(&self) -> bool {
@@ -404,68 +396,101 @@ impl AiModule {
             || self.all.is_some()
     }
 
-    pub fn providers(&self) -> Vec<&str> {
-        let mut out = Vec::new();
-        for service in &self.services {
-            if quota_windows(service).is_empty() && service.balance.is_none() {
-                continue;
-            }
-            let p = service.provider_name();
-            if !p.is_empty() && !out.iter().any(|existing: &&str| existing.eq_ignore_ascii_case(p)) {
-                out.push(p);
-            }
-        }
-        out
+    pub fn subscriptions(&self) -> impl Iterator<Item = &Service> {
+        let now = now_unix();
+        self.services.iter().filter(move |s| s.available(now) && !s.provider_name().is_empty())
     }
 
-    pub fn resolve_provider(&self, section: &str) -> Option<&str> {
-        let providers = self.providers();
-        if let Some(ref active) = self.active_provider {
-            if let Some(&found) = providers.iter().find(|p| p.eq_ignore_ascii_case(active)) {
-                return Some(found);
-            }
-        }
-        if let Some(route) = section.rsplitn(3, ':').nth(2) {
-            if let Some(svc) = self.services.iter().find(|s| s.route() == route) {
-                let p = svc.provider_name();
-                if let Some(&found) = providers.iter().find(|cand| cand.eq_ignore_ascii_case(p)) {
-                    return Some(found);
+    fn routed_subscription(&self, section: &str) -> Option<&Service> {
+        let route = section.rsplitn(3, ':').nth(2)?;
+        self.subscriptions().find(|s| s.route() == route)
+    }
+
+    pub fn selected_service(&self, section: &str) -> Option<&Service> {
+        match &self.active_subscription {
+            Some(Subscription::All) => return None,
+            Some(Subscription::Account(id)) => {
+                if let Some(service) = self.subscriptions().find(|s| s.selection_id() == *id) {
+                    return Some(service);
                 }
             }
+            None => {}
         }
-        providers.first().copied()
+        self.routed_subscription(section).or_else(|| self.subscriptions().next())
     }
 
-    pub fn sync_provider_for_section(&mut self, section: &str) {
-        if let Some(route) = section.rsplitn(3, ':').nth(2) {
-            if let Some(svc) = self.services.iter().find(|s| s.route() == route) {
-                self.active_provider = Some(svc.provider_name().to_string());
+    pub fn sync_subscription_for_section(&mut self, section: &str) {
+        if let Some(service) = self.routed_subscription(section) {
+            self.active_subscription = Some(Subscription::Account(service.selection_id()));
+        }
+    }
+
+    pub fn select_global_usage(&mut self, period: MagpiePeriod) {
+        self.active_subscription = Some(Subscription::All);
+        self.active_period = Some(period);
+    }
+
+    pub fn usage_request(&self, section: &str) -> UsageRequest {
+        UsageRequest {
+            period: self.resolved_period(),
+            scope: self.selected_service(section).map_or(UsageScope::All, UsageScope::for_service),
+        }
+    }
+
+    fn cached(&self, request: &UsageRequest) -> Option<&CachedUsage> {
+        self.detail_usage.get(request).filter(|entry| {
+            request.period != MagpiePeriod::Today || entry.result.as_ref().ok().is_none_or(|r| {
+                r.requested_day == Some(Local::now().date_naive())
+            })
+        })
+    }
+
+    pub fn usage_for(&self, request: &UsageRequest) -> Option<&GatewayUsage> {
+        if request.scope == UsageScope::All {
+            if let Some(report) = self.global_usage(request.period) {
+                return Some(report);
             }
         }
+        self.cached(request)?.result.as_ref().ok()
     }
 
-    pub fn select_period(&mut self, period: MagpiePeriod, host_hwnd: HWND) {
-        self.active_period = Some(period);
-        if self.usage_for(period).is_some() {
-            return;
-        }
-        if self.polling {
-            self.queued_period = Some(period);
-            return;
-        }
-        self.spawn_period_fetch(period, host_hwnd);
+    pub fn detail_error(&self, request: &UsageRequest) -> Option<&str> {
+        self.cached(request)?.result.as_ref().err().map(String::as_str)
     }
 
-    fn spawn_period_fetch(&mut self, period: MagpiePeriod, host_hwnd: HWND) {
+    pub fn detail_loading(&self, request: &UsageRequest) -> bool {
+        self.polling && self.usage_for(request).is_none()
+    }
+
+    // Re-evaluate the visible selection after each completion. Rapid switches coalesce to
+    // the last request, without appending a queue or attributing a late response to a new account.
+    fn missing_request(&self, section: &str) -> Option<UsageRequest> {
+        if self.polling || !section.starts_with("ai:") {
+            return None;
+        }
+        let request = self.usage_request(section);
+        if request.scope == UsageScope::All &&
+            (!self.gateway_reachable() || self.global_usage(request.period).is_some()) {
+            return None;
+        }
+        let fresh = self.cached(&request).is_some_and(|entry|
+            self.last_full_poll.is_none_or(|last| entry.fetched >= last));
+        (!fresh).then_some(request)
+    }
+
+    pub fn request_detail(&mut self, section: &str, host_hwnd: HWND) {
+        if section.starts_with("ai:") && self.active_subscription.is_none() {
+            self.active_subscription = self.selected_service(section)
+                .map(|service| Subscription::Account(service.selection_id()));
+        }
+        let Some(request) = self.missing_request(section) else { return };
         self.polling = true;
-        self.loading_period = Some(period);
         let pending = Arc::clone(&self.pending);
         let raw_hwnd = host_hwnd.0 as isize;
         std::thread::spawn(move || {
-            let request = UsageRequest { scope: UsageScope::All, period };
             let res = magpie::read_period(&request);
             *pending.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PollResult::Period(period, res));
+                Some(PollResult::Detail(request, res));
             unsafe {
                 let _ = PostMessageW(
                     HWND(raw_hwnd as *mut c_void),
@@ -512,11 +537,11 @@ impl AiModule {
     }
 
     pub fn alert_polled_at(&self) -> Option<Instant> {
-        self.alert_polled_at
+        self.last_full_poll
     }
 
     pub fn is_loading(&self) -> bool {
-        self.polling && self.loading_period.is_none()
+        self.polling
     }
 
     pub fn poll_if_due(&mut self, host_hwnd: HWND, force: bool) {
@@ -524,13 +549,7 @@ impl AiModule {
             return;
         }
         self.polling = true;
-        self.loading_period = None;
-        let mut periods = vec![MagpiePeriod::Today, MagpiePeriod::Week];
-        if let Some(active) = self.active_period {
-            if !periods.contains(&active) {
-                periods.push(active);
-            }
-        }
+        let periods = [MagpiePeriod::Today, MagpiePeriod::Week];
         let pending = Arc::clone(&self.pending);
         let raw_hwnd = host_hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -551,7 +570,6 @@ impl AiModule {
 
     pub fn on_poll_done(&mut self) {
         self.polling = false;
-        self.loading_period = None;
         let result = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(result) = result {
             match result {
@@ -563,33 +581,23 @@ impl AiModule {
                     self.week = snapshot.week;
                     self.month = snapshot.month;
                     self.all = snapshot.all;
-                    self.period_errors.clear();
-                    self.alert_polled_at = Some(at);
+                    // Keep the preceding sample visible during refresh, for its exact scope only.
+                    let previous = self.last_full_poll;
+                    self.detail_usage.retain(|_, entry| previous.is_some_and(|last| entry.fetched >= last));
+                    self.last_full_poll = Some(at);
                     self.next_poll = Some(Instant::now() + POLL_INTERVAL);
                 }
-                PollResult::Period(period, res) => match res {
-                    Ok(report) => {
-                        self.set_usage(period, Some(report));
-                        self.period_errors.remove(&period);
-                    }
-                    Err(err) => {
-                        self.set_usage(period, None);
-                        self.period_errors.insert(period, err);
-                    }
-                },
+                PollResult::Detail(request, result) => {
+                    self.detail_usage.insert(request, CachedUsage { fetched: Instant::now(), result });
+                }
             }
         }
     }
 
-    pub fn flush_queued_period(&mut self, host_hwnd: HWND) {
-        if self.polling {
-            return;
-        }
-        if let Some(period) = self.queued_period.take() {
-            if self.usage_for(period).is_none() {
-                self.spawn_period_fetch(period, host_hwnd);
-            }
-        }
+    #[cfg(test)]
+    pub fn set_preview_report(&mut self, section: &str, report: GatewayUsage) {
+        let request = self.usage_request(section);
+        self.detail_usage.insert(request, CachedUsage { fetched: Instant::now(), result: Ok(report) });
     }
 }
 
@@ -613,6 +621,79 @@ mod tests {
             ["Cursor Models", "Other Models", "Total", "Other Models #2"]);
         assert_eq!(windows[1].key, "ai:CURSOR:0:2");
         assert_eq!(windows[3].key, "ai:CURSOR:0:4");
+    }
+
+    fn two_accounts() -> AiModule {
+        let mut ai = AiModule::new();
+        ai.services = magpie::parse_quotas(r#"{"data":[
+            {"provider":"codex","user":"first@example.com","windows":[{"name":"5h","remaining":63}]},
+            {"provider":"codex","user":"second@example.com","windows":[{"name":"5h","remaining":14}]}
+        ]}"#, &mut Vec::new()).unwrap();
+        ai.today = Some(GatewayUsage {
+            requested_day: Some(Local::now().date_naive()),
+            input: Some(100), output: Some(50), ..Default::default()
+        });
+        ai.connected = true;
+        ai
+    }
+
+    #[test]
+    fn quota_route_selects_one_account_and_late_replies_keep_their_own_scope() {
+        let mut ai = two_accounts();
+        let first = quota_windows(&ai.services[0])[0].key.clone();
+        let second = quota_windows(&ai.services[1])[0].key.clone();
+        ai.sync_subscription_for_section(&first);
+        let request = ai.missing_request(&first).unwrap();
+        assert!(ai.usage_for(&request).is_none());
+        ai.polling = true;
+        ai.sync_subscription_for_section(&second);
+        ai.active_period = Some(MagpiePeriod::Week);
+        ai.active_period = Some(MagpiePeriod::Month);
+        assert!(ai.missing_request(&second).is_none());
+        let mut result = ai.today.clone().unwrap();
+        result.input = Some(2);
+        *ai.pending.lock().unwrap() = Some(PollResult::Detail(request.clone(), Ok(result)));
+        ai.on_poll_done();
+        let latest = ai.missing_request(&second).unwrap();
+        assert_eq!(latest.period, MagpiePeriod::Month);
+        assert!(latest.scope != request.scope);
+        assert!(ai.usage_for(&latest).is_none());
+        assert_eq!(ai.usage_for(&request).unwrap().tokens(), Some(52));
+        assert_eq!(ai.today().unwrap().tokens(), Some(150));
+        assert!(ai.missing_request("system:GPU").is_none());
+        ai.active_period = None;
+        assert!(ai.usage_for(&ai.usage_request(&second)).is_none());
+        ai.select_global_usage(MagpiePeriod::Today);
+        assert_eq!(ai.usage_for(&ai.usage_request(&second)).unwrap().tokens(), Some(150));
+        ai.sync_subscription_for_section(&first);
+        assert!(ai.missing_request(&first).is_none());
+        assert_eq!(ai.usage_for(&ai.usage_request(&first)).unwrap().tokens(), Some(52));
+    }
+
+    #[test]
+    fn scoped_errors_are_isolated_retry_after_refresh_and_yesterday_is_not_today() {
+        let mut ai = two_accounts();
+        let key = "ai:@overview";
+        let request = ai.usage_request(key);
+        let mut yesterday = ai.today.clone().unwrap();
+        yesterday.requested_day = Local::now().date_naive().pred_opt();
+        ai.set_preview_report(key, yesterday);
+        assert!(ai.usage_for(&request).is_none());
+        assert!(ai.missing_request(key).is_some());
+        *ai.pending.lock().unwrap() = Some(PollResult::Detail(request.clone(), Err("不可用".into())));
+        ai.on_poll_done();
+        assert_eq!(ai.detail_error(&request), Some("不可用"));
+        assert!(ai.missing_request(key).is_none());
+        assert!(ai.usage_for(&request).is_none());
+        ai.active_subscription = Some(Subscription::Account(ai.services[1].selection_id()));
+        assert!(ai.detail_error(&ai.usage_request(key)).is_none());
+        ai.active_subscription = None;
+        let snapshot = Snapshot {
+            services: ai.services.clone(), connected: true, today: ai.today.clone(), ..Default::default()
+        };
+        *ai.pending.lock().unwrap() = Some(PollResult::Full(Instant::now(), snapshot));
+        ai.on_poll_done();
+        assert!(ai.missing_request(key).is_some());
     }
 
     #[test]
