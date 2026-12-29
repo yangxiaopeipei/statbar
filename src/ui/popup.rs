@@ -2164,7 +2164,11 @@ mod navigation_tests {
                         country_code: Some("US".into()),
                         location: Some("Los Angeles · ExampleNet".into()),
                     }),
-                    v6: Some("2001:db8:abc1:23de:45fa:678b:cdef:1234".parse().unwrap()),
+                    v6: Some(crate::monitor::network::IpEndpoint {
+                        ip: "2001:db8:abc1:23de:45fa:678b:cdef:1234".parse().unwrap(),
+                        country_code: Some("US".into()),
+                        location: Some("Los Angeles · ExampleNet".into()),
+                    }),
                 },
             );
         }

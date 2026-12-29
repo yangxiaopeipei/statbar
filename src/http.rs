@@ -288,7 +288,8 @@ pub fn get_text(url: &str, timeout_ms: i32, max_bytes: usize) -> Result<String, 
 
 /// Fetches a UTF-8 response body bypassing Windows system proxy settings.
 pub fn get_text_direct(url: &str, timeout_ms: i32, max_bytes: usize) -> Result<String, HttpError> {
-    get_text_internal(url, "Accept: application/json\r\n", timeout_ms, max_bytes, true, |_| true)
+    // Some direct-IP endpoints (e.g. myip.ipip.net WAF) reject `Accept: application/json` over WinHTTP.
+    get_text_internal(url, "Accept: */*\r\n", timeout_ms, max_bytes, true, |_| true)
         .map_err(|e| HttpError(e.to_string()))
 }
 

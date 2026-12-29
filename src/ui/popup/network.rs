@@ -286,29 +286,27 @@ impl PublicRow<'_> {
     }
 }
 
-// Measure and draw the same set of unique addresses. A direct connection often
-// returns the same IP through both lookups, with metadata on only one result.
+// Label the probe, not a guessed network route. Only identical IPs share metadata.
 fn public_rows(ips: Option<&PublicIps>) -> Vec<PublicRow<'_>> {
     let Some(ips) = ips else { return Vec::new() };
     let mut rows: Vec<PublicRow<'_>> = Vec::with_capacity(3);
-    for (label, endpoint) in [("直连 IP", &ips.direct), ("出口 IPv4", &ips.v4)] {
+    for (direct, endpoint) in [(true, &ips.direct), (false, &ips.v4), (false, &ips.v6)] {
         let Some(ep) = endpoint else { continue };
         let country = ep.country_code.as_deref().filter(|s| !s.is_empty());
         let location = ep.location.as_deref().filter(|s| !s.is_empty());
         if let Some(row) = rows.iter_mut().find(|r| r.ip == ep.ip) {
-            row.label = "直连与出口";
+            row.label = if ep.ip.is_ipv4() { "公网 IPv4" } else { "公网 IPv6" };
             row.country = row.country.or(country);
             row.location = row.location.or(location);
-        } else {
-            rows.push(PublicRow { label, ip: ep.ip, country, location });
+            continue;
         }
-    }
-    if let Some(ip) = ips.v6 {
-        if let Some(row) = rows.iter_mut().find(|r| r.ip == ip) {
-            row.label = "直连与出口";
-        } else {
-            rows.push(PublicRow { label: "出口 IPv6", ip, country: None, location: None });
-        }
+        let label = match (direct, ep.ip.is_ipv4()) {
+            (true, true) => "直连 IPv4",
+            (true, false) => "直连 IPv6",
+            (false, true) => "出口 IPv4",
+            (false, false) => "出口 IPv6",
+        };
+        rows.push(PublicRow { label, ip: ep.ip, country, location });
     }
     rows
 }
@@ -687,11 +685,8 @@ impl View<'_, '_> {
         let pending = state.public_pending();
         let results = state.public_ips();
         let addresses = public_rows(results);
-        let mode = state.proxy_mode();
         let meta = if addresses.is_empty() && results.is_some() && !pending {
             "查询失败"
-        } else if mode.is_proxied() {
-            mode.label()
         } else {
             ""
         };
@@ -922,18 +917,42 @@ mod tests {
     #[test]
     fn public_addresses_merge_metadata_and_copy_each_unique_ip_once() {
         let v4 = "198.51.100.240".parse::<IpAddr>().unwrap();
+        let v4_proxy = "203.0.113.10".parse::<IpAddr>().unwrap();
         let v6 = "2001:db8:abcd:1111:2222:3333:4444:5555".parse::<IpAddr>().unwrap();
         let bare = |ip| IpEndpoint { ip, country_code: None, location: None };
         let same_v4 = PublicIps {
             direct: Some(IpEndpoint { country_code: Some("CN".into()), ..bare(v4) }),
             v4: Some(IpEndpoint { location: Some("福建 厦门".into()), ..bare(v4) }),
-            v6: Some(v6),
+            v6: Some(bare(v6)),
         };
         let rows = public_rows(Some(&same_v4));
         assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "公网 IPv4");
         assert_eq!(rows[0].country, Some("CN"));
         assert_eq!(rows[0].location, Some("福建 厦门"));
-        let same_v6 = PublicIps { direct: Some(bare(v6)), v4: None, v6: Some(v6) };
+        assert_eq!(rows[1].label, "出口 IPv6");
+
+        let split = PublicIps {
+            direct: Some(IpEndpoint { country_code: Some("CN".into()), location: Some("福建 厦门 · 联通".into()), ..bare(v4) }),
+            v4: Some(IpEndpoint { country_code: Some("US".into()), location: Some("Los Angeles · DMIT".into()), ..bare(v4_proxy) }),
+            v6: Some(IpEndpoint { country_code: Some("US".into()), location: Some("Los Angeles · DMIT".into()), ..bare(v6) }),
+        };
+        let split_rows = public_rows(Some(&split));
+        assert_eq!(
+            split_rows.iter().map(|r| r.label).collect::<Vec<_>>(),
+            ["直连 IPv4", "出口 IPv4", "出口 IPv6"]
+        );
+        let same_country = PublicIps {
+            v6: Some(IpEndpoint { country_code: Some("CN".into()), ..bare(v6) }),
+            ..split
+        };
+        assert_eq!(public_rows(Some(&same_country))[2].label, "出口 IPv6");
+        let dual_stack = PublicIps { direct: Some(bare(v6)), v4: Some(bare(v4)), v6: None };
+        assert_eq!(public_rows(Some(&dual_stack)).iter().map(|r| r.label).collect::<Vec<_>>(),
+            ["直连 IPv6", "出口 IPv4"]);
+
+        let same_v6 = PublicIps { direct: Some(bare(v6)), v4: None, v6: Some(bare(v6)) };
+        assert_eq!(public_rows(Some(&same_v6))[0].label, "公网 IPv6");
         let only_exit = PublicIps { v4: Some(bare(v4)), ..Default::default() };
         let prefs = Prefs::default();
         let mut monitor = MonitorModule::new();

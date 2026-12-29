@@ -295,6 +295,10 @@ impl AppState {
     }
 
     fn sync_network(&mut self, force: bool, public_ip: bool) {
+        self.sync_network_parts(force, force, public_ip);
+    }
+
+    fn sync_network_parts(&mut self, force_adapters: bool, force_services: bool, public_ip: bool) {
         let open = self.popup.active_key.as_deref() == Some("system:NET");
         let details = open && self.prefs.card_visible("system:NET", "interfaces");
         let quality = open && self.prefs.card_visible("system:NET", "quality");
@@ -306,12 +310,12 @@ impl AppState {
         network.set_details_enabled(details);
         if quality {
             network.sync_services(self.host_hwnd, &self.prefs.network_services,
-                &self.prefs.custom_services, force && !public_ip, self.prefs.service_interval_secs);
+                &self.prefs.custom_services, force_services, self.prefs.service_interval_secs);
         } else {
             network.clear_private();
         }
         let query_public = quality && (public_ip || network.needs_auto_public());
-        network.poll(self.host_hwnd, force, query_public);
+        network.poll(self.host_hwnd, force_adapters, query_public);
     }
 
     fn tick_background_modules(&mut self) {
@@ -1624,7 +1628,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         match app.popup.active_key.as_deref() {
                             Some("weather") => app.weather.poll_if_due(app.host_hwnd, &app.prefs, true),
                             Some("system:NET") => {
-                                app.sync_network(true, false);
+                                app.sync_network(true, true);
                                 app.redraw_popup();
                             }
                             Some(k) if k.starts_with("power:") => app.power.poll_if_due(app.host_hwnd, true),
@@ -1705,7 +1709,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         app.redraw_popup();
                     }
                     PopupAction::RefreshNetwork(public_ip) => {
-                        app.sync_network(true, public_ip);
+                        app.sync_network_parts(false, !public_ip, public_ip);
                         app.redraw_popup();
                     }
                     PopupAction::SelectAdapter(luid) => {

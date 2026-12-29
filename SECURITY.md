@@ -8,7 +8,7 @@
 - **本地存储**使用 `%LOCALAPPDATA%\StatBar\`，可通过环境变量 `STATBAR_CONFIG_DIR` 指定独立目录。该目录保存设置 `settings.json`、天气缓存 `weather.json` 和更新检查状态 `update.json`。性能历史 `history.json` 包含带时间戳的 CPU、内存、GPU、磁盘和网速采样，以及 GPU 和磁盘标识。异常配置在首次写入修复值前会自动备份为 `settings.json.bak`。若原文件不可读或备份失败，不会覆盖原件。
 - **网络访问边界**：
   - **天气**：向 Open-Meteo（`api.open-meteo.com`、`geocoding-api.open-meteo.com`）请求城市地理编码与天气预报数据。
-  - **公网 IP 查询**在打开网络详情且「网络诊断」卡片可见时执行一次，也可手动重新查询。直连出口绕过系统代理请求 `myip.ipip.net/json`，双栈或失败时回退至 `ddns.oray.com/checkip`。代理或 TUN 出口通过 `api-ipv4.ip.sb/geoip`、`api.ipify.org`、`api6.ipify.org` 查询。关闭详情或隐藏卡片后清除结果。
+  - **公网 IP 查询**在打开网络详情且「网络诊断」卡片可见时执行一次，也可手动重新查询。「直连」查询绕过 Windows 系统代理请求 `myip.ipip.net/json`，未取得 IPv4 时再尝试 `ddns.oray.com/checkip`。「出口」查询遵循系统设置，分别请求 `api-ipv4.ip.sb/geoip` 和 `api-ipv6.ip.sb/geoip`，失败时回退至 `api.ipify.org` 和 `api6.ipify.org`。标签表示查询方式，不代表流量一定经过或绕过 VPN、TUN 或代理。归属地仅取自同一 IP 的查询结果，不将直连 IP 另行发送给归属地服务。关闭详情或隐藏卡片后清除结果。
   - **服务状态**的预设站点默认关闭，使用 HTTPS。预设为 `www.google.com`、`github.com`、`chatgpt.com`、`claude.ai`、`gemini.google.com`、`www.bilibili.com`、`www.baidu.com`、`www.taobao.com` 和 `www.jd.com`。
   - **自定义地址**保存在本机 `settings.json`，添加后默认启用。地址默认使用 HTTPS，显式输入 `http://` 时使用明文 HTTP。不接受含账号密码、查询参数或片段的地址。请勿在路径中放入密钥等敏感信息。
   - 「网络诊断」卡片可见时，打开网络详情、启用或更改测速地址、手动刷新会触发对应的 HEAD 请求。自动测速默认关闭，选择间隔后会按设定周期重复请求已启用的服务。服务检测遵循系统代理设置，不跟随重定向，不读取网页正文。关闭详情或隐藏卡片后停止定时请求并清除结果。

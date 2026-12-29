@@ -27,7 +27,7 @@ use windows::Win32::Networking::WinSock::{
     SOCKADDR_IN6, SOCKET_ADDRESS,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY,
     HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -73,7 +73,7 @@ pub struct IpEndpoint {
 pub struct PublicIps {
     pub direct: Option<IpEndpoint>,
     pub v4: Option<IpEndpoint>,
-    pub v6: Option<IpAddr>,
+    pub v6: Option<IpEndpoint>,
 }
 
 #[derive(Clone, Copy)]
@@ -155,38 +155,6 @@ impl ServiceCheck {
         }) {
             self.status = ServiceStatus::Failed;
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyMode {
-    Direct,
-    SystemProxy,
-    Tun,
-    TunAndSystemProxy,
-}
-
-impl ProxyMode {
-    fn resolve(tun_up: bool, system_proxy: bool) -> Self {
-        match (tun_up, system_proxy) {
-            (true, true) => Self::TunAndSystemProxy,
-            (true, false) => Self::Tun,
-            (false, true) => Self::SystemProxy,
-            (false, false) => Self::Direct,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Direct => "直连",
-            Self::SystemProxy => "系统代理",
-            Self::Tun => "TUN 模式",
-            Self::TunAndSystemProxy => "TUN + 代理",
-        }
-    }
-
-    pub fn is_proxied(self) -> bool {
-        !matches!(self, Self::Direct)
     }
 }
 
@@ -398,7 +366,7 @@ impl NetworkInfo {
                 let (direct, v4, v6) = std::thread::scope(|scope| {
                     let direct = scope.spawn(|| {
                         (!canceled.load(Ordering::Relaxed))
-                            .then(direct_lookup)
+                            .then(|| direct_lookup(crate::http::get_text_direct))
                             .flatten()
                     });
                     let v4 = scope.spawn(|| {
@@ -408,7 +376,7 @@ impl NetworkInfo {
                     });
                     let v6 = scope.spawn(|| {
                         (!canceled.load(Ordering::Relaxed))
-                            .then(|| public_lookup("https://api6.ipify.org/", false))
+                            .then(egress_v6_lookup)
                             .flatten()
                     });
                     (
@@ -469,14 +437,6 @@ impl NetworkInfo {
         self.public_requested || self.public_job.pending()
     }
 
-    pub fn proxy_mode(&self) -> ProxyMode {
-        let tun_up = self.adapters().is_some_and(|list| {
-            list.iter()
-                .any(|a| a.up && matches!(a.kind, "隧道" | "虚拟网卡"))
-        });
-        ProxyMode::resolve(tun_up, system_proxy_enabled())
-    }
-
     pub fn set_details_enabled(&mut self, enabled: bool) {
         if !enabled {
             self.details = None;
@@ -525,72 +485,20 @@ impl NetworkInfo {
     }
 }
 
-fn system_proxy_enabled() -> bool {
-    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-    let mut enable = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    let proxy_on = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey,
-            w!("ProxyEnable"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut enable).cast()),
-            Some(&mut size),
-        ) == ERROR_SUCCESS
-            && enable != 0
-    };
-    if proxy_on {
-        return true;
-    }
-    let mut buf = [0u16; 256];
-    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey,
-            w!("AutoConfigURL"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut bytes),
-        ) == ERROR_SUCCESS
-            && buf.iter().take_while(|&&c| c != 0).any(|&c| c > b' ' as u16)
-    }
-}
-
-fn direct_lookup() -> Option<IpEndpoint> {
-    // Bypass Windows system proxy and query CN-routed services so split-tunnel rules send it DIRECT.
-    let ipip = crate::http::get_text_direct("https://myip.ipip.net/json", 2600, 1024)
+fn direct_lookup(
+    mut get: impl FnMut(&str, i32, usize) -> Result<String, crate::http::HttpError>,
+) -> Option<IpEndpoint> {
+    let primary = get("https://myip.ipip.net/json", 2600, 1024)
         .ok()
         .and_then(|body| parse_ipip_json(&body));
-    if let Some(ep) = ipip.as_ref().filter(|e| e.ip.is_ipv4()) {
-        return Some(ep.clone());
+    if primary.as_ref().is_some_and(|ep| ep.ip.is_ipv4()) {
+        return primary;
     }
-    // On dual-stack connections myip.ipip.net may return IPv6; prefer IPv4 from oray while keeping
-    // ipip's richer region/ISP metadata when available.
-    let oray_v4 = crate::http::get_text_direct("https://ddns.oray.com/checkip", 2600, 256)
+    // Prefer IPv4, but never transfer a different address's location or forward the direct IP.
+    get("https://ddns.oray.com/checkip", 2600, 256)
         .ok()
-        .and_then(|body| parse_oray_checkip(&body));
-    merge_direct_prefer_v4(ipip, oray_v4)
-}
-
-fn merge_direct_prefer_v4(
-    ipip: Option<IpEndpoint>,
-    oray_v4: Option<IpEndpoint>,
-) -> Option<IpEndpoint> {
-    match (ipip, oray_v4) {
-        (Some(ep), _) if ep.ip.is_ipv4() => Some(ep),
-        (Some(meta), Some(v4)) => Some(IpEndpoint {
-            ip: v4.ip,
-            country_code: meta.country_code,
-            location: meta.location,
-        }),
-        (Some(v6), None) => Some(v6),
-        (None, Some(v4)) => Some(v4),
-        (None, None) => None,
-    }
+        .and_then(|body| parse_oray_checkip(&body))
+        .or(primary)
 }
 
 fn parse_oray_checkip(body: &str) -> Option<IpEndpoint> {
@@ -607,11 +515,24 @@ fn parse_oray_checkip(body: &str) -> Option<IpEndpoint> {
 
 fn egress_v4_lookup() -> Option<IpEndpoint> {
     if let Ok(body) = crate::http::get_text("https://api-ipv4.ip.sb/geoip", 2600, 2048) {
-        if let Some(endpoint) = parse_ipsb_geoip(&body) {
+        if let Some(endpoint) = parse_ipsb_geoip_family(&body, true) {
             return Some(endpoint);
         }
     }
     public_lookup("https://api.ipify.org/", true).map(|ip| IpEndpoint {
+        ip,
+        country_code: None,
+        location: None,
+    })
+}
+
+fn egress_v6_lookup() -> Option<IpEndpoint> {
+    if let Ok(body) = crate::http::get_text("https://api-ipv6.ip.sb/geoip", 2600, 2048) {
+        if let Some(endpoint) = parse_ipsb_geoip_family(&body, false) {
+            return Some(endpoint);
+        }
+    }
+    public_lookup("https://api6.ipify.org/", false).map(|ip| IpEndpoint {
         ip,
         country_code: None,
         location: None,
@@ -708,9 +629,14 @@ fn parse_ipip_json(body: &str) -> Option<IpEndpoint> {
     })
 }
 
+#[cfg(test)]
 fn parse_ipsb_geoip(body: &str) -> Option<IpEndpoint> {
+    parse_ipsb_geoip_family(body, true)
+}
+
+fn parse_ipsb_geoip_family(body: &str, v4: bool) -> Option<IpEndpoint> {
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
-    let ip = parse_public_ip(val.get("ip")?.as_str()?, true)?;
+    let ip = parse_public_ip(val.get("ip")?.as_str()?, v4)?;
     let city = val
         .get("city")
         .and_then(|v| v.as_str())
@@ -1446,27 +1372,6 @@ mod tests {
                 location: None,
             })
         );
-        let meta_v6 = IpEndpoint {
-            ip: "2001:4860::1".parse().unwrap(),
-            country_code: Some("CN".into()),
-            location: Some("福建 厦门 · 联通".into()),
-        };
-        let oray_v4 = IpEndpoint {
-            ip: Ipv4Addr::new(36, 251, 238, 10).into(),
-            country_code: None,
-            location: None,
-        };
-        assert_eq!(
-            merge_direct_prefer_v4(Some(meta_v6.clone()), Some(oray_v4.clone())),
-            Some(IpEndpoint {
-                ip: Ipv4Addr::new(36, 251, 238, 10).into(),
-                country_code: Some("CN".into()),
-                location: Some("福建 厦门 · 联通".into()),
-            })
-        );
-        assert_eq!(merge_direct_prefer_v4(Some(meta_v6.clone()), None), Some(meta_v6));
-        assert_eq!(merge_direct_prefer_v4(None, Some(oray_v4.clone())), Some(oray_v4));
-        assert_eq!(merge_direct_prefer_v4(None, None), None);
         assert!(parse_ipip_json(r#"{"ret":"err","data":{"ip":"36.251.238.10"}}"#).is_none());
         assert!(parse_ipip_json(r#"{"ret":"ok","data":{"ip":"192.168.1.1","location":[]}}"#).is_none());
         assert_eq!(
@@ -1481,10 +1386,14 @@ mod tests {
             parse_ipsb_geoip(r#"{"ip":"2001:4860::1","country_code":"US"}"#),
             None
         );
-        assert_eq!(ProxyMode::resolve(false, false).label(), "直连");
-        assert_eq!(ProxyMode::resolve(false, true).label(), "系统代理");
-        assert_eq!(ProxyMode::resolve(true, false).label(), "TUN 模式");
-        assert_eq!(ProxyMode::resolve(true, true).label(), "TUN + 代理");
+        assert_eq!(
+            parse_ipsb_geoip_family(r#"{"ip":"2001:4860::1","city":"Los Angeles","country_code":"us","isp":"DMIT"}"#, false),
+            Some(IpEndpoint {
+                ip: "2001:4860::1".parse().unwrap(),
+                country_code: Some("US".into()),
+                location: Some("Los Angeles · DMIT".into()),
+            })
+        );
         assert_eq!(
             address_text("[fe80::1%19]:0".parse().unwrap()),
             "fe80::1%19"
@@ -1492,6 +1401,31 @@ mod tests {
         assert_eq!(wifi_band(2_412_000), Some("2.4 GHz"));
         assert_eq!(wifi_band(5_955_000), Some("6 GHz"));
         assert_eq!(wifi_band(0), None);
+    }
+
+    #[test]
+    fn direct_lookup_only_uses_fixed_urls_and_keeps_metadata_with_its_address() {
+        let v6 = r#"{"ret":"ok","data":{"ip":"2001:4860::1","location":["中国","福建"]}}"#;
+        let v4 = "Current IP Address: 36.251.238.10";
+        for (first, fallback, expected) in [
+            (v6, v4, parse_oray_checkip(v4)),
+            ("", v4, parse_oray_checkip(v4)),
+            (v6, "", parse_ipip_json(v6)),
+            ("", "", None),
+        ] {
+            let mut calls = Vec::new();
+            let result = direct_lookup(|url, _, _| {
+                calls.push(url.to_owned());
+                Ok(if calls.len() == 1 { first } else { fallback }.to_owned())
+            });
+            assert_eq!(calls, ["https://myip.ipip.net/json", "https://ddns.oray.com/checkip"]);
+            assert_eq!(result, expected);
+        }
+        let primary = r#"{"ret":"ok","data":{"ip":"1.1.1.1"}}"#;
+        assert_eq!(direct_lookup(|url, _, _| {
+            assert_eq!(url, "https://myip.ipip.net/json");
+            Ok(primary.to_owned())
+        }), parse_ipip_json(primary));
     }
 
     #[test]
