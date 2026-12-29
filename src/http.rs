@@ -116,9 +116,8 @@ fn open_request(
     path_z.push(0);
 
     let secure = comps.nScheme.0 == 2; // INTERNET_SCHEME_HTTPS
-    let access = if bypass_proxy
-        || host_buf[..host_len].iter().copied().eq("127.0.0.1".encode_utf16())
-    {
+    let loopback = host_buf[..host_len].iter().copied().eq("127.0.0.1".encode_utf16());
+    let access = if bypass_proxy || loopback {
         WINHTTP_ACCESS_TYPE_NO_PROXY
     } else {
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
@@ -178,10 +177,10 @@ fn open_request(
         return Err(HttpRequestError::Message("WinHttpOpenRequest 失败".into()));
     }
 
-    // A service check measures only the selected host, even if it redirects to a login page.
+    // Keep local gateway queries (including the account selector) on loopback.
     let redirect_policy = match method {
-        Method::Get => WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-        Method::Head => WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        Method::Get if !loopback => WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+        _ => WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
     };
     unsafe {
         WinHttpSetOption(
@@ -495,6 +494,29 @@ mod tests {
         assert_eq!(server.join().unwrap(), "HEAD /status/API-v1 HTTP/1.1");
         assert!(ms >= 1);
         assert_eq!(code, 302);
+    }
+
+    #[test]
+    fn local_usage_get_does_not_follow_redirects_or_rewrite_account_filters() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let path = "/v1/magpie/usage?period=7d&provider=codex&account=a%2Bb%40example.com";
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut lines = BufReader::new(&stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() { break; }
+            }
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            request
+        });
+        let response = get_text_with_headers(&url, "", 2000, 1024);
+        assert_eq!(server.join().unwrap(), format!("GET {path} HTTP/1.1"));
+        assert!(matches!(response, Err(HttpRequestError::Status(302))));
     }
 
     #[test]

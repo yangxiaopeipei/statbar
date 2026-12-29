@@ -5,9 +5,10 @@ use serde::Deserialize;
 
 use super::model::{now_unix, Quota, Service};
 use crate::crypto::sha256_hex_prefix8;
-use crate::http::{get_text, DEFAULT_MAX_BYTES};
+use crate::http::{get_text, percent_encode, DEFAULT_MAX_BYTES};
 
 const QUOTAS_ENDPOINT: &str = "http://127.0.0.1:3425/v1/magpie/quotas";
+const USAGE_ENDPOINT: &str = "http://127.0.0.1:3425/v1/magpie/usage";
 const MAX_VALID_TIMESTAMP: i64 = 253_402_300_799;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -47,6 +48,44 @@ impl MagpiePeriod {
             Self::Month => "近 30 天",
             Self::All => "累计",
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum UsageScope {
+    All,
+    Subscription { provider: String, account: Option<String> },
+}
+
+impl UsageScope {
+    pub fn for_service(service: &Service) -> Self {
+        let provider = if service.usage_provider.is_empty() {
+            service.provider_name().to_ascii_lowercase()
+        } else {
+            service.usage_provider.clone()
+        };
+        Self::Subscription { provider, account: service.user.clone() }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct UsageRequest {
+    pub scope: UsageScope,
+    pub period: MagpiePeriod,
+}
+
+impl UsageRequest {
+    fn url(&self) -> String {
+        let mut url = format!("{USAGE_ENDPOINT}?period={}", self.period.query());
+        if let UsageScope::Subscription { provider, account } = &self.scope {
+            url.push_str("&provider=");
+            url.push_str(&percent_encode(provider));
+            if let Some(user) = account {
+                url.push_str("&account=");
+                url.push_str(&percent_encode(user));
+            }
+        }
+        url
     }
 }
 
@@ -138,7 +177,7 @@ impl UsagePoint {
     pub fn model_label(&self) -> String {
         let model = self.model.as_deref().unwrap_or("").trim();
         match self.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(provider) if !model.is_empty() => format!("{provider} · {model}"),
+            Some(provider) if !model.is_empty() => format!("{} · {model}", provider_display(provider)),
             _ => model.to_string(),
         }
     }
@@ -167,6 +206,14 @@ pub struct GatewayUsage {
 }
 
 impl GatewayUsage {
+    pub fn is_empty(&self) -> bool {
+        self.calls == Some(0)
+            && self.input.unwrap_or(0) == 0 && self.output.unwrap_or(0) == 0
+            && self.cache_read.unwrap_or(0) == 0 && self.cache_write.unwrap_or(0) == 0
+            && self.cost.unwrap_or(0.0) == 0.0 && self.models.is_empty()
+            && self.series.iter().all(|p| p.calls.unwrap_or(0) == 0 && p.tokens().unwrap_or(0) == 0)
+    }
+
     pub fn tokens(&self) -> Option<i64> {
         token_total(self.input, self.output)
     }
@@ -283,10 +330,10 @@ pub fn read_periods(periods: &[MagpiePeriod]) -> Snapshot {
     )
 }
 
-pub fn read_period(period: MagpiePeriod) -> Result<GatewayUsage, String> {
+pub fn read_period(request: &UsageRequest) -> Result<GatewayUsage, String> {
     read_period_with(
-        period,
-        |url| get_text(url, 2500, DEFAULT_MAX_BYTES).map_err(|e| e.0),
+        request,
+        |url| get_text(url, 2500, DEFAULT_MAX_BYTES).map_err(|_| "用量读取失败，请刷新重试".to_owned()),
         || Local::now().date_naive(),
     )
 }
@@ -300,14 +347,16 @@ pub(crate) fn read_with(
 }
 
 pub(crate) fn read_period_with(
-    period: MagpiePeriod,
+    request: &UsageRequest,
     mut get: impl FnMut(&str) -> Result<String, String>,
     local_day: impl FnOnce() -> NaiveDate,
 ) -> Result<GatewayUsage, String> {
-    let day = (period == MagpiePeriod::Today).then(local_day);
-    let url = format!("http://127.0.0.1:3425/v1/magpie/usage?period={}", period.query());
-    let raw = get(&url)?;
-    let mut report = parse_gateway_usage(&raw, period.query())?;
+    let day = (request.period == MagpiePeriod::Today).then(local_day);
+    let raw = get(&request.url())?;
+    let mut report = parse_gateway_usage(&raw, request.period.query())?;
+    if let UsageScope::Subscription { provider, account } = &request.scope {
+        validate_scope(&raw, &report, provider, account.as_deref())?;
+    }
     report.requested_day = day;
     Ok(report)
 }
@@ -342,7 +391,7 @@ pub(crate) fn read_periods_with(
         } else {
             None
         };
-        let url = format!("http://127.0.0.1:3425/v1/magpie/usage?period={}", period.query());
+        let url = UsageRequest { scope: UsageScope::All, period }.url();
         match get(&url).and_then(|raw| parse_gateway_usage(&raw, period.query())) {
             Ok(mut report) => {
                 report.requested_day = day;
@@ -376,6 +425,57 @@ pub(crate) fn read_periods_with(
         }
     }
     result
+}
+
+// Some gateway versions may ignore a filter. Check the returned attribution before
+// displaying totals or time buckets, which cannot be separated by filtering the model list.
+fn validate_scope(
+    raw: &str,
+    report: &GatewayUsage,
+    provider: &str,
+    account: Option<&str>,
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Identity {
+        provider: String,
+        account: Option<String>,
+        input: Option<i64>,
+        output: Option<i64>,
+        calls: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    struct Attribution {
+        #[serde(default)]
+        providers: Vec<Identity>,
+        #[serde(default)]
+        accounts: Vec<Identity>,
+    }
+    let mismatch = "无法核对当前订阅用量，请刷新重试";
+    let data: Attribution = serde_json::from_str(raw).map_err(|_| mismatch.to_owned())?;
+    let same_provider = |p: &str| p.eq_ignore_ascii_case(provider);
+    if data.providers.iter().chain(&data.accounts).any(|p| !same_provider(&p.provider))
+        || report.models.iter().any(|m| m.provider.as_deref().is_some_and(|p| !same_provider(p)))
+    {
+        return Err(mismatch.into());
+    }
+    if report.is_empty() {
+        return Ok(());
+    }
+    let totals = if let Some(user) = account {
+        match data.accounts.as_slice() {
+            [row] if row.account.as_deref() == Some(user) => row,
+            _ => return Err(mismatch.into()),
+        }
+    } else {
+        match data.providers.as_slice() {
+            [row] => row,
+            _ => return Err(mismatch.into()),
+        }
+    };
+    if report.calls != totals.calls || report.input != totals.input || report.output != totals.output {
+        return Err(mismatch.into());
+    }
+    Ok(())
 }
 
 fn parse_gateway_usage(raw: &str, expected: &str) -> Result<GatewayUsage, String> {
@@ -616,6 +716,7 @@ pub fn parse_quotas(raw: &str, _warnings: &mut Vec<String>) -> Result<Vec<Servic
             let reset_until = earliest_reset_until(a.resets.as_ref());
             let mut svc = Service {
                 provider: group_name.clone(),
+                usage_provider: a.provider.as_deref().unwrap_or_default().trim().to_owned(),
                 name,
                 alias: clean_opt(a.alias, 64),
                 plan: clean_opt(a.plan, 80),
@@ -859,7 +960,7 @@ mod tests {
     #[test]
     fn reads_30d_and_all_periods() {
         let rep = read_period_with(
-            MagpiePeriod::Month,
+            &UsageRequest { scope: UsageScope::All, period: MagpiePeriod::Month },
             |url| {
                 assert_eq!(url, "http://127.0.0.1:3425/v1/magpie/usage?period=30d");
                 Ok(r#"{"period":"30d","bucket":"day","input":10,"output":20,"calls":1,"cost":0.01}"#.into())
@@ -869,5 +970,67 @@ mod tests {
         .unwrap();
         assert_eq!(rep.tokens(), Some(30));
         assert_eq!(rep.bucket_kind(), "day");
+    }
+
+    #[test]
+    fn scoped_usage_uses_raw_provider_and_url_encoded_user_not_display_name() {
+        let services = parse_quotas(
+            r#"{"data":[{"provider":"agy-cli","user":"a+b&x@example.com","alias":"工作","balance":"$1"}]}"#,
+            &mut vec![],
+        ).unwrap();
+        assert_eq!(services[0].provider_name(), "Antigravity");
+        let request = UsageRequest {
+            period: MagpiePeriod::Week,
+            scope: UsageScope::for_service(&services[0]),
+        };
+        let report = read_period_with(&request, |url| {
+            assert_eq!(url, "http://127.0.0.1:3425/v1/magpie/usage?period=7d&provider=agy-cli&account=a%2Bb%26x%40example.com");
+            Ok(r#"{
+                "period":"7d","input":40,"output":12,"calls":2,
+                "accounts":[{"provider":"agy-cli","account":"a+b&x@example.com","input":40,"output":12,"calls":2}],
+                "models":[{"provider":"agy-cli","model":"demo","input":40,"output":12}]
+            }"#.into())
+        }, || unreachable!()).unwrap();
+        assert_eq!(report.tokens(), Some(52));
+        assert_eq!(report.models[0].tokens(), Some(52));
+    }
+
+    #[test]
+    fn no_account_queries_the_provider_only_and_empty_period_is_not_an_error() {
+        let request = UsageRequest {
+            period: MagpiePeriod::Today,
+            scope: UsageScope::Subscription { provider: "openrouter".into(), account: None },
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let empty = read_period_with(&request, |url| {
+            assert_eq!(url, "http://127.0.0.1:3425/v1/magpie/usage?period=today&provider=openrouter");
+            Ok(r#"{"period":"today","calls":0,"input":0,"output":0,"series":[{"calls":0}],"models":[]}"#.into())
+        }, || day).unwrap();
+        assert_eq!(empty.requested_day, Some(day));
+        assert!(empty.is_empty());
+        let data = r#"{"period":"today","calls":3,"providers":[{"provider":"openrouter","calls":3}]}"#;
+        assert!(read_period_with(&request, |_| Ok(data.into()), || day).is_ok());
+        assert!(read_period_with(&request, |_| Ok(data.replace("openrouter", "cursor")), || day).is_err());
+    }
+
+    #[test]
+    fn a_gateway_ignoring_filters_cannot_pass_off_a_total_as_subscription_usage() {
+        let request = UsageRequest {
+            period: MagpiePeriod::All,
+            scope: UsageScope::Subscription { provider: "codex".into(), account: Some("one".into()) },
+        };
+        let valid = r#"{"period":"all","input":10,"output":1,"calls":2,
+            "accounts":[{"provider":"codex","account":"one","input":10,"output":1,"calls":2}],
+            "models":[{"provider":"codex","model":"demo","input":10,"output":1}]}"#;
+        for data in [
+            valid.replace("one", "two"),
+            valid.replace("codex", "cursor"),
+            valid.replacen("\"input\":10", "\"input\":20", 1),
+            valid.replace("\"provider\":\"codex\",\"model\"", "\"provider\":\"other\",\"model\""),
+            r#"{"period":"all","calls":2}"#.to_owned(),
+        ] {
+            let error = read_period_with(&request, |_| Ok(data.clone()), || unreachable!()).unwrap_err();
+            assert!(!error.contains("one") && !error.contains("two"));
+        }
     }
 }

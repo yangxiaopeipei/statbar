@@ -12,10 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::config::Prefs;
 use crate::theme::{BLUE, CORAL, GOLD, MINT, PURPLE};
-use magpie::{GatewayUsage, MagpiePeriod, Snapshot};
+use magpie::{GatewayUsage, MagpiePeriod, Snapshot, UsageRequest, UsageScope};
 use model::{now_unix, Quota, Service};
 
 pub const WM_AI_DONE: u32 = WM_APP + 14;
+pub const TOKEN_FALLBACK_KEY: &str = "ai:MAGPIE:tokens";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AiActivityMetric {
@@ -60,6 +61,7 @@ pub struct QuotaWindow<'a> {
 pub fn quota_windows(service: &Service) -> Vec<QuotaWindow<'_>> {
     let route = service.route();
     let mut seen = HashMap::<i32, usize>::new();
+    let mut labels = HashMap::<String, usize>::new();
     let now = now_unix();
     service
         .limits
@@ -69,9 +71,13 @@ pub fn quota_windows(service: &Service) -> Vec<QuotaWindow<'_>> {
             let minutes = quota.window_minutes;
             let ordinal = seen.entry(minutes).or_default();
             *ordinal += 1;
+            // The taskbar and alerts route by duration. Named model pools can share that
+            // duration without sharing a label, so only number actual display duplicates.
             let mut name = quota.window_name();
-            if *ordinal > 1 {
-                name.push_str(&format!(" #{ordinal}"));
+            let occurrence = labels.entry(name.to_ascii_lowercase()).or_default();
+            *occurrence += 1;
+            if *occurrence > 1 {
+                name.push_str(&format!(" #{occurrence}"));
             }
             QuotaWindow {
                 quota,
@@ -456,7 +462,8 @@ impl AiModule {
         let pending = Arc::clone(&self.pending);
         let raw_hwnd = host_hwnd.0 as isize;
         std::thread::spawn(move || {
-            let res = magpie::read_period(period);
+            let request = UsageRequest { scope: UsageScope::All, period };
+            let res = magpie::read_period(&request);
             *pending.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(PollResult::Period(period, res));
             unsafe {
@@ -491,7 +498,7 @@ impl AiModule {
             };
             if let Some(tokens) = report.and_then(GatewayUsage::tokens) {
                 items.push(AiIndicator {
-                    key: "ai:MAGPIE:tokens".into(),
+                    key: TOKEN_FALLBACK_KEY.into(),
                     name: format!("Magpie · {period} Token"),
                     label: "AI".into(),
                     reading: format_count(tokens),
@@ -589,6 +596,24 @@ impl AiModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_quota_pools_keep_their_routes_but_only_number_repeated_labels() {
+        let service = Service {
+            name: "Cursor".into(),
+            limits: ["Cursor Models", "Other Models", "Total", "Other Models"]
+                .map(|name| Quota {
+                    label: Some(name.into()), no_expiry: true, used_percent: Some(20.0),
+                    ..Default::default()
+                }).to_vec(),
+            ..Default::default()
+        };
+        let windows = quota_windows(&service);
+        assert_eq!(windows.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["Cursor Models", "Other Models", "Total", "Other Models #2"]);
+        assert_eq!(windows[1].key, "ai:CURSOR:0:2");
+        assert_eq!(windows[3].key, "ai:CURSOR:0:4");
+    }
 
     #[test]
     fn failed_refresh_clears_old_usage_and_does_not_switch_periods() {

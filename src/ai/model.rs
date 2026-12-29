@@ -48,6 +48,8 @@ impl Quota {
 #[derive(Debug, Clone, Default)]
 pub struct Service {
     pub provider: String,
+    // The gateway filters on its original identifier, not the localized display name.
+    pub usage_provider: String,
     pub name: String,
     pub alias: Option<String>,
     pub plan: Option<String>,
@@ -64,6 +66,15 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn available(&self, now: i64) -> bool {
+        self.balance.is_some() || self.limits.iter().any(|q| q.valid(now))
+    }
+
+    pub fn selection_id(&self) -> String {
+        // The stable account ID survives a change between one and several accounts.
+        self.alert_account_id.clone().unwrap_or_else(|| self.route())
+    }
+
     pub fn route(&self) -> String {
         let key = self.key_name.as_deref().unwrap_or(&self.name);
         format!("ai:{}", key.to_ascii_uppercase())
