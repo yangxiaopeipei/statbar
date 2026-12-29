@@ -976,15 +976,14 @@ fn draw_snowflake(gfx: &Graphics, cx: f32, cy: f32, r: f32, sw: f32, brush: &ID2
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{rgb_contrast, DARK_PALETTE, LIGHT_PALETTE};
+    use crate::theme::{rgb_contrast, SCHEMES};
 
     #[test]
     fn weather_palettes_meet_graphic_contrast() {
-        for scheme in 0..=3 {
-            for (light, surfaces) in [
-                (true, &[LIGHT_PALETTE.card, LIGHT_PALETTE.preview_bg][..]),
-                (false, &[DARK_PALETTE.card, DARK_PALETTE.preview_bg][..]),
-            ] {
+        for choice in &SCHEMES {
+            let scheme = choice.id;
+            for light in [true, false] {
+                let pal = choice.palette(light);
                 let p = line_palette(light, scheme, None);
                 for fg in [
                     p.sun_ink,
@@ -995,7 +994,7 @@ mod tests {
                     p.snow_ink,
                     p.fog_ink,
                 ] {
-                    for &bg in surfaces {
+                    for bg in [pal.card, pal.preview_bg] {
                         assert!(
                             rgb_contrast(fg, hex_color(bg)) >= 3.0,
                             "line light={light} scheme={scheme} on {bg}"

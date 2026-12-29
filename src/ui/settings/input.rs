@@ -50,7 +50,7 @@ impl Interaction {
         Some((hit.rect, pressed))
     }
 
-    fn focused_button(
+    pub(super) fn focused_button(
         &self,
         hits: &[HitRegion],
         rail: &[(D2D_RECT_F, Target, Option<D2D_RECT_F>)],
@@ -73,8 +73,7 @@ impl Interaction {
         rail: &[(D2D_RECT_F, Target, Option<D2D_RECT_F>)],
     ) {
         if let Some((rect, pressed)) = self.hover_feedback(hits) {
-            let state = if pressed { Feedback::Pressed } else { Feedback::Hover };
-            button::draw_feedback(g, pal, rect, state, None);
+            button::draw_feedback(g, pal, rect, Feedback::Outline { pressed }, None);
         }
         let rect = match &self.focus {
             Some(Target::Button(_)) => self.focused_button(hits, rail),
@@ -99,7 +98,7 @@ enum FocusArea {
     Body,
 }
 
-fn reveal_scroll(scroll: f32, painted: f32, max: f32, rect: D2D_RECT_F, view: D2D_RECT_F) -> f32 {
+pub(super) fn reveal_scroll(scroll: f32, painted: f32, max: f32, rect: D2D_RECT_F, view: D2D_RECT_F) -> f32 {
     if view.bottom <= view.top { return scroll; }
     let top = rect.top + painted - scroll;
     let bottom = rect.bottom + painted - scroll;
@@ -640,6 +639,15 @@ mod tests {
                         Target::Button(SettingsAction::SetTheme(mode)) => Some(*mode),
                         _ => None,
                     }).eq([0, 1, 2]));
+                    win.input.focus = Some(Target::Button(SettingsAction::SetTheme(2)));
+                    for choice in &SCHEMES {
+                        win.tab(false);
+                        win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+                        let action = SettingsAction::SetColorScheme(choice.id);
+                        assert!(win.hits.iter().any(|hit| hit.action == action), "{}", choice.name);
+                        assert_eq!(win.key_down(VK_SPACE, &mut prefs, &items).1, Some(action));
+                    }
+                    win.input.focus = None;
                 }
             }
 
@@ -652,6 +660,17 @@ mod tests {
                 win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                 assert!(win.rail_list_clip.bottom > win.rail_list_clip.top);
                 assert!(!win.hits.iter().any(|h| h.action == SettingsAction::ToggleItem(net.clone())));
+                // Opening an offscreen item reveals it once, then leaves manual scrolling alone.
+                win.select_page(Some(net.clone()), &prefs);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+                let row = win.rail_rows.iter().find(|row| row.key == net).unwrap();
+                assert!((row.rect.bottom - row.rect.top - 34.0).abs() < 0.01);
+                let revealed = win.rail_scroll_y;
+                win.on_mouse_wheel(30, 100, 120);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+                assert!(win.rail_scroll_y < revealed);
+                win.select_page(None, &prefs);
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
                 let mut expected = vec![SettingsAction::SelectPage(None)];
                 expected.extend([SOURCES_KEY, DEVICES_KEY, ALERTS_KEY].map(|k| SettingsAction::SelectPage(Some(k.into()))));
                 expected.extend(items.iter().flat_map(|item| [
@@ -706,7 +725,23 @@ mod tests {
             assert_eq!(win.edit_purpose, EditPurpose::ServiceAddress);
             assert!(!win.service_name_hwnd.0.is_null());
             assert!(win.edit_owns(win.service_name_hwnd));
-            assert!(win.input.edit_rect.unwrap().right < win.input.service_name_rect.unwrap().left);
+            let address = win.input.edit_rect.unwrap();
+            let name = win.input.service_name_rect.unwrap();
+            assert!((name.left - address.right - CONTROL_GAP).abs() < 0.01);
+            assert_eq!((address.top, address.bottom), (name.top, name.bottom));
+            assert_eq!(address.bottom - address.top, button::HEIGHT);
+            for hwnd in [win.edit_hwnd, win.service_name_hwnd] {
+                use windows::Win32::Foundation::POINT;
+                use windows::Win32::Graphics::Gdi::ScreenToClient;
+                use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+                let mut rect = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut rect).unwrap(); }
+                let mut origin = POINT { x: rect.left, y: rect.top };
+                assert!(unsafe { ScreenToClient(win.hwnd, &mut origin) }.as_bool());
+                let line_center = origin.y as f32 + win.edit_font.as_ref().unwrap().line_px as f32 * 0.5;
+                let control_center = (address.top + address.bottom) * 0.5 * win.dpi / 96.0;
+                assert!((line_center - control_center).abs() <= 0.501);
+            }
             assert!(win.hits.iter().any(|hit| hit.action == SettingsAction::SaveService));
             type_draft(&mut win, "not a hostname");
             win.tab(false);

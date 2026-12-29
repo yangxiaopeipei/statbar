@@ -1769,7 +1769,7 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             if let Some((id, name, pinned)) = removal {
                 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OKCANCEL, MB_DEFBUTTON2, MB_ICONWARNING, IDOK};
-                let question = to_wide(&format!("从设备列表移除“{name}”？可在设备电量页恢复。"));
+                let question = to_wide(&format!("从设备列表移除“{name}”？可在「电池与外设」页恢复。"));
                 let accepted = MessageBoxW(hwnd, PCWSTR(question.as_ptr()), windows::core::w!("StatBar · 移除设备"),
                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) == IDOK;
                 with_app(|app| {
@@ -1938,7 +1938,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             with_app(|app| {
-                let pal = theme::palette(app.prefs.theme_mode);
+                let pal = theme::palette_with_scheme(app.prefs.theme_mode, app.prefs.color_scheme);
                 EDIT_COLORS.set((color_ref(pal.ink), color_ref(pal.input)));
                 app.settings.preview_height = app.band.preview_height();
                 app.settings.paint(

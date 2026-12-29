@@ -247,7 +247,7 @@ fn draw_disk_trend(
             let n = columns.min(disks.len() + 1 - i * columns);
             let r = D2D_RECT_F { left: rect.left, top, right: rect.left + col_width * n as f32,
                 bottom: top + tabs::HEIGHT };
-            let mut group = button::Segments::new(gfx, family, pal, r);
+            let mut group = button::Tabs::new(gfx, family, pal, r);
             for (col, disk) in choices.by_ref().take(n).enumerate() {
                 let label = match disk {
                     None => "总计".into(),

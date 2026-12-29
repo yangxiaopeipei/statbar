@@ -239,12 +239,12 @@ impl MeterStyle {
         }
     }
 
+    pub fn explicit_color(&self) -> Option<&'static str> {
+        PALETTE_COLORS.get(self.palette as usize).copied().flatten()
+    }
+
     pub fn color<'a>(&self, fallback: &'a str) -> &'a str {
-        if self.palette > 0 && (self.palette as usize) < PALETTE_COLORS.len() {
-            PALETTE_COLORS[self.palette as usize].unwrap_or(fallback)
-        } else {
-            fallback
-        }
+        self.explicit_color().unwrap_or(fallback)
     }
 }
 
@@ -578,7 +578,7 @@ impl Default for Prefs {
             strip_weight: 1,
             uniform_strip_font: true,
             theme_mode: 0,
-            color_scheme: 0,
+            color_scheme: crate::theme::DEFAULT_SCHEME,
             dark_gauge_track: true,
             network_mode: 0,
             network_all_interfaces: false,
@@ -819,9 +819,7 @@ impl Prefs {
         if !(0..=2).contains(&self.theme_mode) {
             self.theme_mode = 0;
         }
-        if !(0..=3).contains(&self.color_scheme) {
-            self.color_scheme = 0;
-        }
+        self.color_scheme = crate::theme::scheme(self.color_scheme).id;
         if !(0..=2).contains(&self.network_mode) {
             self.network_mode = 0;
         }
@@ -1686,6 +1684,24 @@ mod tests {
         p.normalize();
         assert_eq!(p.style_for("system:MEM").circle_size(&p.gauges), 27);
         assert_eq!(p.style_for("system:NET").palette, 0);
+    }
+
+    #[test]
+    fn color_schemes_load_save_and_default_to_island_blue() {
+        let dir = TestDir::new();
+        assert_eq!(Prefs::load_from(&dir.0).color_scheme, crate::theme::DEFAULT_SCHEME);
+        for json in [r#"{}"#, r#"{"ColorScheme":-1}"#, r#"{"ColorScheme":99}"#] {
+            fs::write(dir.0.join("settings.json"), json).unwrap();
+            let loaded = Prefs::load_from(&dir.0);
+            assert_eq!(loaded.color_scheme, crate::theme::DEFAULT_SCHEME);
+        }
+        for scheme in &crate::theme::SCHEMES {
+            let p = Prefs { color_scheme: scheme.id, ..Default::default() };
+            p.save_to(&dir.0).unwrap();
+            let saved = Prefs::load_from(&dir.0);
+            assert_eq!(saved.color_scheme, scheme.id);
+            assert!(saved.load_warning().is_none());
+        }
     }
 
     #[test]

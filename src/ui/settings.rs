@@ -7,12 +7,16 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, InvalidateRect, DEFAULT_CHARSET, HDC, HFONT, HGDIOBJ, LOGFONTW};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, DeleteObject, GetTextMetricsW, InvalidateRect, SelectObject, DEFAULT_CHARSET,
+    HDC, HFONT, HGDIOBJ, LOGFONTW, TEXTMETRICW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETFONT, WM_SETICON,
 };
@@ -32,13 +36,14 @@ use crate::config::{
     set_starts_on_login, starts_on_login, MeterKind, MeterStyle, Prefs, StyleSnapshot,
     PALETTE_COLORS,
 };
-use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, Palette, BLUE, MINT, PURPLE};
+use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, palette_with_scheme, Palette, BLUE, MINT, PURPLE, SCHEMES};
 use crate::ui::fonts::{enumerate_system_fonts, FontChoice};
 use crate::ui::button::{self, ButtonStyle};
 use crate::ui::meter::{
     draw_band_cell_with_style, draw_strip_sample, draw_strip_item, gauge_cell_width, CellContent,
     StripItem,
 };
+use crate::ui::section::{self, Edge, SECTION_GAP, SECTION_HEADER_H};
 use crate::ui::{to_wide, Graphics};
 use crate::update::{format_bytes, UpdateModule, UpdateState};
 use crate::weather::{City, WeatherModule};
@@ -48,11 +53,22 @@ pub const DEVICES_KEY: &str = "@devices";
 const SOURCES_TITLE: &str = "AI 服务";
 const DEVICES_TITLE: &str = "电池与外设";
 const RAIL_W: f32 = 248.0;
+const RAIL_ICON_X: f32 = 35.0;
+const RAIL_TEXT_X: f32 = 53.0;
+const HEADER_H: f32 = 52.0;
+const ROW_H: f32 = 40.0;
+const LIST_ROW_H: f32 = 36.0;
+const CONTROL_GAP: f32 = 8.0;
+const ACTION_W: f32 = 88.0;
+const SHORT_ACTION_W: f32 = 64.0;
+const TRAILING_CONTROL_W: f32 = 34.0;
+// Seven 32 DIP swatches, with a 4 DIP gap between neighbors.
+const CHOICE_WIDTH: f32 = 248.0;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETCUEBANNER: u32 = 0x1501;
-const FONT_ROW_H: f32 = button::HEIGHT + 6.0;
+const FONT_ROW_H: f32 = LIST_ROW_H;
 const FONT_LIST_MAX_H: f32 = 7.0 * FONT_ROW_H;
 mod alert_settings;
 mod input;
@@ -203,6 +219,13 @@ struct StyleUndo {
     before: StyleSnapshot,
 }
 
+struct EditFont {
+    family: String,
+    height: i32,
+    handle: HFONT,
+    line_px: i32,
+}
+
 pub struct SettingsWindow {
     pub preview_height: Option<f32>,
     input: input::Interaction,
@@ -210,7 +233,7 @@ pub struct SettingsWindow {
     class_name: Vec<u16>,
     edit_hwnd: HWND,
     service_name_hwnd: HWND,
-    edit_font: Option<(String, i32, HFONT)>,
+    edit_font: Option<EditFont>,
     edit_purpose: EditPurpose,
     pub selected: Option<String>,
     scroll_y: f32,
@@ -237,6 +260,7 @@ pub struct SettingsWindow {
     preview_scroll_x: f32,
     preview_max_scroll: f32,
     preview_rect: Option<D2D_RECT_F>,
+    reveal_selection_pending: bool,
     focus_edit_pending: bool,
     reveal_edit_pending: bool,
     reveal_focus_pending: bool,
@@ -304,9 +328,10 @@ impl SettingsWindow {
             font_cursor: None,
             font_choice_count: 0,
             font_list_layout: None,
-            preview_scroll_x: -1.0,
+            preview_scroll_x: 0.0,
             preview_max_scroll: 0.0,
             preview_rect: None,
+            reveal_selection_pending: true,
             focus_edit_pending: false,
             reveal_edit_pending: false,
             reveal_focus_pending: false,
@@ -394,7 +419,7 @@ impl SettingsWindow {
         self.font_dropdown_open = false;
         self.font_scroll_y = 0.0;
         self.font_cursor = None;
-        self.preview_scroll_x = -1.0;
+        self.reveal_selection_pending = true;
         self.focus_edit_pending = false;
         self.reveal_edit_pending = false;
         self.reveal_focus_pending = false;
@@ -561,23 +586,19 @@ impl SettingsWindow {
         purpose: EditPurpose,
         rect_dip: D2D_RECT_F,
         initial_text: &str,
-        font_dip: f32,
+        line_px: i32,
         reset: bool,
     ) {
         if self.hwnd.0.is_null() {
             return;
         }
         let scale = (self.dpi / 96.0).max(1.0);
-        let pad_x = 8.0f32;
-        let outer_h = (rect_dip.bottom - rect_dip.top).max(20.0);
-        let inner_h = (font_dip * 1.4).ceil().clamp(16.0, (outer_h - 4.0).max(16.0));
-        let pad_y = ((outer_h - inner_h) * 0.5).max(2.0);
-        let x = ((rect_dip.left + pad_x) * scale).round() as i32;
-        let y = ((rect_dip.top + pad_y) * scale).round() as i32;
-        let w = ((rect_dip.right - rect_dip.left - pad_x * 2.0) * scale)
-            .round()
-            .max(24.0) as i32;
-        let h = (inner_h * scale).round().max(16.0) as i32;
+        let x = ((rect_dip.left + CONTROL_GAP) * scale).round() as i32;
+        let right = ((rect_dip.right - CONTROL_GAP) * scale).round() as i32;
+        let w = (right - x).max(24);
+        let max_h = ((rect_dip.bottom - rect_dip.top - 4.0) * scale).floor() as i32;
+        let h = line_px.clamp(1, max_h.max(1));
+        let y = (((rect_dip.top + rect_dip.bottom) * scale - h as f32) * 0.5).round() as i32;
 
         let is_name = purpose == EditPurpose::ServiceName;
         let mut hwnd = if is_name { self.service_name_hwnd } else { self.edit_hwnd };
@@ -605,8 +626,8 @@ impl SettingsWindow {
             } {
                 hwnd = eh;
                 if is_name { self.service_name_hwnd = eh; } else { self.edit_hwnd = eh; }
-                if let Some((_, _, font)) = &self.edit_font {
-                    unsafe { SendMessageW(eh, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1)); }
+                if let Some(font) = &self.edit_font {
+                    unsafe { SendMessageW(eh, WM_SETFONT, WPARAM(font.handle.0 as usize), LPARAM(1)); }
                 }
             }
         }
@@ -666,26 +687,42 @@ impl SettingsWindow {
         }
     }
 
-    fn sync_edit_font(&mut self, family: Option<&str>, size: f32) {
-        if self.edit_hwnd.0.is_null() { return; }
+    fn sync_edit_font(&mut self, hdc: HDC, family: Option<&str>, size: f32) -> i32 {
         let name = family.filter(|s| !s.trim().is_empty()).unwrap_or("Segoe UI Variable Text");
         let height = -(size * self.dpi / 96.0).round() as i32;
-        if self.edit_font.as_ref().is_some_and(|(n,h,_)| n == name && *h == height) { return; }
+        if let Some(font) = &self.edit_font {
+            if font.family == name && font.height == height { return font.line_px; }
+        }
         let mut lf = LOGFONTW { lfHeight: height, lfWeight: 400, lfCharSet: DEFAULT_CHARSET, ..Default::default() };
         for (dst, unit) in lf.lfFaceName.iter_mut().take(31).zip(name.encode_utf16()) {
             *dst = unit;
         }
         unsafe {
-            let font = CreateFontIndirectW(&lf);
-            if font.0.is_null() { return; }
+            let handle = CreateFontIndirectW(&lf);
+            let fallback = (-height as f32 * 1.4).ceil() as i32;
+            if handle.0.is_null() {
+                return self.edit_font.as_ref().map_or(fallback, |font| font.line_px);
+            }
+            // A single-line EDIT positions text from the top. Center its actual GDI line box.
+            let previous = SelectObject(hdc, HGDIOBJ(handle.0));
+            let mut metrics = TEXTMETRICW::default();
+            let line_px = if previous.0.is_null() {
+                fallback
+            } else {
+                let measured = GetTextMetricsW(hdc, &mut metrics).as_bool();
+                SelectObject(hdc, previous);
+                if measured { metrics.tmHeight } else { fallback }
+            };
             for hwnd in [self.edit_hwnd, self.service_name_hwnd] {
                 if !hwnd.0.is_null() {
-                    SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+                    SendMessageW(hwnd, WM_SETFONT, WPARAM(handle.0 as usize), LPARAM(1));
                 }
             }
-            if let Some((_, _, old)) = self.edit_font.replace((name.to_owned(), height, font)) {
-                let _ = DeleteObject(HGDIOBJ(old.0));
+            let font = EditFont { family: name.to_owned(), height, handle, line_px };
+            if let Some(old) = self.edit_font.replace(font) {
+                let _ = DeleteObject(HGDIOBJ(old.handle.0));
             }
+            line_px
         }
     }
 
@@ -767,7 +804,7 @@ impl SettingsWindow {
         if let Some(pr) = self.preview_rect {
             if inside(pr, dip_x, dip_y) && self.preview_max_scroll > 0.5 {
                 self.preview_scroll_x =
-                    (self.preview_scroll_x.max(0.0) + step).clamp(0.0, self.preview_max_scroll);
+                    (self.preview_scroll_x + step).clamp(0.0, self.preview_max_scroll);
                 self.invalidate();
                 return;
             }
@@ -855,7 +892,7 @@ impl SettingsWindow {
         let hovered = |point: Option<(f32, f32)>| point.and_then(|(px, py)| self.hits.iter().rposition(|hit| inside(hit.rect, px, py)));
         let tipped = |point: Option<(f32, f32)>| point.and_then(|(px, py)| self.tooltips.iter().rposition(|(r, _)| inside(*r, px, py)));
         let next = Some((x, y));
-        if hovered(self.input.hover) != hovered(next) || tipped(self.input.hover) != tipped(next) {
+        if self.input.hover.is_none() || hovered(self.input.hover) != hovered(next) || tipped(self.input.hover) != tipped(next) {
             self.invalidate();
         }
         self.input.hover = next;
@@ -975,8 +1012,7 @@ impl SettingsWindow {
 
     fn can_drop_in_rail(&self, x: f32, y: f32) -> bool {
         !self.rail_rows.is_empty()
-            && x >= 0.0
-            && x < RAIL_W
+            && (0.0..RAIL_W).contains(&x)
             && y >= self.rail_list_clip.top - 8.0
             && y <= self.rail_list_clip.bottom + 8.0
     }
@@ -1092,7 +1128,9 @@ impl SettingsWindow {
                 if strip_dirty { self.apply_window_frame(mode); }
             }
             SettingsAction::SetColorScheme(scheme) => {
-                strip_dirty = self.commit_setting(prefs, |prefs| prefs.color_scheme = scheme);
+                if scheme != prefs.color_scheme && SCHEMES.iter().any(|s| s.id == scheme) {
+                    strip_dirty = self.commit_setting(prefs, |prefs| prefs.color_scheme = scheme);
+                }
             }
             SettingsAction::SetDarkGaugeTrack(dark) => {
                 strip_dirty = self.commit_setting(prefs, |prefs| prefs.dark_gauge_track = dark);
@@ -1360,7 +1398,7 @@ impl SettingsWindow {
                 }
             }
             SettingsAction::ScrollPreview(dir) => {
-                self.preview_scroll_x = (self.preview_scroll_x.max(0.0) + dir as f32 * 120.0)
+                self.preview_scroll_x = (self.preview_scroll_x + dir as f32 * 120.0)
                     .clamp(0.0, self.preview_max_scroll);
             }
             SettingsAction::RequestExitApp => {
@@ -1413,7 +1451,7 @@ impl SettingsWindow {
         self.tooltips.clear();
         self.all_body_focus.clear();
 
-        let pal = crate::theme::palette(prefs.theme_mode);
+        let pal = palette_with_scheme(prefs.theme_mode, prefs.color_scheme);
         let light = crate::theme::system_taskbar_light();
         let preview_height = self.preview_height.unwrap_or(42.0);
         let mut desired_edit: Option<(EditPurpose, D2D_RECT_F, String)> = None;
@@ -1435,11 +1473,12 @@ impl SettingsWindow {
         let mut font_choice_count = 0;
         let mut preview_max = 0.0f32;
         let mut preview_rect: Option<D2D_RECT_F> = None;
-        let mut preview_eff = self.preview_scroll_x.max(0.0);
+        let mut preview_eff = 0.0;
         let mut update_section_rect: Option<D2D_RECT_F> = None;
 
         let selected = self.selected.clone();
-        let sel_item = selected.as_deref().and_then(|key| all_items.iter().find(|item| item.key == key));
+        let selected_index = selected.as_deref().and_then(|key| all_items.iter().position(|item| item.key == key));
+        let sel_item = selected_index.map(|i| &all_items[i]);
         let unavailable = sel_item.is_none() && selected.as_deref().is_some_and(|key| {
             !matches!(key, SOURCES_KEY | DEVICES_KEY | ALERTS_KEY | "power:pc")
         });
@@ -1465,7 +1504,8 @@ impl SettingsWindow {
         let font_dropdown_open = self.font_dropdown_open;
         let font_query = self.font_query.clone();
         let font_scroll_y = self.font_scroll_y;
-        let preview_scroll_x = self.preview_scroll_x;
+        let reveal_selection = std::mem::take(&mut self.reveal_selection_pending);
+        let preview_scroll_x = (!reveal_selection).then_some(self.preview_scroll_x);
         let pending_exit_confirm = self.pending_exit_confirm;
         let city_query = self.city_query.clone();
         let alias_draft = selected.as_deref().and_then(|key| key.strip_prefix("power:")).map(|id| {
@@ -1484,41 +1524,41 @@ impl SettingsWindow {
             let family = prefs.typeface.as_deref();
 
             // Window background & left rail
-            fill_rect(g, D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, hex_color(pal.canvas));
+            fill_rect(g, D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, hex_color(pal.card));
             fill_rect(g, D2D_RECT_F { left: 0.0, top: 0.0, right: RAIL_W, bottom: h }, hex_color(pal.rail));
             fill_rect(g, D2D_RECT_F { left: RAIL_W, top: 0.0, right: RAIL_W + 1.0, bottom: h }, hex_color(pal.line));
 
             // Brand header aligned horizontally with the rail icon grid and vertically with the right header
-            let brand_emblem_rect = D2D_RECT_F { left: 17.0, top: 21.0, right: 41.0, bottom: 45.0 };
+            let brand_emblem_rect = D2D_RECT_F { left: RAIL_ICON_X - 12.0, top: 14.0, right: RAIL_ICON_X + 12.0, bottom: 38.0 };
             draw_brand_emblem(g, is_light(prefs.theme_mode), brand_emblem_rect);
             draw_text_line(
                 g,
                 family,
                 "StatBar",
-                18.0,
+                16.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: 48.0, top: 18.0, right: RAIL_W - 62.0, bottom: 48.0 },
+                D2D_RECT_F { left: RAIL_TEXT_X, top: 11.0, right: RAIL_W - 76.0, bottom: 41.0 },
                 hex_color(pal.ink),
             );
             let ver_text = concat!("v", env!("CARGO_PKG_VERSION"));
             let ver_w = (text_width(g, family, ver_text, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 14.0).clamp(40.0, 60.0);
-            let version_rect = D2D_RECT_F { left: RAIL_W - 16.0 - ver_w, top: 24.0, right: RAIL_W - 16.0, bottom: 42.0 };
+            let version_rect = D2D_RECT_F { left: RAIL_W - 16.0 - ver_w, top: 17.0, right: RAIL_W - 16.0, bottom: 35.0 };
             draw_text_line(
                 g,
                 family,
                 ver_text,
                 10.5,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
                 version_rect,
                 hex_color(pal.muted),
             );
             if update.unskipped_available(prefs).is_some() {
                 let dot = D2D_RECT_F {
-                    left: version_rect.right - 5.0,
+                    left: version_rect.right + 2.0,
                     top: version_rect.top - 1.5,
-                    right: version_rect.right + 1.5,
+                    right: version_rect.right + 8.5,
                     bottom: version_rect.top + 5.0,
                 };
                 fill_round(g, dot, 3.25, hex_color(pal.warning));
@@ -1526,91 +1566,58 @@ impl SettingsWindow {
 
             // At short/high-DPI sizes, scroll categories, indicators and footer together below the brand.
             // At normal sizes, retain the fixed categories/footer and scroll only the indicators.
-            let list_start = 262.0;
-            let footer_h = 72.0;
+            let categories = [
+                (None, Icon::General, "通用设置"),
+                (Some(SOURCES_KEY), Icon::AiService, SOURCES_TITLE),
+                (Some(DEVICES_KEY), Icon::Devices, DEVICES_TITLE),
+                (Some(ALERTS_KEY), Icon::Notifications, ALERTS_TITLE),
+            ];
             let row_h = 38.0;
+            let list_start = HEADER_H + categories.len() as f32 * row_h + SECTION_GAP + SECTION_HEADER_H + 4.0;
+            let footer_h = 66.0;
             let list_height = h - list_start - footer_h;
             let compact = list_height < 2.0 * row_h;
             let total_rail_h = all_items.len() as f32 * row_h;
             let rail_end = if compact { list_start + total_rail_h + footer_h } else { h };
-            let rail_view_rect = D2D_RECT_F { left: 0.0, top: 56.0, right: RAIL_W, bottom: h.max(56.0) };
+            let rail_view_rect = D2D_RECT_F { left: 0.0, top: HEADER_H, right: RAIL_W, bottom: h.max(HEADER_H) };
             rail_max = (total_rail_h - list_height).max(0.0);
-            let rail_scroll_y = rail_scroll_y.min(rail_max);
+            let mut rail_scroll_y = rail_scroll_y.min(rail_max);
+            // A page opened from the popup or preview can have a selection outside the rail.
+            if reveal_selection {
+                if let Some(index) = selected_index {
+                    let top = list_start + index as f32 * row_h;
+                    let row = D2D_RECT_F { top, bottom: top + row_h, ..rail_view_rect };
+                    let view = if compact { rail_view_rect } else {
+                        D2D_RECT_F { top: list_start, bottom: h - footer_h, ..rail_view_rect }
+                    };
+                    rail_scroll_y = input::reveal_scroll(rail_scroll_y, 0.0, rail_max, row, view);
+                } else if compact {
+                    rail_scroll_y = 0.0;
+                }
+            }
             painted_rail_scroll = rail_scroll_y;
             let offset = if compact { rail_scroll_y } else { 0.0 };
             unsafe { g.dc_target.PushAxisAlignedClip(&rail_view_rect, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
 
-            // Left rail categories (top aligned with right body_top = 60.0)
-            let cat_general = D2D_RECT_F { left: 10.0, top: 60.0 - offset, right: RAIL_W - 10.0, bottom: 96.0 - offset };
-            draw_rail_cat(
-                g,
-                family,
-                &pal,
-                cat_general,
-                Icon::General,
-                "通用设置",
-                selected.is_none(),
-            );
-            add_rail_control(cat_general, SettingsAction::SelectPage(None), compact, rail_view_rect, &mut all_rail_focus, &mut hits);
-
-            let cat_sources = D2D_RECT_F { top: 100.0 - offset, bottom: 136.0 - offset, ..cat_general };
-            draw_rail_cat(
-                g,
-                family,
-                &pal,
-                cat_sources,
-                Icon::AiService,
-                SOURCES_TITLE,
-                selected.as_deref() == Some(SOURCES_KEY),
-            );
-            add_rail_control(cat_sources, SettingsAction::SelectPage(Some(SOURCES_KEY.into())), compact, rail_view_rect, &mut all_rail_focus, &mut hits);
-
-            let cat_devices = D2D_RECT_F { top: 140.0 - offset, bottom: 176.0 - offset, ..cat_general };
-            draw_rail_cat(
-                g,
-                family,
-                &pal,
-                cat_devices,
-                Icon::Devices,
-                DEVICES_TITLE,
-                selected.as_deref() == Some(DEVICES_KEY),
-            );
-            add_rail_control(cat_devices, SettingsAction::SelectPage(Some(DEVICES_KEY.into())), compact, rail_view_rect, &mut all_rail_focus, &mut hits);
-
             let is_alerts = selected.as_deref() == Some(ALERTS_KEY);
-            let cat_alerts = D2D_RECT_F { top: 180.0 - offset, bottom: 216.0 - offset, ..cat_general };
-            draw_rail_cat(g, family, &pal, cat_alerts, Icon::Notifications, ALERTS_TITLE, is_alerts);
-            add_rail_control(cat_alerts, SettingsAction::SelectPage(Some(ALERTS_KEY.into())), compact, rail_view_rect, &mut all_rail_focus, &mut hits);
-
-            fill_rect(
-                g,
-                D2D_RECT_F { left: 17.0, top: 226.0 - offset, right: RAIL_W - 16.0, bottom: 227.0 - offset },
-                hex_color(pal.line),
-            );
+            for (index, (key, icon, title)) in categories.into_iter().enumerate() {
+                let top = HEADER_H + index as f32 * row_h - offset;
+                let rect = D2D_RECT_F { left: 10.0, top, right: RAIL_W - 10.0, bottom: top + 34.0 };
+                draw_rail_cat(g, family, &pal, rect, icon, title, selected.as_deref() == key);
+                add_rail_control(rect, SettingsAction::SelectPage(key.map(str::to_owned)), compact,
+                    rail_view_rect, &mut all_rail_focus, &mut hits);
+            }
 
             let shown_cnt = all_items.iter().filter(|it| prefs.shown(&it.key)).count();
-            let label_top = 236.0 - offset;
-            draw_text_line(
-                g,
-                family,
-                "任务栏指标",
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: 17.0, top: label_top, right: RAIL_W - 64.0, bottom: label_top + 18.0 },
-                hex_color(pal.muted),
-            );
-            let count_rect = D2D_RECT_F { left: RAIL_W - 56.0, top: label_top, right: RAIL_W - 16.0, bottom: label_top + 18.0 };
-            draw_text_line(
-                g,
-                family,
-                &format!("{shown_cnt}/{}", all_items.len()),
-                11.0,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                count_rect,
-                hex_color(pal.muted),
-            );
+            let count = format!("{shown_cnt}/{}", all_items.len());
+            let label = D2D_RECT_F {
+                left: 16.0, top: list_start - offset - SECTION_HEADER_H - 4.0,
+                right: RAIL_W - 16.0, bottom: list_start - offset - 4.0,
+            };
+            let count_w = text_width(g, family, &count, 11.0, DWRITE_FONT_WEIGHT_NORMAL) + 6.0;
+            section_heading(g, family, &pal, "任务栏指标", label, label.left, label.right - count_w - 8.0);
+            draw_text_line(g, family, &count, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                D2D_RECT_F { left: label.right - count_w, ..label }, hex_color(pal.muted));
 
             // Rail scrollable indicator list
             let list_top = list_start - rail_scroll_y;
@@ -1632,7 +1639,7 @@ impl SettingsWindow {
             for (idx, item) in all_items.iter().enumerate() {
                 let ry = list_top + idx as f32 * row_h + 2.0;
                 let select_rect = D2D_RECT_F { left: 10.0, top: ry, right: RAIL_W - 58.0, bottom: ry + 34.0 };
-                let tog_rect = D2D_RECT_F { left: RAIL_W - 50.0, top: ry + 7.0, right: RAIL_W - 16.0, bottom: ry + 27.0 };
+                let tog_rect = toggle_rect(RAIL_W - 16.0, ry + 17.0);
                 let toggle_hit = expand_y(tog_rect, 5.0);
                 let reveal_clip = if compact { rail_view_rect } else { list_clip };
                 all_rail_focus.push((select_rect, input::Target::Button(SettingsAction::SelectPage(Some(item.key.clone()))), Some(reveal_clip)));
@@ -1645,21 +1652,11 @@ impl SettingsWindow {
                 let icon = item_icon(&item.key, &item.title);
                 let selected_fg = button::segment(g, &pal, select_rect, chosen);
                 let badge_hex = if chosen { selected_fg } else { pal.muted };
-                // Subtle 6-dot drag grip indicating vertical reorderability
-                let grip_col = hex_with_alpha(if chosen { selected_fg } else { pal.dim }, 0.65);
-                for dy in [12.0, 16.0, 20.0] {
-                    for dx in [14.0, 17.5] {
-                        fill_rect(
-                            g,
-                            D2D_RECT_F { left: dx, top: ry + dy, right: dx + 1.8, bottom: ry + dy + 1.8 },
-                            grip_col,
-                        );
-                    }
-                }
+                reorder::draw_grip(g, badge_hex, select_rect);
                 let icon_box = D2D_RECT_F {
-                    left: 23.0,
+                    left: RAIL_ICON_X - 12.0,
                     top: ry + 5.0,
-                    right: 47.0,
+                    right: RAIL_ICON_X + 12.0,
                     bottom: ry + 29.0,
                 };
                 draw_vector_icon(g, icon, 14.0, icon_box, hex_color(badge_hex));
@@ -1671,7 +1668,7 @@ impl SettingsWindow {
                     13.0,
                     if chosen { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
                     DWRITE_TEXT_ALIGNMENT_LEADING,
-                    D2D_RECT_F { left: 53.0, top: ry, right: select_rect.right - 6.0, bottom: ry + 34.0 },
+                    D2D_RECT_F { left: RAIL_TEXT_X, right: select_rect.right - CONTROL_GAP, ..select_rect },
                     hex_color(if chosen { selected_fg } else if shown { pal.ink } else { pal.muted }),
                 );
 
@@ -1697,14 +1694,14 @@ impl SettingsWindow {
             draw_text_line(
                 g,
                 family,
-                "上下拖动指标可调整顺序",
+                "拖动指标可调整顺序",
                 11.0,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                D2D_RECT_F { left: 10.0, top: footer_end - 66.0, right: RAIL_W - 10.0, bottom: footer_end - 46.0 },
+                D2D_RECT_F { left: 10.0, top: footer_end - 62.0, right: RAIL_W - 10.0, bottom: footer_end - 42.0 },
                 hex_color(pal.dim),
             );
-            let reset_ord = D2D_RECT_F { left: 14.0, top: footer_end - 42.0, right: RAIL_W - 14.0, bottom: footer_end - 12.0 };
+            let reset_ord = D2D_RECT_F { left: 48.0, top: footer_end - 38.0, right: RAIL_W - 48.0, bottom: footer_end - 8.0 };
             if prefs.item_order.is_empty() {
                 button::text(g, family, &pal, reset_ord, "恢复默认顺序", ButtonStyle::Disabled);
             } else {
@@ -1713,40 +1710,34 @@ impl SettingsWindow {
             }
             if rail_max > 0.5 {
                 let track = if compact { rail_view_rect } else { list_clip };
+                if !self.rail_dragging {
+                    fade_scroll_edges(g, track, pal.rail, rail_scroll_y, rail_max);
+                }
                 let vh = track.bottom - track.top;
                 let thumb_h = (vh * vh / (vh + rail_max)).clamp(vh.min(24.0), vh);
                 let thumb_y = track.top + rail_scroll_y / rail_max * (vh - thumb_h);
-                fill_round(g, D2D_RECT_F { left: RAIL_W - 6.0, top: thumb_y, right: RAIL_W - 3.0, bottom: thumb_y + thumb_h }, 1.5, hex_with_alpha(pal.muted, 0.5));
+                fill_round(g, D2D_RECT_F { left: RAIL_W - 6.0, top: thumb_y, right: RAIL_W - 3.0, bottom: thumb_y + thumb_h }, 1.5, scroll_thumb_color(&pal));
             }
             unsafe { g.dc_target.PopAxisAlignedClip(); }
 
-            // Right main header with colored icon badge
-            let mx = RAIL_W + 20.0;
-            let mw = (w - mx - 20.0).max(0.0);
+            // Keep the labels and controls within scanning distance on maximized windows.
+            let mw = (w - RAIL_W - 40.0).clamp(0.0, 800.0);
+            let mx = ((w + RAIL_W - mw) * 0.5).max(RAIL_W + 20.0);
             let is_sources = selected.as_deref() == Some(SOURCES_KEY);
             let is_devices = selected.as_deref() == Some(DEVICES_KEY);
             let is_pc_layout_only = selected.as_deref() == Some("power:pc") && sel_item.is_none();
             let has_taskbar_preview = !is_sources && !is_devices && !is_alerts && !is_pc_layout_only && !unavailable;
-            let (page_title, head_icon) = if is_sources {
-                (SOURCES_TITLE.to_string(), Icon::AiService)
-            } else if is_devices {
-                (DEVICES_TITLE.to_string(), Icon::Devices)
-            } else if is_alerts {
-                (ALERTS_TITLE.to_string(), Icon::Notifications)
-            } else if is_pc_layout_only {
-                (crate::power::BATTERY_TITLE.into(), Icon::PowerPc)
-            } else if let Some(it) = sel_item {
-                (page_item_title(&it.key, &it.title), item_icon(&it.key, &it.title))
-            } else if let Some(key) = selected.as_deref() {
-                let fallback = if key.starts_with("power:") { "外设电量" }
-                    else if key.starts_with("ai:") { "AI 指标" } else { "指标设置" };
-                (self.selected_title.clone().unwrap_or_else(|| fallback.into()), item_icon(key, fallback))
-            } else {
-                ("通用设置".to_string(), Icon::General)
+            let page_title = match selected.as_deref() {
+                None => "通用设置",
+                Some(SOURCES_KEY) => SOURCES_TITLE,
+                Some(DEVICES_KEY) => DEVICES_TITLE,
+                Some(ALERTS_KEY) => ALERTS_TITLE,
+                Some(_) if is_pc_layout_only => crate::power::BATTERY_TITLE,
+                Some(key) => self.selected_title.as_deref().unwrap_or_else(|| {
+                    if key.starts_with("power:") { "外设电量" }
+                    else if key.starts_with("ai:") { "AI 指标" } else { "指标设置" }
+                }),
             };
-
-            let head_badge = D2D_RECT_F { left: mx, top: 18.0, right: mx + 30.0, bottom: 48.0 };
-            draw_vector_icon(g, head_icon, 17.0, head_badge, hex_color(pal.accent));
 
             let detail = if is_sources {
                 Some(("用量总览", "ai:@overview"))
@@ -1757,41 +1748,40 @@ impl SettingsWindow {
             } else {
                 sel_item.map(|it| ("查看详情", it.key.as_str()))
             };
-            let title_right = if let Some((label, key)) = detail {
+            let header = D2D_RECT_F { left: mx, top: 11.0, right: mx + mw, bottom: 41.0 };
+            let mut left = header.left;
+            let mut right = header.right;
+            if let Some((label, key)) = detail {
                 let label = if popup_cards::configurable(key) { "预览详情" } else { label };
-                let det_w = (text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 38.0).clamp(92.0, 140.0);
-                let det_btn = D2D_RECT_F { left: mx + mw - det_w, top: 18.0, right: mx + mw, bottom: 48.0 };
-                button::text(g, family, &pal, det_btn, label, ButtonStyle::Link);
-                hits.push(HitRegion { rect: det_btn, action: SettingsAction::ViewDetail(key.into()) });
+                let width = (text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 32.0).max(ACTION_W);
+                let rect = D2D_RECT_F { left: right - width, ..header };
+                button::text(g, family, &pal, rect, label, ButtonStyle::Link);
+                hits.push(HitRegion { rect, action: SettingsAction::ViewDetail(key.into()) });
+                right = rect.left - 8.0;
                 if key.starts_with("ai:") {
-                    let alerts = D2D_RECT_F { left: det_btn.left - 90.0, right: det_btn.left - 8.0, ..det_btn };
-                    button::text(g, family, &pal, alerts, "AI 提醒", ButtonStyle::Normal);
-                    hits.push(HitRegion { rect: alerts, action: SettingsAction::OpenAiAlerts });
-                    alerts.left - 12.0
-                } else {
-                    det_btn.left - 12.0
+                    let width = action_width(g, family, "AI 提醒");
+                    let rect = D2D_RECT_F { right: left + width, ..header };
+                    button::text(g, family, &pal, rect, "AI 提醒", ButtonStyle::Normal);
+                    hits.push(HitRegion { rect, action: SettingsAction::OpenAiAlerts });
+                    left = rect.right + 8.0;
                 }
             } else if selected.is_none() {
-                let rect = D2D_RECT_F { left: mx + mw - 118.0, top: 18.0, right: mx + mw, bottom: 48.0 };
+                let width = action_width(g, family, ALERTS_TITLE);
+                let rect = D2D_RECT_F { left: right - width, ..header };
                 button::text(g, family, &pal, rect, ALERTS_TITLE, ButtonStyle::Normal);
                 hits.push(HitRegion { rect, action: SettingsAction::SelectPage(Some(ALERTS_KEY.into())) });
-                rect.left - 12.0
-            } else {
-                mx + mw
-            };
+                right = rect.left - 8.0;
+            }
 
-            draw_text_line(
-                g,
-                family,
-                &page_title,
-                18.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: mx + 40.0, top: 18.0, right: title_right.max(mx + 60.0), bottom: 48.0 },
-                hex_color(pal.ink),
-            );
+            let title_w = text_width(g, family, page_title, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 4.0;
+            let title_rect = section::centered(header, title_w, left, right);
+            draw_text_line(g, family, page_title, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER, title_rect, hex_color(pal.ink));
+            if title_w > right - left {
+                tooltips.push((title_rect, page_title.to_owned()));
+            }
 
-            let mut body_top = 60.0;
+            let mut body_top = HEADER_H;
             if has_taskbar_preview && mw > 32.0 {
                 let title = if self.preview_height.is_some() { "任务栏预览" } else { "任务栏模拟预览" };
                 let (next_y, p_rect, p_max, p_eff) = draw_taskbar_preview(
@@ -1804,32 +1794,33 @@ impl SettingsWindow {
                 preview_eff = p_eff;
             }
             // Sticky batch-undo banner so Undo stays immediately reachable even after switching tabs
-            if has_undo && has_taskbar_preview && mw > 120.0 {
-                let banner = D2D_RECT_F { left: mx, top: body_top - 10.0, right: mx + mw, bottom: body_top + 28.0 };
+            let show_undo = has_undo && has_taskbar_preview && mw > 120.0;
+            if show_undo {
+                let banner = D2D_RECT_F { left: mx, top: body_top - 4.0, right: mx + mw, bottom: body_top - 4.0 + ROW_H };
                 let (selected_bg, selected_fg) = selected_colors(&pal);
                 fill_round(g, banner, 7.0, hex_color(selected_bg));
                 stroke_round(g, banner, 7.0, hex_color(pal.accent));
-                let undo_w = (text_width(g, family, "撤销批量修改", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(102.0);
-                let undo_btn = D2D_RECT_F { left: banner.right - 8.0 - undo_w, top: banner.top + 5.0, right: banner.right - 8.0, bottom: banner.bottom - 5.0 };
+                let undo_w = action_width(g, family, "撤销批量修改");
+                let undo_btn = button_rect(banner.right - CONTROL_GAP, banner.top + ROW_H * 0.5, undo_w);
                 let msg = style_feedback.unwrap_or("已批量修改样式，可随时撤销");
                 draw_text_line(
                     g, family, msg, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-                    D2D_RECT_F { left: banner.left + 12.0, top: banner.top, right: undo_btn.left - 8.0, bottom: banner.bottom },
+                    D2D_RECT_F { left: banner.left + CONTROL_GAP, top: banner.top, right: undo_btn.left - CONTROL_GAP, bottom: banner.bottom },
                     hex_color(selected_fg),
                 );
                 button::text(g, family, &pal, undo_btn, "撤销批量修改", ButtonStyle::Normal);
                 hits.push(HitRegion { rect: undo_btn, action: SettingsAction::UndoStyles });
-                body_top = banner.bottom + 14.0;
+                body_top = banner.bottom + SECTION_GAP;
             }
 
-            // Scrollable right body (clip slightly wider horizontally so 1px card/button borders at mx..mx+mw are never half-clipped)
+            // Leave room for focus rings on both sides of the scrollable body.
             let view_rect = D2D_RECT_F { left: mx, top: body_top, right: (mx + mw).min(w), bottom: (h - 14.0).max(body_top) };
             body_view_rect = view_rect;
             let paint_clip = D2D_RECT_F {
                 left: (mx - 4.0).max(RAIL_W + 1.0),
                 top: body_top,
                 right: (mx + mw + 4.0).min(w - 10.0),
-                bottom: (h - 12.0).max(body_top),
+                bottom: view_rect.bottom,
             };
             unsafe {
                 g.dc_target.PushAxisAlignedClip(
@@ -1839,6 +1830,7 @@ impl SettingsWindow {
             }
 
             let fixed_hits = hits.len();
+            let fixed_tooltips = tooltips.len();
             let mut cy = body_top + 2.0 - scroll_y;
 
             if let Some((_, key)) = detail {
@@ -1873,8 +1865,7 @@ impl SettingsWindow {
                     mw,
                     cy,
                     view_rect,
-                    has_undo,
-                    style_feedback,
+                    style_feedback.filter(|_| !show_undo),
                     &city_query,
                     alias_draft,
                     feedback,
@@ -1892,13 +1883,12 @@ impl SettingsWindow {
                 } else {
                     ("此项暂不可用", "数据恢复后会自动显示。")
                 };
-                let status = D2D_RECT_F { left: mx, top: cy, right: mx + mw, bottom: cy + 104.0 };
-                draw_card(g, &pal, status);
-                draw_text_line(g, family, message, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-                    D2D_RECT_F { left: mx + 14.0, right: mx + mw - 14.0, top: cy + 8.0, bottom: cy + 36.0 }, hex_color(pal.warning));
+                let title = D2D_RECT_F { left: mx, top: cy, right: mx + mw, bottom: cy + 30.0 };
+                draw_text_line(g, family, message, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING, title, hex_color(pal.warning));
+                cy = title.bottom + wrapped_height(g, family, hint, 12.0, mw);
                 draw_wrapped_text(g, family, hint, 12.0,
-                    D2D_RECT_F { left: mx + 14.0, right: mx + mw - 14.0, top: cy + 38.0, bottom: status.bottom - 8.0 }, pal.muted);
-                cy = status.bottom;
+                    D2D_RECT_F { top: title.bottom, bottom: cy, ..title }, pal.muted);
             } else if selected.is_none() {
                 let (next_y, f_rect, f_max, f_count, u_rect) = draw_general_settings_page(
                     g,
@@ -1981,28 +1971,23 @@ impl SettingsWindow {
                 if input::needs_edit(&hit.action) && !edit_visible {
                     hit.rect = D2D_RECT_F::default();
                 } else {
-                    hit.rect = clip_rect(hit.rect, view_rect).unwrap_or_default();
+                    // Preserve both sides of the switch hit area so its feedback stays centered.
+                    hit.rect = clip_rect(hit.rect, paint_clip).unwrap_or_default();
                 }
             }
-            for (r, _) in &mut tooltips {
+            for (r, _) in &mut tooltips[fixed_tooltips..] {
                 *r = clip_rect(*r, view_rect).unwrap_or_default();
             }
             tooltips.retain(|(r, _)| r.top < r.bottom && r.left < r.right);
             hits.retain(|hit| hit.rect.top < hit.rect.bottom && hit.rect.left < hit.rect.right);
             sliders.retain(|s| rect_fits(expand_y(s.track_rect, 8.0), view_rect));
-            let total_h = (cy + scroll_y) - body_top + 44.0;
+            let total_h = (cy + scroll_y) - body_top + SECTION_GAP;
             content_max_scroll = (total_h - (view_rect.bottom - view_rect.top)).max(0.0);
 
             unsafe {
                 g.dc_target.PopAxisAlignedClip();
             }
-            if scroll_y > 1.0 && mw > 0.0 {
-                fill_rect(
-                    g,
-                    D2D_RECT_F { left: mx, top: view_rect.top, right: mx + mw, bottom: view_rect.top + 1.0 },
-                    hex_color(pal.line),
-                );
-            }
+            fade_scroll_edges(g, paint_clip, pal.card, scroll_y, content_max_scroll);
 
             // Subtle scroll indicator on right edge
             if content_max_scroll > 1.0 && view_rect.bottom > view_rect.top {
@@ -2012,33 +1997,33 @@ impl SettingsWindow {
                 fill_round(
                     g,
                     D2D_RECT_F {
-                        left: w - 9.0,
+                        left: w - 8.0,
                         top: thumb_y,
-                        right: w - 4.0,
+                        right: w - 5.0,
                         bottom: thumb_y + thumb_h,
                     },
-                    2.5,
-                    hex_with_alpha(pal.muted, 0.45),
+                    1.5,
+                    scroll_thumb_color(&pal),
                 );
             }
             self.input.draw(g, &pal, &hits, &sliders, &all_rail_focus);
-            // Floating hover tooltip bar for icon buttons and long truncated hints
-            if let Some((hx, hy)) = hover_pt {
-                if let Some((tr, tip)) = tooltips.iter().rev().find(|(r, _)| inside(*r, hx, hy)) {
-                    let tw = (text_width(g, family, tip, 11.5, DWRITE_FONT_WEIGHT_NORMAL) + 18.0).min((w - 28.0).max(80.0));
-                    let th = 26.0;
-                    let tx = ((tr.left + tr.right - tw) * 0.5).clamp(RAIL_W + 12.0, (w - tw - 12.0).max(RAIL_W + 12.0));
-                    let above = tr.top - th - 6.0;
-                    let ty = if above >= 12.0 { above } else { (tr.bottom + 6.0).min(h - th - 8.0) };
-                    let pill = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
-                    fill_round(g, pill, 6.0, hex_color(pal.card));
-                    stroke_round(g, pill, 6.0, hex_color(pal.shell_border));
-                    draw_text_line(
-                        g, family, tip, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-                        D2D_RECT_F { left: pill.left + 8.0, right: pill.right - 8.0, ..pill },
-                        hex_color(pal.ink),
-                    );
-                }
+            let tooltip = if let Some((hx, hy)) = hover_pt {
+                tooltips.iter().rev().find(|(r, _)| inside(*r, hx, hy))
+            } else {
+                self.input.focused_button(&hits, &all_rail_focus)
+                    .and_then(|rect| tooltips.iter().find(|(r, _)| *r == rect))
+            };
+            if let Some((tr, tip)) = tooltip {
+                let tw = (text_width(g, family, tip, 11.5, DWRITE_FONT_WEIGHT_NORMAL) + 18.0).min(mw);
+                let th = (wrapped_height(g, family, tip, 11.5, tw - 16.0) + 8.0).min((h - 16.0).max(0.0));
+                let tx = ((tr.left + tr.right - tw) * 0.5).clamp(mx, mx + (mw - tw).max(0.0));
+                let above = tr.top - th - 6.0;
+                let ty = if above >= 8.0 { above } else { (tr.bottom + 6.0).min(h - th - 8.0) };
+                let pill = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
+                fill_round(g, pill, button::radius(), hex_color(pal.card));
+                stroke_round(g, pill, button::radius(), hex_color(pal.shell_border));
+                draw_wrapped_text(g, family, tip, 11.5,
+                    D2D_RECT_F { left: pill.left + 8.0, right: pill.right - 8.0, ..pill }, pal.ink);
             }
         });
 
@@ -2067,7 +2052,7 @@ impl SettingsWindow {
         let reveal_feedback = self.style_feedback.is_some() && content_max_scroll > self.max_scroll;
         self.max_scroll = content_max_scroll;
         self.rail_max_scroll = rail_max;
-        self.rail_scroll_y = self.rail_scroll_y.min(rail_max);
+        self.rail_scroll_y = painted_rail_scroll;
         if reveal_feedback || self.scroll_y > content_max_scroll {
             self.scroll_y = content_max_scroll;
             self.invalidate();
@@ -2083,10 +2068,10 @@ impl SettingsWindow {
             if let Some((_, rect, _)) = &desired_edit {
                 let before = self.scroll_y;
                 let extra = if let Some(draft) = &self.service_edit {
-                    draft.extra_height(gfx, prefs.typeface.as_deref(), rect.right - rect.left)
-                } else if self.alert_edit.is_some() {
-                    alert_settings::edit_feedback_height(self.body_view_rect.right - self.body_view_rect.left)
-                } else if self.font_dropdown_open { FONT_ROW_H + 6.0 } else { 0.0 };
+                    draft.extra_height(gfx, prefs.typeface.as_deref(), rect.right - rect.left) + CONTROL_GAP
+                } else if let Some(draft) = &self.alert_edit {
+                    draft.extra_height(gfx, prefs.typeface.as_deref(), self.body_view_rect.right - self.body_view_rect.left)
+                } else if self.font_dropdown_open { FONT_ROW_H + CONTROL_GAP } else { 0.0 };
                 let top = if self.service_edit.is_some() { rect.top - service_settings::FIELD_LABEL_H } else { rect.top };
                 self.reveal_body_rect(D2D_RECT_F { top, bottom: rect.bottom + extra, ..*rect });
                 self.focus_edit_pending = true;
@@ -2114,13 +2099,13 @@ impl SettingsWindow {
             (desired_edit.filter(|_| self.scroll_y == scroll_y), self.input.edit_rect)
         {
             let font_dip = gfx.ui_size(13.0, rect.bottom - rect.top);
+            let line_px = self.sync_edit_font(hdc, prefs.typeface.as_deref(), font_dip);
             let reset = self.edit_purpose != purpose;
             self.edit_purpose = purpose;
-            self.ensure_edit(purpose, rect, &init_text, font_dip, reset);
+            self.ensure_edit(purpose, rect, &init_text, line_px, reset);
             if let Some(name_rect) = self.input.service_name_rect {
-                self.ensure_edit(EditPurpose::ServiceName, name_rect, "", font_dip, reset);
+                self.ensure_edit(EditPurpose::ServiceName, name_rect, "", line_px, reset);
             }
-            self.sync_edit_font(prefs.typeface.as_deref(), font_dip);
         } else {
             self.hide_edit();
         }
@@ -2132,8 +2117,8 @@ impl Drop for SettingsWindow {
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
-                if let Some((_, _, font)) = self.edit_font.take() {
-                    let _ = DeleteObject(HGDIOBJ(font.0));
+                if let Some(font) = self.edit_font.take() {
+                    let _ = DeleteObject(HGDIOBJ(font.handle.0));
                 }
             }
             self.hwnd = HWND::default();
@@ -2155,7 +2140,16 @@ fn add_rail_control(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn fade_scroll_edges(g: &Graphics, view: D2D_RECT_F, surface: &str, scroll: f32, max: f32) {
+    let depth = ((view.bottom - view.top) * 0.1).min(12.0);
+    if scroll > 1.0 {
+        section::fade(g, D2D_RECT_F { bottom: view.top + depth, ..view }, surface, Edge::Top);
+    }
+    if max - scroll > 1.0 {
+        section::fade(g, D2D_RECT_F { top: view.bottom - depth, ..view }, surface, Edge::Bottom);
+    }
+}
+
 fn preview_offset(selected_cell: Option<(f32, f32)>, available: f32) -> f32 {
     selected_cell.map_or(0.0, |(start, width)| {
         (start + width - available).clamp(0.0, start)
@@ -2176,16 +2170,18 @@ fn draw_taskbar_preview(
     y: f32,
     bar_h: f32,
     light: bool,
-    preview_scroll_x: f32,
+    preview_scroll_x: Option<f32>,
     hits: &mut Vec<HitRegion>,
 ) -> (f32, D2D_RECT_F, f32, f32) {
     let pad_y = 4.0;
-    let preview_rect = D2D_RECT_F { left: x + 12.0, top: y + 36.0, right: x + w - 12.0, bottom: y + 36.0 + bar_h + pad_y * 2.0 };
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: preview_rect.bottom + 12.0 });
-    let title_rect = D2D_RECT_F { top: y + 8.0, bottom: preview_rect.top - 4.0, ..preview_rect };
-    let bar_pal = crate::theme::palette(if light { 1 } else { 2 });
-    fill_round(g, preview_rect, 6.0, hex_color(bar_pal.preview_bg));
-    stroke_round(g, preview_rect, 6.0, hex_color(bar_pal.card_border));
+    let title_rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + SECTION_HEADER_H };
+    let top = title_rect.bottom + 4.0;
+    let preview_rect = D2D_RECT_F { left: x, top, right: x + w, bottom: top + bar_h + pad_y * 2.0 };
+    let bar_pal = palette_with_scheme(if light { 1 } else { 2 }, prefs.color_scheme);
+    fill_round(g, preview_rect, button::radius(), hex_color(bar_pal.preview_bg));
+    if crate::theme::system_high_contrast() {
+        stroke_round(g, preview_rect, 0.0, hex_color(pal.input_border));
+    }
     let clip = D2D_RECT_F { left: preview_rect.left + 4.0, right: preview_rect.right - 4.0, ..preview_rect };
     let mut pos = 0.0;
     let mut selected_cell = None;
@@ -2205,16 +2201,14 @@ fn draw_taskbar_preview(
     let total_w = cells.last().map_or(0.0, |(_, p, width, _)| p + width);
     let avail = (clip.right - clip.left - 6.0).max(1.0);
     let max_scroll = (total_w - avail).max(0.0);
-    let eff_offset = if preview_scroll_x < 0.0 {
-        preview_offset(selected_cell, avail).min(max_scroll)
-    } else {
-        preview_scroll_x.clamp(0.0, max_scroll)
-    };
+    let eff_offset = preview_scroll_x
+        .unwrap_or_else(|| preview_offset(selected_cell, avail))
+        .clamp(0.0, max_scroll);
 
     let mut header_right = preview_rect.right;
     if max_scroll > 0.5 {
         let btn_w = 24.0;
-        let next_btn = D2D_RECT_F { left: preview_rect.right - btn_w, top: y + 7.0, right: preview_rect.right, bottom: preview_rect.top - 5.0 };
+        let next_btn = D2D_RECT_F { left: title_rect.right - btn_w, ..title_rect };
         let prev_btn = D2D_RECT_F { left: next_btn.left - 4.0 - btn_w, top: next_btn.top, right: next_btn.left - 4.0, bottom: next_btn.bottom };
         for (rect, icon, dir, enabled) in [
             (prev_btn, Icon::ChevronLeft, -1, eff_offset > 0.5),
@@ -2231,14 +2225,17 @@ fn draw_taskbar_preview(
     let hidden = selected.is_some_and(|key| !prefs.shown(key));
     let hint = if hidden { "此项已隐藏" } else { "点击指标可设置" };
     let hint_w = text_width(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL) + 4.0;
-    if hidden || (!cells.is_empty() && header_right - title_rect.left > hint_w + 120.0) {
-        draw_text_line(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
-            D2D_RECT_F { left: header_right - hint_w, right: header_right, ..title_rect },
-            hex_color(if hidden { pal.warning } else { pal.muted }));
-        header_right -= hint_w + 8.0;
+    let mut header_left = x;
+    if hidden || (!cells.is_empty() && header_right - x > hint_w + 140.0) {
+        draw_text_line(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+            D2D_RECT_F { right: x + hint_w, ..title_rect }, hex_color(if hidden { pal.warning } else { pal.muted }));
+        header_left += hint_w + 8.0;
     }
-    draw_text_line(g, family, title, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING, D2D_RECT_F { right: header_right, ..title_rect }, hex_color(pal.ink));
+    section_heading(g, family, pal, title, title_rect, header_left, header_right);
+    if cells.is_empty() {
+        draw_text_line(g, family, "在左侧打开指标开关即可预览", 12.0, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER, preview_rect, hex_color(bar_pal.muted));
+    }
 
     let start = clip.left + 3.0 - eff_offset;
     unsafe {
@@ -2254,11 +2251,19 @@ fn draw_taskbar_preview(
         left_pad = right_pad;
         if let Some(rect) = clip_rect(cell, clip) {
             draw_strip_item(g, item, prefs, px, cell_top, width, bar_h, light, false, chosen, 0.0);
+            if px < clip.left {
+                let right = rect.right.min(clip.left + 24.0);
+                section::fade(g, D2D_RECT_F { right, ..rect }, bar_pal.preview_bg, Edge::Left);
+            }
+            if px + width > clip.right {
+                let left = rect.left.max(clip.right - 24.0);
+                section::fade(g, D2D_RECT_F { left, ..rect }, bar_pal.preview_bg, Edge::Right);
+            }
             hits.push(HitRegion { rect, action: SettingsAction::SelectPage(Some(item.key.clone())) });
         }
     }
     unsafe { g.dc_target.PopAxisAlignedClip(); }
-    (preview_rect.bottom + 24.0, preview_rect, max_scroll, eff_offset)
+    (preview_rect.bottom + SECTION_GAP, preview_rect, max_scroll, eff_offset)
 }
 
 fn matching_fonts<'a>(fonts: &'a [FontChoice], query: &str) -> Vec<&'a FontChoice> {
@@ -2291,85 +2296,49 @@ fn draw_general_settings_page(
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
     desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
 ) -> (f32, Option<D2D_RECT_F>, f32, usize, D2D_RECT_F) {
-    y = section_label(g, family, pal, "外观与启动", x, y);
-    let card1_h = 296.0;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card1_h });
-    draw_choice_setting(
+    y = section_label(g, family, pal, "外观与启动", x, y, w);
+    y = draw_choice_setting(
         g, family, pal, "界面主题", &["跟随系统", "浅色", "深色"], prefs.theme_mode as usize,
-        x + 14.0, y + 10.0, w - 28.0, hits, |i| SettingsAction::SetTheme(i as i32),
+        x, y, w, hits, |i| SettingsAction::SetTheme(i as i32),
     );
-    draw_row_divider(g, pal, x + 14.0, y + 52.0, w - 28.0);
-    draw_choice_setting(
-        g, family, pal, "数据配色", &["经典", "海洋蓝", "莫兰迪", "极简"], prefs.color_scheme as usize,
-        x + 14.0, y + 58.0, w - 28.0, hits, |i| SettingsAction::SetColorScheme(i as i32),
+    y = draw_scheme_picker(g, family, pal, prefs, x, y, w, hits);
+    y = draw_choice_setting(
+        g, family, pal, "任务栏图形底色", &["经典黑底", "柔和浅底"], usize::from(!prefs.dark_gauge_track),
+        x, y, w, hits, |i| SettingsAction::SetDarkGaugeTrack(i == 0),
     );
-    draw_row_divider(g, pal, x + 14.0, y + 100.0, w - 28.0);
-    draw_choice_setting(
-        g,
-        family,
-        pal,
-        "任务栏图形底色",
-        &["经典黑底", "柔和浅底"],
-        usize::from(!prefs.dark_gauge_track),
-        x + 14.0,
-        y + 106.0,
-        w - 28.0,
-        hits,
-        |i| SettingsAction::SetDarkGaugeTrack(i == 0),
+    y = draw_choice_setting(
+        g, family, pal, "显示位置", &["主任务栏", "副屏任务栏"], prefs.taskbar_target.clamp(0, 1) as usize,
+        x, y, w, hits, |i| SettingsAction::SetTaskbarTarget(i as i32),
     );
-    draw_row_divider(g, pal, x + 14.0, y + 148.0, w - 28.0);
-    draw_choice_setting(
-        g,
-        family,
-        pal,
-        "显示位置",
-        &["主任务栏", "副屏任务栏"],
-        prefs.taskbar_target.clamp(0, 1) as usize,
-        x + 14.0,
-        y + 154.0,
-        w - 28.0,
-        hits,
-        |i| SettingsAction::SetTaskbarTarget(i as i32),
-    );
-    draw_row_divider(g, pal, x + 14.0, y + 196.0, w - 28.0);
-    draw_toggle_setting(
-        g, family, pal, "开机自动启动", starts_on_login(),
-        x + 14.0, y + 202.0, w - 28.0, hits, SettingsAction::ToggleLogin,
-    );
-    draw_row_divider(g, pal, x + 14.0, y + 244.0, w - 28.0);
+    draw_toggle_setting(g, family, pal, "开机自动启动", starts_on_login(),
+        x, y, w, hits, SettingsAction::ToggleLogin);
     let iv_idx = match prefs.interval { 1 => 0, 5 => 2, _ => 1 };
-    draw_choice_setting(
+    y = draw_choice_setting(
         g, family, pal, "刷新间隔", &["1 秒", "2 秒", "5 秒"], iv_idx,
-        x + 14.0, y + 250.0, w - 28.0, hits, |i| SettingsAction::SetInterval([1, 2, 5][i]),
+        x, y + ROW_H, w, hits, |i| SettingsAction::SetInterval([1, 2, 5][i]),
     );
-    y += card1_h + 16.0;
 
     // Font section with bounded scrollable list
-    y = section_label(g, family, pal, "字体", x, y);
+    y = section_label(g, family, pal, "字体", x, y + SECTION_GAP, w);
     let filtered = if dropdown_open { matching_fonts(fonts, font_query) } else { Vec::new() };
     let show_default_row = dropdown_open && font_query.trim().is_empty();
     let total_rows = usize::from(show_default_row) + filtered.len();
     let list_content_h = total_rows.max(1) as f32 * FONT_ROW_H;
-    let max_list_rows = ((viewport.bottom - viewport.top - 58.0) / FONT_ROW_H).floor().max(1.0);
+    let list_overhead = button::HEIGHT + 3.0 * CONTROL_GAP;
+    let max_list_rows = ((viewport.bottom - viewport.top - list_overhead - 4.0) / FONT_ROW_H).floor().max(1.0);
     let list_h = if dropdown_open {
         list_content_h.min(FONT_LIST_MAX_H).min(max_list_rows * FONT_ROW_H)
     } else { 0.0 };
     let font_max_scroll = if dropdown_open { (list_content_h - list_h).max(0.0) } else { 0.0 };
-    let drop_h = if dropdown_open { 54.0 + list_h } else { 0.0 };
     let mut font_list_rect = None;
-    let card2_h = 236.0 + drop_h;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card2_h });
-    draw_text_line(
-        g, family, "全局字体", 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: x + 14.0, top: y + 10.0, right: x + 120.0, bottom: y + 42.0 },
-        hex_color(pal.ink),
-    );
+    let (group, mut next_y) = choice_row(g, family, pal, "全局字体", x, y, w, CHOICE_WIDTH);
+    let reset_font = D2D_RECT_F { left: group.right - TRAILING_CONTROL_W, ..group };
     let chosen_label = prefs
         .typeface
         .as_deref()
         .and_then(|k| fonts.iter().find(|f| f.key == k).map(|f| f.display.as_str()))
         .unwrap_or("系统默认");
-    let picker_rect = D2D_RECT_F { left: (x + w - 270.0).max(x + 128.0), top: y + 10.0, right: x + w - 50.0, bottom: y + 42.0 };
+    let picker_rect = D2D_RECT_F { right: reset_font.left - CONTROL_GAP, ..group };
     let picker_fg = button::face(g, pal, picker_rect, ButtonStyle::choice(dropdown_open));
     draw_text_line(
         g, family, chosen_label, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2383,7 +2352,6 @@ fn draw_general_settings_page(
     );
     hits.push(HitRegion { rect: picker_rect, action: SettingsAction::ToggleFontDropdown });
 
-    let reset_font = D2D_RECT_F { left: x + w - 42.0, top: y + 11.0, right: x + w - 14.0, bottom: y + 41.0 };
     let font_modified = prefs.typeface.is_some();
     draw_reset_button(g, pal, reset_font, font_modified, tooltips);
     if font_modified {
@@ -2391,25 +2359,23 @@ fn draw_general_settings_page(
     }
 
     if dropdown_open {
-        let box_rect = D2D_RECT_F { left: x + 14.0, top: y + 48.0, right: x + w - 14.0, bottom: y + 48.0 + drop_h - 4.0 };
-        fill_round(g, box_rect, 7.0, hex_color(pal.input));
-        stroke_round(g, box_rect, 7.0, hex_color(pal.input_border));
-        *desired_edit = Some((
-            EditPurpose::FontSearch,
-            D2D_RECT_F { left: box_rect.left + 8.0, top: box_rect.top + 8.0, right: box_rect.right - 84.0, bottom: box_rect.top + 36.0 },
-            font_query.to_string(),
-        ));
+        let top = group.bottom + CONTROL_GAP;
+        let box_rect = D2D_RECT_F { left: x, top, right: x + w, bottom: top + list_overhead + list_h };
+        next_y = box_rect.bottom + CONTROL_GAP - (ROW_H - button::HEIGHT) * 0.5;
+        fill_round(g, box_rect, button::radius(), hex_color(pal.input));
+        stroke_round(g, box_rect, button::radius(), hex_color(pal.shell_border));
         let count_lbl = format!("共 {} 款", total_rows);
-        draw_text_line(
-            g, family, &count_lbl, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
-            D2D_RECT_F { left: box_rect.right - 78.0, top: box_rect.top + 8.0, right: box_rect.right - 10.0, bottom: box_rect.top + 36.0 },
-            hex_color(pal.muted),
-        );
+        let count_width = text_width(g, family, &count_lbl, 11.5, DWRITE_FONT_WEIGHT_NORMAL).max(68.0);
+        let count = button_rect(box_rect.right - CONTROL_GAP, top + CONTROL_GAP + button::HEIGHT * 0.5, count_width);
+        let search = D2D_RECT_F { left: x + CONTROL_GAP, right: count.left - CONTROL_GAP, ..count };
+        *desired_edit = Some((EditPurpose::FontSearch, search, font_query.to_string()));
+        draw_text_line(g, family, &count_lbl, 11.5, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING, count, hex_color(pal.muted));
         let list_rect = D2D_RECT_F {
             left: box_rect.left + 4.0,
-            top: box_rect.top + 42.0,
+            top: search.bottom + CONTROL_GAP,
             right: box_rect.right - 4.0,
-            bottom: box_rect.top + 42.0 + list_h,
+            bottom: box_rect.bottom - CONTROL_GAP,
         };
         font_list_rect = Some(list_rect);
         let clamped_scroll = font_scroll_y.clamp(0.0, font_max_scroll);
@@ -2429,7 +2395,7 @@ fn draw_general_settings_page(
             );
         } else {
             let mut draw_font_row = |idx: usize, key: Option<&str>, display: &str, preview_txt: &str, is_sel: bool| {
-                let fy = list_rect.top + idx as f32 * FONT_ROW_H - clamped_scroll + 3.0;
+                let fy = list_rect.top + idx as f32 * FONT_ROW_H - clamped_scroll + (FONT_ROW_H - button::HEIGHT) * 0.5;
                 let row = D2D_RECT_F { left: list_rect.left + 4.0, top: fy, right: list_rect.right - row_right_pad, bottom: fy + button::HEIGHT };
                 if row.bottom <= list_rect.top || row.top >= list_rect.bottom
                     || row.bottom <= viewport.top || row.top >= viewport.bottom
@@ -2488,40 +2454,23 @@ fn draw_general_settings_page(
         }
     }
 
-    let fy = y + 48.0 + drop_h;
-    draw_row_divider(g, pal, x + 14.0, fy, w - 28.0);
-    draw_choice_setting(
+    y = draw_choice_setting(
         g, family, pal, "任务栏字体粗细", &["常规", "半粗", "粗体"], prefs.strip_weight as usize,
-        x + 14.0, fy + 6.0, w - 28.0, hits, |i| SettingsAction::SetStripWeight(i as i32),
+        x, next_y, w, hits, |i| SettingsAction::SetStripWeight(i as i32),
     );
-    draw_row_divider(g, pal, x + 14.0, fy + 48.0, w - 28.0);
     draw_toggle_setting(
         g, family, pal, "统一任务栏字号（保留单独设置）", prefs.uniform_strip_font,
-        x + 14.0, fy + 54.0, w - 28.0, hits, SettingsAction::ToggleUniformFont,
+        x, y, w, hits, SettingsAction::ToggleUniformFont,
     );
-    draw_row_divider(g, pal, x + 14.0, fy + 96.0, w - 28.0);
-    draw_slider_row(
-        g, family, pal, prefs, "任务栏字号", prefs.font_size, 8, 14, SliderId::DefaultFont,
-        x + 14.0, fy + 102.0, w - 28.0, hits, sliders, tooltips,
-    );
-    draw_row_divider(g, pal, x + 14.0, fy + 140.0, w - 28.0);
-    draw_slider_row(
-        g, family, pal, prefs, "界面字号", prefs.ui_font_size, 10, 14, SliderId::UiFont,
-        x + 14.0, fy + 146.0, w - 28.0, hits, sliders, tooltips,
-    );
-    y += card2_h + 16.0;
+    y += ROW_H;
+    draw_slider_row(g, family, pal, prefs, "任务栏字号", prefs.font_size, 8, 14, SliderId::DefaultFont,
+        x, y, w, hits, sliders, tooltips);
+    y += ROW_H;
+    draw_slider_row(g, family, pal, prefs, "界面字号", prefs.ui_font_size, 10, 14, SliderId::UiFont,
+        x, y, w, hits, sliders, tooltips);
+    y += ROW_H + SECTION_GAP;
 
-    // Default sizes
-    y = section_label(g, family, pal, "任务栏默认尺寸", x, y);
-    let card3_h = 52.0;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card3_h });
-    draw_slider_row(
-        g, family, pal, prefs, "指标间距", prefs.default_gap(), 0, 32, SliderId::DefaultGap,
-        x + 14.0, y + 10.0, w - 28.0, hits, sliders, tooltips,
-    );
-    y += card3_h + 16.0;
-
-    // Global gauge defaults + 3 live sample gauges
+    // Use the taskbar palette and actual configured sizes in the section preview.
     let eff_gauges = prefs.effective_global_gauges();
     let sample_ring = MeterStyle { shape: MeterKind::Ring as i32, ..Default::default() };
     let sample_col = MeterStyle { shape: MeterKind::Column as i32, ..Default::default() };
@@ -2532,17 +2481,19 @@ fn draw_general_settings_page(
     let hw = sample_hor.bar_width(&eff_gauges) as f32;
     let hh = sample_hor.bar_height(&eff_gauges) as f32;
     let sample_w = rw + cw + hw + 40.0;
-    let label_w = text_width(g, family, "图形默认尺寸", 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    let stacked = w < sample_w + label_w + 16.0;
-    let sample_y = if stacked { y + 30.0 } else { y };
-    draw_text_line(
-        g, family, "图形默认尺寸", 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: x, top: y, right: (x + w).min(x + 160.0), bottom: y + if stacked { 26.0 } else { 36.0 } },
-        hex_color(pal.ink),
-    );
-    let sx = x + w - sample_w;
-    let preview = D2D_RECT_F { left: sx, top: sample_y, right: x + w, bottom: sample_y + 36.0 };
-    let bar_pal = crate::theme::palette(if light { 1 } else { 2 });
+    let title = "任务栏默认尺寸";
+    let title_w = text_width(g, family, title, section::TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 4.0;
+    let stacked = w < 2.0 * (sample_w + CONTROL_GAP) + title_w;
+    let sx = if stacked { x + (w - sample_w) * 0.5 } else { x + w - sample_w };
+    let sample_y = if stacked {
+        section_label(g, family, pal, title, x, y, w)
+    } else {
+        let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 36.0 };
+        section_heading(g, family, pal, title, row, x, sx - CONTROL_GAP);
+        y
+    };
+    let preview = D2D_RECT_F { left: sx, top: sample_y, right: sx + sample_w, bottom: sample_y + 36.0 };
+    let bar_pal = palette_with_scheme(if light { 1 } else { 2 }, prefs.color_scheme);
     fill_round(g, preview, 6.0, hex_color(bar_pal.preview_bg));
     stroke_round(g, preview, 6.0, hex_color(bar_pal.card_border));
     let mut left = sx + 12.0;
@@ -2551,48 +2502,45 @@ fn draw_general_settings_page(
         draw_strip_sample(g, prefs, style, color, D2D_RECT_F { left, top, right: left + width, bottom: top + height }, light);
         left += width + 8.0;
     }
-    y = sample_y + 44.0;
+    y = preview.bottom + 4.0;
 
-    let card4_h = 228.0;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card4_h });
-    draw_slider_row(g, family, pal, prefs, "圆环直径", sample_ring.circle_size(&eff_gauges), 10, 28, SliderId::GlobalDiameter, x + 14.0, y + 10.0, w - 28.0, hits, sliders, tooltips);
-    draw_row_divider(g, pal, x + 14.0, y + 48.0, w - 28.0);
-    draw_slider_row(g, family, pal, prefs, "竖柱宽度", sample_col.bar_width(&eff_gauges), 6, 28, SliderId::GlobalColW, x + 14.0, y + 54.0, w - 28.0, hits, sliders, tooltips);
-    draw_row_divider(g, pal, x + 14.0, y + 92.0, w - 28.0);
-    draw_slider_row(g, family, pal, prefs, "竖柱高度", sample_col.bar_height(&eff_gauges), 10, 28, SliderId::GlobalColH, x + 14.0, y + 98.0, w - 28.0, hits, sliders, tooltips);
-    draw_row_divider(g, pal, x + 14.0, y + 136.0, w - 28.0);
-    draw_slider_row(g, family, pal, prefs, "横柱宽度", sample_hor.bar_width(&eff_gauges), 12, 96, SliderId::GlobalHorizW, x + 14.0, y + 142.0, w - 28.0, hits, sliders, tooltips);
-    draw_row_divider(g, pal, x + 14.0, y + 180.0, w - 28.0);
-    draw_slider_row(g, family, pal, prefs, "横柱高度", sample_hor.bar_height(&eff_gauges), 6, 26, SliderId::GlobalHorizH, x + 14.0, y + 186.0, w - 28.0, hits, sliders, tooltips);
-    y += card4_h + 16.0;
+    for (label, value, min, max, id) in [
+        ("指标间距", prefs.default_gap(), 0, 32, SliderId::DefaultGap),
+        ("圆环直径", sample_ring.circle_size(&eff_gauges), 10, 28, SliderId::GlobalDiameter),
+        ("竖柱宽度", sample_col.bar_width(&eff_gauges), 6, 28, SliderId::GlobalColW),
+        ("竖柱高度", sample_col.bar_height(&eff_gauges), 10, 28, SliderId::GlobalColH),
+        ("横柱宽度", sample_hor.bar_width(&eff_gauges), 12, 96, SliderId::GlobalHorizW),
+        ("横柱高度", sample_hor.bar_height(&eff_gauges), 6, 26, SliderId::GlobalHorizH),
+    ] {
+        draw_slider_row(g, family, pal, prefs, label, value, min, max, id, x, y, w, hits, sliders, tooltips);
+        y += ROW_H;
+    }
+    y += SECTION_GAP;
 
     let update_top = y;
     y = draw_update_card(g, family, pal, prefs, update, x, w, y, hits);
-    let update_rect = D2D_RECT_F { left: x, top: update_top, right: x + w, bottom: y - 8.0 };
+    let update_rect = D2D_RECT_F { left: x, top: update_top, right: x + w, bottom: y - SECTION_GAP };
 
+    let exit = if pending_exit_confirm { "确认退出" } else { "退出程序" };
+    let hint = if pending_exit_confirm { "确定退出 StatBar？退出后任务栏不再显示监控。" }
+        else { "关闭窗口后仍在后台运行。全部隐藏时暂停监测，已开启的提醒除外。" };
+    let cancel_w = if pending_exit_confirm { SHORT_ACTION_W + CONTROL_GAP } else { 0.0 };
+    let exit_w = action_width(g, family, exit);
+    let right = x + w - cancel_w - exit_w - CONTROL_GAP;
+    let height = wrapped_height(g, family, hint, 11.5, right - x).max(ROW_H);
+    let mid = y + height * 0.5;
+    draw_wrapped_text(g, family, hint, 11.5, D2D_RECT_F { left: x, top: y, right, bottom: y + height },
+        if pending_exit_confirm { pal.danger } else { pal.muted });
+    let exit_btn = button_rect(x + w - cancel_w, mid, exit_w);
+    button::text(g, family, pal, exit_btn, exit, ButtonStyle::Danger);
+    let action = if pending_exit_confirm { SettingsAction::ExitApp } else { SettingsAction::RequestExitApp };
+    hits.push(HitRegion { rect: exit_btn, action });
     if pending_exit_confirm {
-        let cancel_w = (text_width(g, family, "取消", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(66.0);
-        let confirm_w = (text_width(g, family, "确认退出", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(88.0);
-        let cancel_btn = D2D_RECT_F { left: x + w - cancel_w, top: y + 5.0, right: x + w, bottom: y + 35.0 };
-        let confirm_btn = D2D_RECT_F { left: cancel_btn.left - 8.0 - confirm_w, top: y + 5.0, right: cancel_btn.left - 8.0, bottom: y + 35.0 };
-        draw_wrapped_text(
-            g, family, "确定退出 StatBar？退出后任务栏不再显示监控。", 11.5,
-            D2D_RECT_F { left: x, top: y, right: (confirm_btn.left - 10.0).max(x + 80.0), bottom: y + 40.0 },
-            pal.danger,
-        );
-        button::text(g, family, pal, confirm_btn, "确认退出", ButtonStyle::Danger);
-        button::text(g, family, pal, cancel_btn, "取消", ButtonStyle::Normal);
-        hits.push(HitRegion { rect: confirm_btn, action: SettingsAction::ExitApp });
-        hits.push(HitRegion { rect: cancel_btn, action: SettingsAction::CancelExitApp });
-    } else {
-        let exit_w = (text_width(g, family, "退出程序", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(90.0);
-        draw_wrapped_text(g, family, "关闭窗口后仍在后台运行。全部隐藏时暂停监测，已开启的提醒除外。", 11.5,
-            D2D_RECT_F { left: x, top: y, right: x + w - exit_w - 8.0, bottom: y + 40.0 }, pal.muted);
-        let exit_btn = D2D_RECT_F { left: x + w - exit_w, top: y + 5.0, right: x + w, bottom: y + 35.0 };
-        button::text(g, family, pal, exit_btn, "退出程序", ButtonStyle::Danger);
-        hits.push(HitRegion { rect: exit_btn, action: SettingsAction::RequestExitApp });
+        let cancel = button_rect(x + w, mid, SHORT_ACTION_W);
+        button::text(g, family, pal, cancel, "取消", ButtonStyle::Normal);
+        hits.push(HitRegion { rect: cancel, action: SettingsAction::CancelExitApp });
     }
-    (y + 48.0, font_list_rect, font_max_scroll, total_rows, update_rect)
+    (y + height, font_list_rect, font_max_scroll, total_rows, update_rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2607,9 +2555,9 @@ fn draw_update_card(
     mut y: f32,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    y = section_label(g, family, pal, "软件更新", x, y);
-    let inner_x = x + 14.0;
-    let inner_w = (w - 28.0).max(120.0);
+    y = section_label(g, family, pal, "软件更新", x, y, w);
+    let inner_x = x;
+    let inner_w = w;
 
     let (top_btn_label, top_btn_action) = match &update.state {
         UpdateState::Checking => ("检查中…", None),
@@ -2617,10 +2565,8 @@ fn draw_update_card(
         UpdateState::Verifying(_) | UpdateState::Applying(_) => ("更新中…", None),
         _ => ("检查更新", Some(SettingsAction::CheckForUpdates)),
     };
-    let top_btn_w = (text_width(g, family, top_btn_label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0)
-        .max(88.0)
-        .min((inner_w * 0.42).max(76.0));
-    let status_max_w = (inner_w - top_btn_w - 12.0).max(80.0);
+    let top_btn_w = action_width(g, family, top_btn_label).min((inner_w * 0.42).max(76.0));
+    let status_max_w = (inner_w - top_btn_w - CONTROL_GAP).max(1.0);
 
     let (status_text, status_color) = match &update.state {
         UpdateState::Idle => match update.last_checked_label() {
@@ -2671,8 +2617,8 @@ fn draw_update_card(
         UpdateState::Error { message, .. } => (message.clone(), pal.danger),
     };
 
-    let status_h = multiline_wrapped_height(g, family, &status_text, 11.5, status_max_w);
-    let top_row_h = (22.0 + status_h).max(38.0);
+    let status_h = wrapped_height(g, family, &status_text, 11.5, status_max_w);
+    let top_row_h = (22.0 + status_h).max(ROW_H);
     let progress_frac = match &update.state {
         UpdateState::Downloading { downloaded, total, .. } => Some(match total {
             Some(tot) if *tot > 0 => (*downloaded as f32 / *tot as f32).clamp(0.0, 1.0),
@@ -2691,7 +2637,8 @@ fn draw_update_card(
     let mut panel_notes_h = 0.0f32;
     let mut panel_fallback: Option<&'static str> = None;
     let mut panel_fallback_h = 0.0f32;
-    let mut btn_rows: Vec<Vec<(f32, &str, SettingsAction, ButtonStyle)>> = Vec::new();
+    let mut buttons = Vec::new();
+    let mut columns = 1;
 
     if let Some(rel) = release {
         let skipped = prefs.is_version_skipped(&rel.version);
@@ -2708,17 +2655,16 @@ fn draw_update_card(
             }
         }
         panel_header = head_parts.join(" · ");
-        panel_notes_h = multiline_wrapped_height(g, family, &rel.notes_summary, 11.5, box_inner_w);
+        panel_notes_h = wrapped_height(g, family, &rel.notes_summary, 11.5, box_inner_w);
         if let Err(reason) = update.can_self_update(rel) {
             panel_fallback = Some(reason);
-            panel_fallback_h = multiline_wrapped_height(g, family, reason, 11.5, box_inner_w) + 4.0;
+            panel_fallback_h = wrapped_height(g, family, reason, 11.5, box_inner_w) + 4.0;
         }
         let show_actions = !matches!(
             update.state,
             UpdateState::Downloading { .. } | UpdateState::Verifying(_) | UpdateState::Applying(_)
         );
         if show_actions {
-            let mut btns: Vec<(&str, SettingsAction, ButtonStyle)> = Vec::new();
             if panel_fallback.is_none() {
                 let primary_lbl = if matches!(update.state, UpdateState::Error { .. }) {
                     "重试更新"
@@ -2727,72 +2673,33 @@ fn draw_update_card(
                 } else {
                     "下载并更新"
                 };
-                btns.push((primary_lbl, SettingsAction::StartUpdate, ButtonStyle::Primary));
-                btns.push(("查看发布页", SettingsAction::OpenReleasePage, ButtonStyle::Link));
+                buttons.push((primary_lbl, SettingsAction::StartUpdate, ButtonStyle::Primary));
+                buttons.push(("查看发布页", SettingsAction::OpenReleasePage, ButtonStyle::Link));
             } else {
-                btns.push(("前往手动下载", SettingsAction::OpenReleasePage, ButtonStyle::Link));
+                buttons.push(("前往手动下载", SettingsAction::OpenReleasePage, ButtonStyle::Link));
             }
             if skipped {
-                btns.push(("取消忽略", SettingsAction::ClearSkippedVersion, ButtonStyle::Normal));
+                buttons.push(("取消忽略", SettingsAction::ClearSkippedVersion, ButtonStyle::Normal));
             } else {
-                btns.push((
+                buttons.push((
                     "忽略此版本",
                     SettingsAction::SkipUpdateVersion(rel.version.clone()),
                     ButtonStyle::Normal,
                 ));
             }
 
-            let mut cur_w = 0.0f32;
-            btn_rows.push(Vec::new());
-            for (lbl, act, style) in btns {
-                let extra = if style == ButtonStyle::Link { 38.0 } else { 24.0 };
-                let bw = (text_width(g, family, lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + extra)
-                    .max(76.0)
-                    .min(box_inner_w);
-                let need = if btn_rows.last().unwrap().is_empty() {
-                    bw
-                } else {
-                    8.0 + bw
-                };
-                if !btn_rows.last().unwrap().is_empty() && cur_w + need > box_inner_w {
-                    btn_rows.push(vec![(bw, lbl, act, style)]);
-                    cur_w = bw;
-                } else {
-                    btn_rows.last_mut().unwrap().push((bw, lbl, act, style));
-                    cur_w += need;
-                }
-            }
+            let minimum = buttons.iter().map(|(label, _, style)| {
+                let padding = if *style == ButtonStyle::Link { 32.0 } else { 16.0 };
+                text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + padding
+            }).fold(ACTION_W, f32::max);
+            columns = grid_columns(box_inner_w, minimum, CONTROL_GAP, buttons.len());
         }
-        let btn_area_h = if btn_rows.is_empty() {
-            0.0
-        } else {
-            8.0 + btn_rows.len() as f32 * 30.0 + (btn_rows.len().saturating_sub(1)) as f32 * 8.0
-        };
+        let btn_area_h = buttons.len().div_ceil(columns) as f32 * (button::HEIGHT + CONTROL_GAP);
         panel_h = 10.0 + 22.0 + 4.0 + panel_notes_h + panel_fallback_h + btn_area_h + 10.0;
     }
 
-    let panel_block_h = if panel_h > 0.0 { 10.0 + panel_h } else { 0.0 };
-    let toggles_h = 12.0 + 36.0 + 12.0 + 36.0;
-    let card_h = 10.0 + top_row_h + progress_h + panel_block_h + toggles_h + 10.0;
-
-    draw_card(
-        g,
-        pal,
-        D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + card_h,
-        },
-    );
-
-    let mut ry = y + 10.0;
-    let top_btn = D2D_RECT_F {
-        left: inner_x + inner_w - top_btn_w,
-        top: ry + 4.0,
-        right: inner_x + inner_w,
-        bottom: ry + 34.0,
-    };
+    let mut ry = y;
+    let top_btn = button_rect(inner_x + inner_w, ry + top_row_h * 0.5, top_btn_w);
     if let Some(action) = top_btn_action {
         let style = if matches!(action, SettingsAction::CancelUpdate) {
             ButtonStyle::Danger
@@ -2818,7 +2725,7 @@ fn draw_update_card(
         D2D_RECT_F {
             left: inner_x,
             top: ry,
-            right: top_btn.left - 10.0,
+            right: top_btn.left - CONTROL_GAP,
             bottom: ry + 22.0,
         },
         hex_color(pal.ink),
@@ -2831,7 +2738,7 @@ fn draw_update_card(
         D2D_RECT_F {
             left: inner_x,
             top: ry + 22.0,
-            right: top_btn.left - 10.0,
+            right: top_btn.left - CONTROL_GAP,
             bottom: ry + 22.0 + status_h,
         },
         status_color,
@@ -2869,8 +2776,7 @@ fn draw_update_card(
             right: inner_x + inner_w,
             bottom: ry + panel_h,
         };
-        fill_round(g, panel, 6.0, hex_color(pal.tile));
-        stroke_round(g, panel, 6.0, hex_color(pal.card_border));
+        fill_round(g, panel, button::radius(), hex_color(pal.tile));
 
         let mut py = panel.top + 10.0;
         let px = panel.left + 10.0;
@@ -2926,57 +2832,29 @@ fn draw_update_card(
             py += rh;
         }
 
-        if !btn_rows.is_empty() {
-            py += 8.0;
-            for row in btn_rows {
-                let mut bx = px;
-                for (bw, lbl, act, style) in row {
-                    let rect = D2D_RECT_F {
-                        left: bx,
-                        top: py,
-                        right: bx + bw,
-                        bottom: py + 30.0,
-                    };
-                    button::text(g, family, pal, rect, lbl, style);
-                    hits.push(HitRegion { rect, action: act });
-                    bx = rect.right + 8.0;
-                }
-                py += 38.0;
+        for row in buttons.chunks(columns) {
+            py += CONTROL_GAP;
+            let stride = (box_inner_w + CONTROL_GAP) / row.len() as f32;
+            for (i, (label, action, style)) in row.iter().enumerate() {
+                let left = px + i as f32 * stride;
+                let rect = D2D_RECT_F {
+                    left, top: py, right: left + stride - CONTROL_GAP, bottom: py + button::HEIGHT,
+                };
+                button::text(g, family, pal, rect, label, *style);
+                hits.push(HitRegion { rect, action: action.clone() });
             }
+            py += button::HEIGHT;
         }
         ry = panel.bottom;
     }
 
-    draw_row_divider(g, pal, inner_x, ry + 6.0, inner_w);
-    ry += 12.0;
-    draw_toggle_setting(
-        g,
-        family,
-        pal,
-        "每天自动检查更新",
-        prefs.auto_check_updates,
-        inner_x,
-        ry,
-        inner_w,
-        hits,
-        SettingsAction::ToggleAutoCheckUpdates,
-    );
-    draw_row_divider(g, pal, inner_x, ry + 42.0, inner_w);
-    ry += 48.0;
-    draw_toggle_setting(
-        g,
-        family,
-        pal,
-        "包含测试版更新",
-        prefs.include_prerelease,
-        inner_x,
-        ry,
-        inner_w,
-        hits,
-        SettingsAction::ToggleIncludePrerelease,
-    );
-
-    y + card_h + 16.0
+    ry += 8.0;
+    draw_toggle_setting(g, family, pal, "每天自动检查更新", prefs.auto_check_updates,
+        inner_x, ry, inner_w, hits, SettingsAction::ToggleAutoCheckUpdates);
+    ry += ROW_H;
+    draw_toggle_setting(g, family, pal, "包含测试版更新", prefs.include_prerelease,
+        inner_x, ry, inner_w, hits, SettingsAction::ToggleIncludePrerelease);
+    ry + ROW_H + SECTION_GAP
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2992,7 +2870,6 @@ fn draw_item_settings_page(
     w: f32,
     mut y: f32,
     view_rect: D2D_RECT_F,
-    has_undo: bool,
     style_feedback: Option<&str>,
     city_query: &str,
     alias_draft: &str,
@@ -3002,210 +2879,138 @@ fn draw_item_settings_page(
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
     desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
 ) -> f32 {
-    // 1. Network item
     if item.key == "system:NET" {
-        y = section_label(g, family, pal, "任务栏显示", x, y);
-        let inner_w = w - 28.0;
-        let show_arrows = !prefs.hide_network_arrows;
-        let custom_colors = show_arrows && prefs.network_arrow_color_mode == 2;
-        let show_up = custom_colors && prefs.network_mode != 1;
-        let show_down = custom_colors && prefs.network_mode != 2;
-        let up_wraps = show_up && swatch_row_wraps(g, family, "上传颜色", inner_w);
-        let down_wraps = show_down && swatch_row_wraps(g, family, "下载颜色", inner_w);
-
-        let mut row_heights = vec![36.0, 36.0, 36.0];
-        if show_arrows {
-            row_heights.push(36.0);
-            row_heights.push(36.0);
-            if show_up {
-                row_heights.push(if up_wraps { 60.0 } else { 36.0 });
-            }
-            if show_down {
-                row_heights.push(if down_wraps { 60.0 } else { 36.0 });
-            }
-        }
-        let card_h = 20.0
-            + row_heights.iter().sum::<f32>()
-            + 12.0 * (row_heights.len() - 1) as f32;
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card_h });
-
-        let mut ry = y + 10.0;
+        y = section_label(g, family, pal, "任务栏显示", x, y, w);
         let cur = if prefs.network_mode == 0 { 0 } else { (3 - prefs.network_mode) as usize };
-        draw_choice_setting(
-            g, family, pal, "显示内容", &["上传与下载", "仅上传", "仅下载"], cur,
-            x + 14.0, ry, inner_w, hits,
+        y = draw_choice_setting(
+            g, family, pal, "显示内容", &["上传与下载", "仅上传", "仅下载"], cur, x, y, w, hits,
             |i| SettingsAction::SetNetworkMode(if i == 0 { 0 } else { (3 - i) as i32 }),
         );
-        draw_row_divider(g, pal, x + 14.0, ry + 42.0, inner_w);
-        ry += 48.0;
-        draw_choice_setting(
+        y = draw_choice_setting(
             g, family, pal, "流量统计", &["优先物理网卡", "全部网卡"],
-            usize::from(prefs.network_all_interfaces),
-            x + 14.0, ry, inner_w, hits,
+            usize::from(prefs.network_all_interfaces), x, y, w, hits,
             |i| SettingsAction::SetNetworkAllInterfaces(i == 1),
         );
-        draw_row_divider(g, pal, x + 14.0, ry + 42.0, inner_w);
-        ry += 48.0;
-        draw_toggle_setting(
-            g, family, pal, "显示方向箭头", show_arrows,
-            x + 14.0, ry, inner_w, hits, SettingsAction::ToggleNetworkArrows,
-        );
-        if show_arrows {
-            draw_row_divider(g, pal, x + 14.0, ry + 42.0, inner_w);
-            ry += 48.0;
-            draw_choice_setting(
+        draw_toggle_setting(g, family, pal, "显示方向箭头", !prefs.hide_network_arrows,
+            x, y, w, hits, SettingsAction::ToggleNetworkArrows);
+        y += ROW_H;
+        if !prefs.hide_network_arrows {
+            y = draw_choice_setting(
                 g, family, pal, "箭头粗细", &["细", "适中", "粗"],
-                prefs.network_arrow_weight.clamp(0, 2) as usize,
-                x + 14.0, ry, inner_w, hits,
+                prefs.network_arrow_weight.clamp(0, 2) as usize, x, y, w, hits,
                 |i| SettingsAction::SetNetworkArrowWeight(i as i32),
             );
-            draw_row_divider(g, pal, x + 14.0, ry + 42.0, inner_w);
-            ry += 48.0;
-            draw_choice_setting(
+            y = draw_choice_setting(
                 g, family, pal, "箭头颜色", &["自动", "素色", "自选"],
-                prefs.network_arrow_color_mode.clamp(0, 2) as usize,
-                x + 14.0, ry, inner_w, hits,
+                prefs.network_arrow_color_mode.clamp(0, 2) as usize, x, y, w, hits,
                 |i| SettingsAction::SetNetworkArrowColorMode(i as i32),
             );
-            if show_up {
-                draw_row_divider(g, pal, x + 14.0, ry + 42.0, inner_w);
-                ry += 48.0;
-                let row_h = draw_color_swatch_row(
-                    g, family, pal, "上传颜色", prefs.network_up_palette,
-                    x + 14.0, ry, inner_w, up_wraps, hits,
-                    |i| SettingsAction::SetNetworkUpColor(i as i32),
-                );
-                if show_down {
-                    draw_row_divider(g, pal, x + 14.0, ry + row_h + 6.0, inner_w);
-                    ry += row_h + 12.0;
-                    draw_color_swatch_row(
-                        g, family, pal, "下载颜色", prefs.network_down_palette,
-                        x + 14.0, ry, inner_w, down_wraps, hits,
-                        |i| SettingsAction::SetNetworkDownColor(i as i32),
-                    );
+            if prefs.network_arrow_color_mode == 2 {
+                if prefs.network_mode != 1 {
+                    y = draw_color_swatch_row(g, family, pal, "上传颜色", prefs.network_up_palette,
+                        x, y, w, hits, |i| SettingsAction::SetNetworkUpColor(i as i32));
                 }
-            } else if show_down {
-                draw_row_divider(g, pal, x + 14.0, ry + 42.0, inner_w);
-                ry += 48.0;
-                draw_color_swatch_row(
-                    g, family, pal, "下载颜色", prefs.network_down_palette,
-                    x + 14.0, ry, inner_w, down_wraps, hits,
-                    |i| SettingsAction::SetNetworkDownColor(i as i32),
-                );
+                if prefs.network_mode != 2 {
+                    y = draw_color_swatch_row(g, family, pal, "下载颜色", prefs.network_down_palette,
+                        x, y, w, hits, |i| SettingsAction::SetNetworkDownColor(i as i32));
+                }
             }
         }
-        y += card_h + 16.0;
 
-        y = section_label(g, family, pal, "任务栏尺寸", x, y);
+        y = section_label(g, family, pal, "任务栏尺寸", x, y + SECTION_GAP, w);
         let max_f = if prefs.network_mode == 0 { 14 } else { 20 };
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 96.0 });
-        draw_item_font(g, family, pal, prefs, &item.key, max_f, x, y + 10.0, w, hits, sliders, tooltips);
-        draw_row_divider(g, pal, x + 14.0, y + 48.0, w - 28.0);
-        draw_slider_row(g, family, pal, prefs, "右侧间距", prefs.gap_after(&item.key), 0, 32, SliderId::ItemGap(item.key.clone()), x + 14.0, y + 54.0, w - 28.0, hits, sliders, tooltips);
-        y += 112.0;
-
-        y = draw_history_card(g, family, pal, prefs, &item.key, x, w, y, hits);
-        return draw_style_actions(g, family, pal, prefs, &item.key, x, w, y, has_undo, style_feedback, hits);
+        draw_item_font(g, family, pal, prefs, &item.key, max_f, x, y, w, hits, sliders, tooltips);
+        y += ROW_H;
+        draw_slider_row(g, family, pal, prefs, "右侧间距", prefs.gap_after(&item.key), 0, 32,
+            SliderId::ItemGap(item.key.clone()), x, y, w, hits, sliders, tooltips);
+        y = draw_history_card(g, family, pal, prefs, &item.key, x, w, y + ROW_H + SECTION_GAP, hits);
+        return draw_style_actions(g, family, pal, prefs, &item.key, x, w, y, style_feedback, hits, tooltips);
     }
 
-    // 2. Weather item
     if item.key == "weather" {
-        y = section_label(g, family, pal, "任务栏显示", x, y);
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 104.0 });
-        draw_choice_setting(
+        y = section_label(g, family, pal, "任务栏显示", x, y, w);
+        y = draw_choice_setting(
             g, family, pal, "天气图标", &["关闭", "静态", "动态"], prefs.weather_icon_mode as usize,
-            x + 14.0, y + 10.0, w - 28.0, hits, |i| SettingsAction::SetWeatherIconMode(i as i32),
+            x, y, w, hits, |i| SettingsAction::SetWeatherIconMode(i as i32),
         );
-        draw_row_divider(g, pal, x + 14.0, y + 52.0, w - 28.0);
         let text_idx = if prefs.temperature_only { 2 } else if prefs.weather_condition { 1 } else { 0 };
-        draw_choice_setting(
+        y = draw_choice_setting(
             g, family, pal, "文字", &["城市与温度", "天气与温度", "仅温度"], text_idx,
-            x + 14.0, y + 58.0, w - 28.0, hits, |i| SettingsAction::SetWeatherTextMode(i as i32),
+            x, y, w, hits, |i| SettingsAction::SetWeatherTextMode(i as i32),
         );
-        y += 120.0;
 
-        y = section_label(g, family, pal, "任务栏尺寸", x, y);
+        y = section_label(g, family, pal, "任务栏尺寸", x, y + SECTION_GAP, w);
         let max_f = if prefs.temperature_only { 20 } else { 14 };
-        let show_icon = prefs.weather_icon_mode != 0;
-        let rows_cnt = if show_icon { 4 } else { 2 };
-        let sh = 10.0 + rows_cnt as f32 * 44.0 - 2.0;
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + sh });
-        draw_item_font(g, family, pal, prefs, &item.key, max_f, x, y + 10.0, w, hits, sliders, tooltips);
-        let mut sy = y + 54.0;
-        draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0);
-        if show_icon {
-            draw_slider_row(g, family, pal, prefs, "图标大小", prefs.weather_size(), 10, 28, SliderId::WeatherIconSize, x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0);
-            draw_slider_row(g, family, pal, prefs, "图文间距", prefs.weather_gap(), 0, 24, SliderId::WeatherIconGap, x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0);
+        draw_item_font(g, family, pal, prefs, &item.key, max_f, x, y, w, hits, sliders, tooltips);
+        y += ROW_H;
+        if prefs.weather_icon_mode != 0 {
+            draw_slider_row(g, family, pal, prefs, "图标大小", prefs.weather_size(), 10, 28,
+                SliderId::WeatherIconSize, x, y, w, hits, sliders, tooltips);
+            y += ROW_H;
+            draw_slider_row(g, family, pal, prefs, "图文间距", prefs.weather_gap(), 0, 24,
+                SliderId::WeatherIconGap, x, y, w, hits, sliders, tooltips);
+            y += ROW_H;
         }
-        draw_slider_row(g, family, pal, prefs, "右侧间距", prefs.gap_after(&item.key), 0, 32, SliderId::ItemGap(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-        y += sh + 16.0;
+        draw_slider_row(g, family, pal, prefs, "右侧间距", prefs.gap_after(&item.key), 0, 32,
+            SliderId::ItemGap(item.key.clone()), x, y, w, hits, sliders, tooltips);
 
-        y = section_label(g, family, pal, "天气位置", x, y);
-        let extra_h = weather.search_results.len() as f32 * 34.0
-            + if weather.search_status.is_some() { 28.0 } else { 0.0 };
-        let loc_h = 54.0 + extra_h;
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + loc_h });
+        y = section_label(g, family, pal, "天气位置", x, y + ROW_H + SECTION_GAP, w);
         let search_lbl = if weather.searching { "搜索中…" } else { "搜索" };
-        let search_w = (text_width(g, family, search_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(68.0);
-        let edit_rect = D2D_RECT_F { left: x + 14.0, top: y + 12.0, right: x + w - 24.0 - search_w, bottom: y + 42.0 };
+        let search_w = action_width(g, family, "搜索中…");
+        let search_btn = button_rect(x + w, y + ROW_H * 0.5, search_w);
+        let edit_rect = D2D_RECT_F { left: x, right: search_btn.left - CONTROL_GAP, ..search_btn };
         *desired_edit = Some((EditPurpose::CitySearch, edit_rect, city_query.to_string()));
-        let search_btn = D2D_RECT_F { left: x + w - 14.0 - search_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
         let enabled = !weather.searching && rect_fits(edit_rect, view_rect);
         button::text(g, family, pal, search_btn, search_lbl, ButtonStyle::submit(enabled));
         if !weather.searching {
             hits.push(HitRegion { rect: search_btn, action: SettingsAction::SearchCity });
         }
 
-        let mut ry = y + 50.0;
+        let mut ry = y + ROW_H;
         if let Some(ref st) = weather.search_status {
             draw_text_line(
                 g, family, st, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: x + 16.0, top: ry, right: x + w - 16.0, bottom: ry + 22.0 },
+                D2D_RECT_F { left: x, top: ry, right: x + w, bottom: ry + 22.0 },
                 hex_color(pal.muted),
             );
             ry += 28.0;
         }
         for city in &weather.search_results {
-            let crow = D2D_RECT_F { left: x + 14.0, top: ry, right: x + w - 14.0, bottom: ry + 30.0 };
+            let crow = button_rect(x + w, ry + LIST_ROW_H * 0.5, w);
             draw_text_line(
                 g, family, &city.display_label(), 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F { left: crow.left + 6.0, right: crow.right - 28.0, ..crow },
+                D2D_RECT_F { right: crow.right - TRAILING_CONTROL_W - CONTROL_GAP, ..crow },
                 hex_color(pal.ink),
             );
-            draw_vector_icon(g, Icon::ChevronRight, 13.0, D2D_RECT_F { left: crow.right - 24.0, ..crow }, hex_color(pal.muted));
+            draw_vector_icon(g, Icon::ChevronRight, 13.0, D2D_RECT_F { left: crow.right - TRAILING_CONTROL_W, ..crow }, hex_color(pal.muted));
             hits.push(HitRegion { rect: crow, action: SettingsAction::PickCity(city.clone()) });
-            ry += 34.0;
+            ry += LIST_ROW_H;
         }
-        return draw_style_actions(g, family, pal, prefs, &item.key, x, w, y + loc_h + 14.0, has_undo, style_feedback, hits);
+        return draw_style_actions(g, family, pal, prefs, &item.key, x, w, ry + SECTION_GAP, style_feedback, hits, tooltips);
     }
 
     if let Some(dev_id) = item.key.strip_prefix("power:") {
-        y = section_label(g, family, pal, "任务栏简称", x, y);
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 122.0 });
-        let save_w = (text_width(g, family, "保存简称", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 26.0).max(78.0);
-        let edit_rect = D2D_RECT_F { left: x + 14.0, top: y + 12.0, right: x + w - 24.0 - save_w, bottom: y + 42.0 };
+        y = section_label(g, family, pal, "任务栏简称", x, y, w);
+        let save_btn = button_rect(x + w, y + ROW_H * 0.5, action_width(g, family, "保存简称"));
+        let edit_rect = D2D_RECT_F { left: x, right: save_btn.left - CONTROL_GAP, ..save_btn };
         *desired_edit = Some((EditPurpose::PowerAlias, edit_rect, alias_draft.to_string()));
-        let save_btn = D2D_RECT_F { left: x + w - 14.0 - save_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
         button::text(g, family, pal, save_btn, "保存简称", ButtonStyle::submit(rect_fits(edit_rect, view_rect)));
         hits.push(HitRegion { rect: save_btn, action: SettingsAction::SavePowerAlias(dev_id.into()) });
-        draw_wrapped_text(
-            g, family, feedback.unwrap_or("建议 3 个汉字或 6 个英文字母；留空保存可恢复默认名称。"), 11.5,
-            D2D_RECT_F { left: x + 14.0, top: y + 48.0, right: x + w - 14.0, bottom: y + 74.0 },
-            feedback.map_or(pal.muted, |msg| feedback_color(pal, msg)),
-        );
+        let hint = feedback.unwrap_or("建议使用 3 个汉字或 6 个英文字母，留空保存可恢复默认名称。");
+        let hint_h = wrapped_height(g, family, hint, 11.5, w);
+        y += ROW_H;
+        draw_wrapped_text(g, family, hint, 11.5,
+            D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + hint_h },
+            feedback.map_or(pal.muted, |msg| feedback_color(pal, msg)));
+        y += hint_h + CONTROL_GAP;
         let manage_lbl = "管理电池与外设";
-        let manage_w = (text_width(g, family, manage_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(124.0);
-        let manage_btn = D2D_RECT_F { left: x + 14.0, top: y + 80.0, right: x + 14.0 + manage_w, bottom: y + 110.0 };
+        let manage_btn = button_rect(x + w, y + button::HEIGHT * 0.5, action_width(g, family, manage_lbl));
         button::text(g, family, pal, manage_btn, manage_lbl, ButtonStyle::Normal);
         hits.push(HitRegion { rect: manage_btn, action: SettingsAction::SelectPage(Some(DEVICES_KEY.into())) });
-        y += 138.0;
+        y = manage_btn.bottom + SECTION_GAP;
     }
 
-    // 3. Gauge items (CPU, MEM, GPU, DISK, Power, AI)
+    // Gauge items (CPU, MEM, GPU, DISK, Power, AI)
     let style = prefs.style_for(&item.key);
     let kind = style.kind();
     let is_token = Prefs::is_token_count(&item.key);
@@ -3214,9 +3019,7 @@ fn draw_item_settings_page(
         _ => ("", BLUE),
     };
 
-    y = section_label(g, family, pal, "任务栏外观", x, y);
-    let has_ring_weight = kind == MeterKind::Ring && !is_token;
-    let ring_row = if has_ring_weight { 48.0 } else { 0.0 };
+    y = section_label(g, family, pal, "任务栏外观", x, y, w);
     let kinds = [
         ("文字", MeterKind::Text), ("竖柱", MeterKind::Column),
         ("横柱", MeterKind::Horizontal), ("圆环", MeterKind::Ring), ("扇形", MeterKind::Pie),
@@ -3228,44 +3031,32 @@ fn draw_item_settings_page(
             (sample, width)
         }).collect()
     };
-    let inner_w = w - 28.0;
-    let ideal_card_w = samples.iter().map(|(_, width)| width + 8.0).fold(84.0, f32::max).min(104.0);
-    let columns = grid_columns(inner_w, ideal_card_w, 8.0, kinds.len());
-    let shapes_h = if is_token { 38.0 } else { kinds.len().div_ceil(columns) as f32 * 72.0 + 4.0 };
-    let wrap_swatches = swatch_row_wraps(g, family, "颜色", inner_w);
-    let color_row = if wrap_swatches { 72.0 } else { 48.0 };
-    let app_h = 12.0 + shapes_h + ring_row + color_row + 36.0 + 12.0;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + app_h });
-    let mut ay = y + 12.0;
-
     if is_token {
-        draw_text_line(
-            g, family, "Token 用量仅用文字显示；接入订阅额度后，各周期可单独设置图形。", 12.0,
-            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left: x + 14.0, top: ay, right: x + w - 14.0, bottom: ay + 24.0 },
-            hex_color(pal.muted),
-        );
-        ay += 32.0;
-        draw_row_divider(g, pal, x + 14.0, ay, inner_w);
-        ay += 6.0;
+        let hint = "Token 用量仅用文字显示，接入订阅额度后可为各周期单独设置图形。";
+        let height = wrapped_height(g, family, hint, 12.0, w);
+        draw_wrapped_text(g, family, hint, 12.0,
+            D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + height }, pal.muted);
+        y += height + 4.0;
     } else {
-        let gap = 8.0;
-        let card_w = (inner_w - gap * (columns - 1) as f32) / columns as f32;
-        let bar_pal = crate::theme::palette(if light { 1 } else { 2 });
+        let ideal_card_w = samples.iter().map(|(_, width)| width + 8.0).fold(84.0, f32::max).min(104.0);
+        let gap = CONTROL_GAP;
+        let columns = grid_columns(w, ideal_card_w, gap, kinds.len());
+        let card_w = (w - gap * (columns - 1) as f32) / columns as f32;
+        let bar_pal = palette_with_scheme(if light { 1 } else { 2 }, prefs.color_scheme);
         for (i, (&(lbl, k), (sample, sample_w))) in kinds.iter().zip(&samples).enumerate() {
-            let sx = x + 14.0 + (i % columns) as f32 * (card_w + gap);
-            let sy = ay + (i / columns) as f32 * 72.0;
+            let sx = x + (i % columns) as f32 * (card_w + gap);
+            let sy = y + (i / columns) as f32 * 72.0;
             let srect = D2D_RECT_F { left: sx, top: sy, right: sx + card_w, bottom: sy + 64.0 };
             let active = k == kind;
-            let fg = button::choice_surface(g, pal, srect, active);
+            let fg = button::segment(g, pal, srect, active);
             let sample_rect = D2D_RECT_F { left: sx + 4.0, top: sy + 4.0, right: sx + card_w - 4.0, bottom: sy + 38.0 };
-            fill_round(g, sample_rect, 6.0, hex_color(bar_pal.preview_bg));
+            fill_round(g, sample_rect, button::radius(), hex_color(bar_pal.preview_bg));
             unsafe {
                 g.dc_target.PushAxisAlignedClip(&sample_rect, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             let width = sample_w.min((sample_rect.right - sample_rect.left - 4.0).max(1.0));
             draw_band_cell_with_style(
-                g, sample, label_str, "68%", Some(68.0), accent_str, prefs,
+                g, &item.key, sample, label_str, "68%", Some(68.0), accent_str, prefs,
                 sx + (card_w - width) * 0.5, sample_rect.top, width, 34.0, light,
             );
             unsafe { g.dc_target.PopAxisAlignedClip(); }
@@ -3281,28 +3072,15 @@ fn draw_item_settings_page(
             );
             hits.push(HitRegion { rect: srect, action: SettingsAction::SetShape(item.key.clone(), k) });
         }
-        ay += shapes_h - 6.0;
-        draw_row_divider(g, pal, x + 14.0, ay, inner_w);
-        ay += 6.0;
+        y += kinds.len().div_ceil(columns) as f32 * 72.0;
     }
 
-    if has_ring_weight {
-        draw_choice_setting(
-            g, family, pal, "环宽", &["细", "适中", "粗"], style.weight as usize,
-            x + 14.0, ay, inner_w, hits,
-            |i| SettingsAction::SetRingWeight(item.key.clone(), i as i32),
-        );
-        draw_row_divider(g, pal, x + 14.0, ay + 42.0, inner_w);
-        ay += ring_row;
+    if kind == MeterKind::Ring && !is_token {
+        y = draw_choice_setting(g, family, pal, "环宽", &["细", "适中", "粗"], style.weight as usize,
+            x, y, w, hits, |i| SettingsAction::SetRingWeight(item.key.clone(), i as i32));
     }
-
-    draw_color_swatch_row(
-        g, family, pal, "颜色", style.palette,
-        x + 14.0, ay, inner_w, wrap_swatches, hits,
-        |i| SettingsAction::SetColor(item.key.clone(), i as i32),
-    );
-    draw_row_divider(g, pal, x + 14.0, ay + color_row - 6.0, inner_w);
-    ay += color_row;
+    y = draw_color_swatch_row(g, family, pal, "颜色", style.palette,
+        x, y, w, hits, |i| SettingsAction::SetColor(item.key.clone(), i as i32));
 
     // Label mode
     let modes: &[&str] = if kind == MeterKind::Text {
@@ -3310,15 +3088,13 @@ fn draw_item_settings_page(
     } else {
         &["名称+值", "仅数值", "无文字", "仅名称"]
     };
-    draw_choice_setting(
+    y = draw_choice_setting(
         g, family, pal, "标注", modes, (style.text_mode as usize).min(modes.len() - 1),
-        x + 14.0, ay, inner_w, hits,
+        x, y, w, hits,
         |i| SettingsAction::SetTextMode(item.key.clone(), i as i32),
     );
-    y += app_h + 16.0;
 
-    // Sizes card
-    y = section_label(g, family, pal, "任务栏尺寸", x, y);
+    y = section_label(g, family, pal, "任务栏尺寸", x, y + SECTION_GAP, w);
     let max_font = if style.text_mode == 2 {
         0
     } else if style.text_mode == 0 && kind != MeterKind::Horizontal {
@@ -3326,136 +3102,108 @@ fn draw_item_settings_page(
     } else {
         20
     };
-    let mut rows_cnt = 1; // right gap
-    if max_font > 0 { rows_cnt += 1; }
-    match kind {
-        MeterKind::Ring | MeterKind::Pie => rows_cnt += 1,
-        MeterKind::Column | MeterKind::Horizontal => rows_cnt += 2,
-        MeterKind::Text => {}
-    }
-    let sz_h = 10.0 + rows_cnt as f32 * 44.0 - 2.0;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + sz_h });
-    let mut sy = y + 10.0;
-    let mut has_prev = false;
     if max_font > 0 {
-        draw_item_font(g, family, pal, prefs, &item.key, max_font, x, sy, w, hits, sliders, tooltips);
-        sy += 44.0;
-        has_prev = true;
+        draw_item_font(g, family, pal, prefs, &item.key, max_font, x, y, w, hits, sliders, tooltips);
+        y += ROW_H;
     }
     match kind {
         MeterKind::Ring | MeterKind::Pie => {
-            if has_prev { draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0); }
             let lbl = if kind == MeterKind::Ring { "圆环直径" } else { "扇形直径" };
-            draw_slider_row(g, family, pal, prefs, lbl, style.circle_size(&prefs.gauges), 10, 28, SliderId::ItemDiameter(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            has_prev = true;
+            draw_slider_row(g, family, pal, prefs, lbl, style.circle_size(&prefs.gauges), 10, 28,
+                SliderId::ItemDiameter(item.key.clone()), x, y, w, hits, sliders, tooltips);
+            y += ROW_H;
         }
-        MeterKind::Column => {
-            if has_prev { draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0); }
-            draw_slider_row(g, family, pal, prefs, "柱宽", style.bar_width(&prefs.gauges), 6, 28, SliderId::ItemColW(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0);
-            draw_slider_row(g, family, pal, prefs, "柱高", style.bar_height(&prefs.gauges), 10, 28, SliderId::ItemColH(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            has_prev = true;
-        }
-        MeterKind::Horizontal => {
-            if has_prev { draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0); }
-            draw_slider_row(g, family, pal, prefs, "柱宽", style.bar_width(&prefs.gauges), 12, 96, SliderId::ItemHorizW(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0);
-            draw_slider_row(g, family, pal, prefs, "柱高", style.bar_height(&prefs.gauges), 6, 26, SliderId::ItemHorizH(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-            sy += 44.0;
-            has_prev = true;
+        MeterKind::Column | MeterKind::Horizontal => {
+            let (min_w, max_w, width_id, min_h, max_h, height_id) = if kind == MeterKind::Column {
+                (6, 28, SliderId::ItemColW(item.key.clone()), 10, 28, SliderId::ItemColH(item.key.clone()))
+            } else {
+                (12, 96, SliderId::ItemHorizW(item.key.clone()), 6, 26, SliderId::ItemHorizH(item.key.clone()))
+            };
+            draw_slider_row(g, family, pal, prefs, "柱宽", style.bar_width(&prefs.gauges), min_w, max_w,
+                width_id, x, y, w, hits, sliders, tooltips);
+            y += ROW_H;
+            draw_slider_row(g, family, pal, prefs, "柱高", style.bar_height(&prefs.gauges), min_h, max_h,
+                height_id, x, y, w, hits, sliders, tooltips);
+            y += ROW_H;
         }
         MeterKind::Text => {}
     }
-    if has_prev { draw_row_divider(g, pal, x + 14.0, sy - 6.0, w - 28.0); }
-    draw_slider_row(g, family, pal, prefs, "右侧间距", prefs.gap_after(&item.key), 0, 32, SliderId::ItemGap(item.key.clone()), x + 14.0, sy, w - 28.0, hits, sliders, tooltips);
-    y += sz_h + 16.0;
+    draw_slider_row(g, family, pal, prefs, "右侧间距", prefs.gap_after(&item.key), 0, 32,
+        SliderId::ItemGap(item.key.clone()), x, y, w, hits, sliders, tooltips);
+    y += ROW_H + SECTION_GAP;
 
     // Module-specific extras
     if item.key.starts_with("system:") {
         y = draw_history_card(g, family, pal, prefs, &item.key, x, w, y, hits);
     } else if item.key.starts_with("ai:") {
-        y = section_label(g, family, pal, SOURCES_TITLE, x, y);
-        draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 54.0 });
+        y = section_label(g, family, pal, SOURCES_TITLE, x, y, w);
         let manage_lbl = "管理 AI 服务";
-        let manage_w = (text_width(g, family, manage_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(106.0);
-        let manage_btn = D2D_RECT_F { left: x + w - 14.0 - manage_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
+        let manage_btn = button_rect(x + w, y + ROW_H * 0.5, action_width(g, family, manage_lbl));
         draw_text_line(
             g, family, &item.hint.replace('\n', " · "), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left: x + 14.0, top: y + 10.0, right: manage_btn.left - 10.0, bottom: y + 44.0 },
+            D2D_RECT_F { left: x, right: manage_btn.left - CONTROL_GAP, ..manage_btn },
             hex_color(pal.muted),
         );
         button::text(g, family, pal, manage_btn, manage_lbl, ButtonStyle::Normal);
         hits.push(HitRegion { rect: manage_btn, action: SettingsAction::SelectPage(Some(SOURCES_KEY.into())) });
-        y += 70.0;
+        y += ROW_H + SECTION_GAP;
     }
 
-    draw_style_actions(g, family, pal, prefs, &item.key, x, w, y, has_undo, style_feedback, hits)
+    draw_style_actions(g, family, pal, prefs, &item.key, x, w, y, style_feedback, hits, tooltips)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_style_actions(
     g: &Graphics, family: Option<&str>, pal: &Palette, prefs: &Prefs, key: &str,
-    x: f32, w: f32, mut y: f32, has_undo: bool, feedback: Option<&str>,
-    hits: &mut Vec<HitRegion>,
+    x: f32, w: f32, mut y: f32, feedback: Option<&str>,
+    hits: &mut Vec<HitRegion>, tooltips: &mut Vec<(D2D_RECT_F, String)>,
 ) -> f32 {
-    if !Prefs::is_readout(key) {
-        for hint in [
-            "批量修改也会同步到已隐藏的图形项，不影响网络、天气和 Token 文字。",
-            "应用到全部时会保留右侧间距、其他图形尺寸，以及统一字号下的单独字号。",
-            "恢复默认会重置各图形样式和默认尺寸，不影响监测设置和显示状态。",
-        ] {
-            let lines = (text_width(g, family, hint, 11.5, DWRITE_FONT_WEIGHT_NORMAL) / (w - 12.0).max(1.0)).ceil().max(1.0);
-            let height = 20.0 * lines;
-            draw_wrapped_text(g, family, hint, 11.5,
-                D2D_RECT_F { left: x + 2.0, top: y, right: x + w, bottom: y + height }, pal.muted);
-            y += height;
-        }
-        y += 10.0;
-    }
-    let rev_w = (text_width(g, family, "还原此项样式", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(108.0);
-    let rev_btn = D2D_RECT_F { left: x, top: y, right: x + rev_w, bottom: y + 30.0 };
-    if prefs.can_revert_item(key) {
-        button::text(g, family, pal, rev_btn, "还原此项样式", ButtonStyle::Normal);
-        hits.push(HitRegion { rect: rev_btn, action: SettingsAction::RevertItem(key.into()) });
+    let batch = !Prefs::is_readout(key);
+    if batch {
+        y = section_label(g, family, pal, "样式管理", x, y, w);
     } else {
-        button::text(g, family, pal, rev_btn, "还原此项样式", ButtonStyle::Disabled);
+        draw_row_divider(g, pal, x, y, w);
+        y += SECTION_GAP;
     }
-    if !Prefs::is_readout(key) {
-        let all_w = (text_width(g, family, "应用到全部", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(96.0);
-        let rst_w = (text_width(g, family, "全部恢复默认", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(108.0);
-        if rev_w + 12.0 + rst_w + 8.0 + all_w > w { y += 38.0; }
-        let all_btn = D2D_RECT_F { left: x + w - all_w, top: y, right: x + w, bottom: y + 30.0 };
-        button::text(g, family, pal, all_btn, "应用到全部", ButtonStyle::Primary);
-        hits.push(HitRegion { rect: all_btn, action: SettingsAction::ApplyAll(key.into()) });
-        let rst_btn = D2D_RECT_F { left: all_btn.left - 8.0 - rst_w, top: y, right: all_btn.left - 8.0, bottom: y + 30.0 };
-        if prefs.can_reset_all_styles() {
-            button::text(g, family, pal, rst_btn, "全部恢复默认", ButtonStyle::Normal);
-            hits.push(HitRegion { rect: rst_btn, action: SettingsAction::ResetAllStyles });
-        } else {
-            button::text(g, family, pal, rst_btn, "全部恢复默认", ButtonStyle::Disabled);
+
+    let labels = ["还原此项样式", "全部恢复默认", "应用到全部"];
+    let min_w = labels.iter().map(|label| {
+        text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 16.0
+    }).fold(104.0, f32::max);
+    let gap = CONTROL_GAP;
+    let stacked = batch && w < min_w * 3.0 + gap * 2.0;
+    let width = if !batch { min_w.min(w) } else if stacked { w } else { (w - gap * 2.0) / 3.0 };
+    let mut draw = |index: usize, action: Option<SettingsAction>, tip: &str| {
+        let left = if stacked { x } else { x + index as f32 * (width + gap) };
+        let top = if stacked { y + index as f32 * (button::HEIGHT + gap) } else { y };
+        let rect = D2D_RECT_F { left, top, right: left + width, bottom: top + button::HEIGHT };
+        let style = if action.is_some() { ButtonStyle::Normal } else { ButtonStyle::Disabled };
+        button::text(g, family, pal, rect, labels[index], style);
+        tooltips.push((rect, tip.into()));
+        if let Some(action) = action {
+            hits.push(HitRegion { rect, action });
         }
+        rect.bottom
+    };
+
+    let revert = prefs.can_revert_item(key);
+    let mut bottom = draw(0, revert.then(|| SettingsAction::RevertItem(key.into())),
+        if revert { "仅清除此项的自定义样式和间距" } else { "此项没有自定义样式" });
+    if batch {
+        let reset = prefs.can_reset_all_styles();
+        draw(1, reset.then_some(SettingsAction::ResetAllStyles),
+            if reset { "重置所有仪表的样式、尺寸和间距，保留监测和显隐设置" }
+            else { "所有仪表都已使用默认样式" });
+        bottom = draw(2, Some(SettingsAction::ApplyAll(key.into())),
+            "含隐藏仪表，保留间距。网络、天气和 Token 文字除外");
     }
-    y += 38.0;
     if let Some(text) = feedback {
-        draw_text_line(
-            g, family, text, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left: x + 2.0, top: y + 4.0, right: x + w, bottom: y + 26.0 },
-            hex_color(feedback_color(pal, text)),
-        );
-        y += 28.0;
+        let top = bottom + gap;
+        bottom = top + wrapped_height(g, family, text, 11.5, w);
+        draw_wrapped_text(g, family, text, 11.5, D2D_RECT_F { left: x, top, right: x + w, bottom },
+            feedback_color(pal, text));
     }
-    if has_undo {
-        let undo_w = (text_width(g, family, "撤销批量修改", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.0).max(112.0);
-        let undo_btn = D2D_RECT_F { left: x + w - undo_w, top: y, right: x + w, bottom: y + 30.0 };
-        button::text(g, family, pal, undo_btn, "撤销批量修改", ButtonStyle::Normal);
-        hits.push(HitRegion { rect: undo_btn, action: SettingsAction::UndoStyles });
-        y += 34.0;
-    }
-    y
+    bottom
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3482,56 +3230,60 @@ fn draw_devices_page(
     } else {
         format!("{} 台电源或外设 · {} 项显示在任务栏", sources.len(), shown)
     };
-    let header_h = if feedback.is_some() { 78.0 } else { 54.0 };
-    let header = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + header_h };
-    draw_card(g, pal, header);
     let restore_lbl = format!("恢复已移除 ({removed})");
-    let restore_w = (text_width(g, family, &restore_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 24.0).max(118.0);
-    let restore = D2D_RECT_F { left: x + w - 14.0 - restore_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
-    draw_text_line(
-        g, family, &status, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: x + 14.0, right: if removed > 0 { restore.left - 8.0 } else { restore.right }, ..restore },
-        hex_color(pal.ink),
-    );
+    let restore_w = action_width(g, family, &restore_lbl).max(118.0);
+    let status_right = if removed > 0 { x + w - restore_w - CONTROL_GAP } else { x + w };
+    let status_h = wrapped_height(g, family, &status, 13.0, status_right - x).max(ROW_H);
+    let restore = button_rect(x + w, y + status_h * 0.5, restore_w);
+    draw_wrapped_text(g, family, &status, 13.0,
+        D2D_RECT_F { left: x, top: y, right: status_right, bottom: y + status_h }, pal.ink);
     if removed > 0 {
         button::text(g, family, pal, restore, &restore_lbl, ButtonStyle::Normal);
         hits.push(HitRegion { rect: restore, action: SettingsAction::RestoreRemovedBatteries });
     }
+    y += status_h;
     if let Some(msg) = feedback {
-        draw_text_line(
-            g, family, msg, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left: x + 14.0, top: y + 46.0, right: x + w - 14.0, bottom: y + 70.0 }, hex_color(feedback_color(pal, msg)),
-        );
+        let height = wrapped_height(g, family, msg, 11.5, w);
+        draw_wrapped_text(g, family, msg, 11.5,
+            D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + height }, feedback_color(pal, msg));
+        y += height;
     }
-    y = draw_low_battery_card(g, family, pal, prefs, x, w, y + header_h + 16.0, hits);
-    let rect = D2D_RECT_F { left: x, top: y, right: x + 158.0, bottom: y + 34.0 };
-    button::text(g, family, pal, rect, "电池弹窗设置", ButtonStyle::Normal);
+
+    y = draw_low_battery_card(g, family, pal, prefs, x, w, y + SECTION_GAP, hits);
+    let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + button::HEIGHT };
+    let width = action_width(g, family, "电量弹窗设置");
+    let rect = D2D_RECT_F { left: row.right - width, ..row };
+    button::text(g, family, pal, rect, "电量弹窗设置", ButtonStyle::Normal);
     hits.push(HitRegion { rect, action: SettingsAction::SelectPage(Some("power:pc".into())) });
-    y += 48.0;
-    y = section_label(g, family, pal, "设备列表 · 隐藏仅影响任务栏", x, y);
+    section_heading(g, family, pal, "设备列表", row, x, rect.left - CONTROL_GAP);
+    y = row.bottom + 4.0;
     if sources.is_empty() || power.data.is_none() {
         let rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 48.0 };
-        draw_card(g, pal, rect);
         let msg = if power.is_loading() { "正在检测设备，请稍候。" } else { "暂无可管理的设备。" };
         draw_text_line(g, family, msg, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect, hex_color(pal.muted));
         return y + 62.0;
     }
-    for src in sources {
-        let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 60.0 };
-        draw_card(g, pal, row);
+    let hint = "隐藏仅影响任务栏显示";
+    let hint_h = wrapped_height(g, family, hint, 11.5, w);
+    draw_wrapped_text(g, family, hint, 11.5,
+        D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + hint_h }, pal.muted);
+    y += hint_h + 4.0;
+    let action_w = SHORT_ACTION_W.max(text_width(g, family, "详情", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 30.0)
+        .max(text_width(g, family, "改简称", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 16.0);
+    for (index, src) in sources.into_iter().enumerate() {
+        if index != 0 {
+            draw_row_divider(g, pal, x, y, w);
+        }
         let icon = item_icon(&src.key, &src.name);
-        let badge = D2D_RECT_F { left: x + 14.0, top: y + 16.0, right: x + 42.0, bottom: y + 44.0 };
-        draw_vector_icon(g, icon, 17.0, badge, hex_color(pal.accent));
+        let badge = D2D_RECT_F { left: x, top: y + 16.0, right: x + 28.0, bottom: y + 44.0 };
+        draw_vector_icon(g, icon, 17.0, badge, hex_color(pal.muted));
         let shown = prefs.shown(&src.key);
         let show_lbl = if shown { "隐藏" } else { "显示" };
-        let detail_w = (text_width(g, family, "详情", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 34.0).max(66.0);
-        let alias_w = (text_width(g, family, "改简称", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(62.0);
-        let show_w = (text_width(g, family, show_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 22.0).max(52.0);
-        let detail = D2D_RECT_F { left: x + w - 14.0 - detail_w, top: y + 15.0, right: x + w - 14.0, bottom: y + 45.0 };
-        let alias = D2D_RECT_F { left: detail.left - 6.0 - alias_w, right: detail.left - 6.0, ..detail };
-        let show = D2D_RECT_F { left: alias.left - 6.0 - show_w, right: alias.left - 6.0, ..detail };
+        let detail = button_rect(x + w, y + 30.0, action_w);
+        let alias = button_rect(detail.left - CONTROL_GAP, y + 30.0, action_w);
+        let show = button_rect(alias.left - CONTROL_GAP, y + 30.0, action_w);
         let display_name = page_item_title(&src.key, &src.name);
-        let name_rect = D2D_RECT_F { left: x + 52.0, top: y + 7.0, right: (show.left - 10.0).max(x + 80.0), bottom: y + 31.0 };
+        let name_rect = D2D_RECT_F { left: badge.right + CONTROL_GAP, top: y + 7.0, right: show.left - CONTROL_GAP, bottom: y + 31.0 };
         draw_text_line(
             g, family, &display_name, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
             name_rect, hex_color(pal.ink),
@@ -3540,7 +3292,7 @@ fn draw_devices_page(
             tooltips.push((name_rect, display_name));
         }
         let reading = format!("{} · {}", src.reading, src.status);
-        let reading_rect = D2D_RECT_F { left: x + 52.0, top: y + 31.0, right: (show.left - 10.0).max(x + 80.0), bottom: y + 53.0 };
+        let reading_rect = D2D_RECT_F { left: badge.right + CONTROL_GAP, top: y + 31.0, right: show.left - CONTROL_GAP, bottom: y + 53.0 };
         draw_text_line(
             g, family, &reading, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
             reading_rect, hex_color(pal.muted),
@@ -3556,7 +3308,7 @@ fn draw_devices_page(
             HitRegion { rect: alias, action: SettingsAction::SelectPage(Some(src.key.clone())) },
             HitRegion { rect: detail, action: SettingsAction::ViewDetail(src.key) },
         ]);
-        y += 68.0;
+        y += 60.0;
     }
     y + 8.0
 }
@@ -3574,7 +3326,7 @@ fn draw_ai_sources_page(
     hits: &mut Vec<HitRegion>,
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
 ) -> f32 {
-    y = section_label(g, family, pal, "本机 Magpie 服务", x, y);
+    y = section_label(g, family, pal, "本机 Magpie 服务", x, y, w);
     let loading = ai.is_loading();
     let (status, status_color) = if loading {
         ("正在连接 Magpie…".into(), pal.muted)
@@ -3585,26 +3337,15 @@ fn draw_ai_sources_page(
     } else {
         ("尚未连接到 Magpie".into(), pal.muted)
     };
-    let text_w = (w - 28.0).max(80.0);
-    let mut info_lines: Vec<(String, &str, f32)> = Vec::new();
-    let hint = "只显示有可用额度或余额的订阅账号，没有数据或出错的账号会自动隐藏。";
-    info_lines.push((hint.into(), pal.muted, wrapped_height(g, family, hint, 11.5, text_w)));
-    for msg in &ai.warnings {
-        info_lines.push((msg.clone(), pal.warning, wrapped_height(g, family, msg, 11.5, text_w)));
-    }
-    let info_h: f32 = info_lines.iter().map(|(_, _, h)| *h + 2.0).sum();
-    let card_h = 146.0 + info_h;
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card_h });
     let refresh_lbl = if loading { "刷新中…" } else { "立即刷新" };
-    let refresh_w = (text_width(g, family, refresh_lbl, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 24.0).max(82.0);
-    let refresh = D2D_RECT_F { left: x + w - 14.0 - refresh_w, top: y + 12.0, right: x + w - 14.0, bottom: y + 42.0 };
+    let refresh = button_rect(x + w, y + ROW_H * 0.5, action_width(g, family, refresh_lbl));
     if loading {
         button::text(g, family, pal, refresh, refresh_lbl, ButtonStyle::Disabled);
     } else {
         button::text(g, family, pal, refresh, refresh_lbl, ButtonStyle::Primary);
         hits.push(HitRegion { rect: refresh, action: SettingsAction::RefreshAi });
     }
-    let status_rect = D2D_RECT_F { left: x + 14.0, right: (refresh.left - 10.0).max(x + 80.0), ..refresh };
+    let status_rect = D2D_RECT_F { left: x, right: refresh.left - CONTROL_GAP, ..refresh };
     draw_text_line(
         g, family, &status, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
         status_rect, hex_color(status_color),
@@ -3612,28 +3353,24 @@ fn draw_ai_sources_page(
     if text_width(g, family, &status, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD) > (status_rect.right - status_rect.left) {
         tooltips.push((status_rect, status));
     }
-    let mut row_y = y + 46.0;
-    for (msg, color, lh) in &info_lines {
-        draw_wrapped_text(
-            g, family, msg, 11.5,
-            D2D_RECT_F { left: x + 14.0, top: row_y, right: x + w - 14.0, bottom: row_y + *lh },
-            color,
-        );
-        row_y += *lh + 2.0;
+    y += ROW_H;
+    let hint = "只显示有可用额度或余额的订阅账号，没有数据或出错的账号会自动隐藏。";
+    for (msg, color) in std::iter::once((hint, pal.muted))
+        .chain(ai.warnings.iter().map(|msg| (msg.as_str(), pal.warning)))
+    {
+        let height = wrapped_height(g, family, msg, 11.5, w);
+        draw_wrapped_text(g, family, msg, 11.5,
+            D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + height }, color);
+        y += height + 2.0;
     }
-    draw_row_divider(g, pal, x + 14.0, row_y + 2.0, w - 28.0);
-    draw_toggle_setting(
-        g, family, pal, "显示已用比例（关闭则显示剩余）", prefs.show_used_quota,
-        x + 14.0, row_y + 8.0, w - 28.0, hits, SettingsAction::ToggleShowUsedQuota,
-    );
-    draw_row_divider(g, pal, x + 14.0, row_y + 50.0, w - 28.0);
+
+    y = section_label(g, family, pal, "任务栏显示", x, y + SECTION_GAP, w);
+    draw_toggle_setting(g, family, pal, "显示已用比例（关闭则显示剩余）", prefs.show_used_quota,
+        x, y, w, hits, SettingsAction::ToggleShowUsedQuota);
     draw_choice_setting(
         g, family, pal, "无额度时任务栏显示", &["今日 Token", "近 7 天", "隐藏"], prefs.token_fallback as usize,
-        x + 14.0, row_y + 56.0, w - 28.0, hits, |i| SettingsAction::SetTokenFallback(i as i32),
-    );
-    y += card_h + 16.0;
-
-    y
+        x, y + ROW_H, w, hits, |i| SettingsAction::SetTokenFallback(i as i32),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3648,10 +3385,8 @@ fn draw_history_card(
     mut y: f32,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    y = section_label(g, family, pal, "详情图表", x, y);
+    y = section_label(g, family, pal, "详情图表", x, y, w);
     let has_axis = matches!(key, "system:CPU" | "system:MEM" | "system:GPU");
-    let h = if has_axis { 104.0 } else { 56.0 };
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h });
     let current_secs = prefs.period_seconds(key);
     let period_idx = crate::config::HISTORY_PERIODS
         .iter()
@@ -3659,22 +3394,21 @@ fn draw_history_card(
         .unwrap_or(2);
     let labels: [&str; 6] = crate::config::HISTORY_PERIODS.map(|p| p.short_label);
     let key_owned = key.to_string();
-    draw_choice_setting(
+    y = draw_choice_setting(
         g, family, pal, "趋势范围", &labels, period_idx,
-        x + 14.0, y + 10.0, w - 28.0, hits,
+        x, y, w, hits,
         |i| SettingsAction::SetHistoryPeriod(key_owned.clone(), crate::config::HISTORY_PERIODS[i].secs as i32),
     );
     if has_axis {
-        draw_row_divider(g, pal, x + 14.0, y + 52.0, w - 28.0);
         let fixed = prefs.fixed_scale.iter().any(|k| k == key);
         let key2 = key.to_string();
-        draw_choice_setting(
+        y = draw_choice_setting(
             g, family, pal, "图表上限", &["自动", "100%"], usize::from(fixed),
-            x + 14.0, y + 58.0, w - 28.0, hits,
+            x, y, w, hits,
             |i| SettingsAction::SetFixedScale(key2.clone(), i == 1),
         );
     }
-    y + h + 16.0
+    y + SECTION_GAP
 }
 
 fn apply_slider_value(sl: &SliderHit, dip_x: f32, prefs: &mut Prefs) {
@@ -3793,12 +3527,13 @@ fn stroke_round_w(g: &Graphics, rect: D2D_RECT_F, radius: f32, color: D2D1_COLOR
     }
 }
 
+fn scroll_thumb_color(pal: &Palette) -> D2D1_COLOR_F {
+    hex_with_alpha(pal.muted, if crate::theme::system_high_contrast() { 1.0 } else { 0.55 })
+}
+
 fn draw_row_divider(g: &Graphics, pal: &Palette, x: f32, y: f32, w: f32) {
-    fill_rect(
-        g,
-        D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 0.8 },
-        hex_with_alpha(pal.card_border, 0.72),
-    );
+    fill_rect(g, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 0.8 },
+        hex_with_alpha(pal.line, if crate::theme::system_high_contrast() { 1.0 } else { 0.52 }));
 }
 
 fn rail_item_caption(key: &str, title: &str) -> String {
@@ -3874,57 +3609,29 @@ fn draw_low_battery_card(
     mut y: f32,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    y = section_label(g, family, pal, "低电量提醒（本机电池与无线外设）", x, y);
-    let h = if prefs.low_battery_alert { 148.0 } else { 56.0 };
-    draw_card(g, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h });
-    draw_toggle_setting(
-        g,
-        family,
-        pal,
-        "低电量时发送 Windows 通知",
-        prefs.low_battery_alert,
-        x + 14.0,
-        y + 10.0,
-        w - 28.0,
-        hits,
-        SettingsAction::ToggleLowBatteryAlert,
-    );
+    y = section_label(g, family, pal, "低电量提醒（本机电池与无线外设）", x, y, w);
+    draw_toggle_setting(g, family, pal, "低电量时发送 Windows 通知", prefs.low_battery_alert,
+        x, y, w, hits, SettingsAction::ToggleLowBatteryAlert);
+    y += ROW_H;
     if prefs.low_battery_alert {
-        draw_row_divider(g, pal, x + 14.0, y + 52.0, w - 28.0);
         let thresholds = [10, 15, 20, 25, 30];
-        let sel = thresholds
-            .iter()
-            .position(|&v| v == prefs.low_battery_threshold)
-            .unwrap_or(2);
-        draw_choice_setting(
-            g,
-            family,
-            pal,
-            "提醒电量",
-            &["10%", "15%", "20%", "25%", "30%"],
-            sel,
-            x + 14.0,
-            y + 58.0,
-            w - 28.0,
-            hits,
-            |i| SettingsAction::SetLowBatteryThreshold(thresholds[i]),
+        let sel = thresholds.iter().position(|&v| v == prefs.low_battery_threshold).unwrap_or(2);
+        y = draw_choice_setting(
+            g, family, pal, "提醒电量", &["10%", "15%", "20%", "25%", "30%"],
+            sel, x, y, w, hits, |i| SettingsAction::SetLowBatteryThreshold(thresholds[i]),
         );
-        draw_row_divider(g, pal, x + 14.0, y + 100.0, w - 28.0);
-        draw_wrapped_text(g, family, "充电时不提醒；降到 10% 时会再提醒一次。", 11.5,
-            D2D_RECT_F { left: x + 14.0, top: y + 106.0, right: x + w - 104.0, bottom: y + 138.0 }, pal.muted);
-        let test_btn = D2D_RECT_F { left: x + w - 94.0, top: y + 107.0, right: x + w - 14.0, bottom: y + 137.0 };
+        let hint = "充电时不提醒，降到 10% 时会再提醒一次。";
+        let width = action_width(g, family, "测试通知");
+        let right = x + w - width - CONTROL_GAP;
+        let hint_h = wrapped_height(g, family, hint, 11.5, right - x).max(ROW_H);
+        draw_wrapped_text(g, family, hint, 11.5,
+            D2D_RECT_F { left: x, top: y, right, bottom: y + hint_h }, pal.muted);
+        let test_btn = button_rect(x + w, y + hint_h * 0.5, width);
         button::text(g, family, pal, test_btn, "测试通知", ButtonStyle::Normal);
-        hits.push(HitRegion {
-            rect: test_btn,
-            action: SettingsAction::TestLowBatteryAlert,
-        });
+        hits.push(HitRegion { rect: test_btn, action: SettingsAction::TestLowBatteryAlert });
+        y += hint_h;
     }
-    y + h + 16.0
-}
-
-fn draw_card(g: &Graphics, pal: &Palette, rect: D2D_RECT_F) {
-    fill_round(g, rect, 8.0, hex_color(pal.card));
-    stroke_round(g, rect, 8.0, hex_color(pal.card_border));
+    y + SECTION_GAP
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3943,38 +3650,33 @@ fn draw_text_line(
     }
 }
 
+fn wrapped_format(g: &Graphics, family: Option<&str>, size: f32) -> windows::core::Result<IDWriteTextFormat> {
+    let fmt = g.text_format(family, size * g.ui_font_scale, DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?; }
+    Ok(fmt)
+}
+
 fn draw_wrapped_text(g: &Graphics, family: Option<&str>, text: &str, size: f32, rect: D2D_RECT_F, color: &str) {
-    if let Ok(fmt) = g.text_format(family, size * g.ui_font_scale, DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) {
-        unsafe {
-            let _ = fmt.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP);
-        }
+    if let Ok(fmt) = wrapped_format(g, family, size) {
         g.draw_text(text, &fmt, rect, hex_color(color));
     }
 }
 
+// Use the same line breaks as DrawText, including mixed CJK, words and explicit newlines.
 fn wrapped_height(g: &Graphics, family: Option<&str>, text: &str, size: f32, max_w: f32) -> f32 {
-    let w = text_width(g, family, text, size, DWRITE_FONT_WEIGHT_NORMAL);
-    let lines = (w / max_w.max(1.0)).ceil().max(1.0);
-    lines * (size * g.ui_font_scale + 7.5).max(19.0)
-}
-
-fn multiline_wrapped_height(g: &Graphics, family: Option<&str>, text: &str, size: f32, max_w: f32) -> f32 {
-    let line_h = (size * g.ui_font_scale + 7.5).max(19.0);
-    let lines: f32 = text
-        .lines()
-        .map(|line| {
-            if line.is_empty() {
-                1.0
-            } else {
-                (text_width(g, family, line, size, DWRITE_FONT_WEIGHT_NORMAL) / max_w.max(1.0))
-                    .ceil()
-                    .max(1.0)
-            }
-        })
-        .sum::<f32>()
-        .max(1.0);
-    lines * line_h
+    let min_h = (size * g.ui_font_scale + 7.5).max(19.0);
+    let width = max_w.max(1.0);
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if wrapped_format(g, family, size).and_then(|fmt| unsafe {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        g.dwrite.CreateTextLayout(&wide, &fmt, width, f32::MAX)?.GetMetrics(&mut metrics)
+    }).is_ok() {
+        return (metrics.height.ceil() + 4.0).max(min_h);
+    }
+    text.lines().map(|line| {
+        (text_width(g, family, line, size, DWRITE_FONT_WEIGHT_NORMAL) / width).ceil().max(1.0)
+    }).sum::<f32>().max(1.0) * min_h
 }
 
 fn text_width(g: &Graphics, family: Option<&str>, text: &str, size: f32,
@@ -4000,13 +3702,19 @@ fn feedback_color<'a>(pal: &'a Palette, text: &str) -> &'a str {
     }
 }
 
-fn section_label(g: &Graphics, family: Option<&str>, pal: &Palette, text: &str, x: f32, y: f32) -> f32 {
-    draw_text_line(
-        g, family, text, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: x, top: y, right: x + 390.0, bottom: y + 26.0 },
-        hex_color(pal.ink),
-    );
-    y + 32.0
+fn section_heading(
+    g: &Graphics, family: Option<&str>, pal: &Palette, text: &str,
+    row: D2D_RECT_F, start: f32, end: f32,
+) {
+    let width = text_width(g, family, text, section::TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 4.0;
+    let title = section::centered(row, width, start, end);
+    section::draw(g, family, pal, text, title, start, end);
+}
+
+fn section_label(g: &Graphics, family: Option<&str>, pal: &Palette, text: &str, x: f32, y: f32, w: f32) -> f32 {
+    let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + SECTION_HEADER_H };
+    section_heading(g, family, pal, text, row, x, x + w);
+    row.bottom + 4.0
 }
 
 fn draw_rail_cat(
@@ -4019,12 +3727,12 @@ fn draw_rail_cat(
     selected: bool,
 ) {
     let fg = button::segment(g, pal, rect, selected);
-    let badge_hex = if selected { fg } else { pal.accent };
+    let badge_hex = if selected { fg } else { pal.muted };
     let badge = D2D_RECT_F {
-        left: rect.left + 7.0,
-        top: rect.top + 6.0,
-        right: rect.left + 31.0,
-        bottom: rect.bottom - 6.0,
+        left: RAIL_ICON_X - 12.0,
+        top: rect.top + 5.0,
+        right: RAIL_ICON_X + 12.0,
+        bottom: rect.bottom - 5.0,
     };
     draw_vector_icon(g, icon, 14.5, badge, hex_color(badge_hex));
     draw_text_line(
@@ -4034,9 +3742,40 @@ fn draw_rail_cat(
         13.0,
         if selected { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
         DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: rect.left + 38.0, top: rect.top, right: rect.right - 8.0, bottom: rect.bottom },
+        D2D_RECT_F { left: RAIL_TEXT_X, right: rect.right - CONTROL_GAP, ..rect },
         hex_color(fg),
     );
+}
+
+fn action_width(g: &Graphics, family: Option<&str>, label: &str) -> f32 {
+    (text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 24.0).max(ACTION_W)
+}
+
+fn button_rect(right: f32, mid: f32, width: f32) -> D2D_RECT_F {
+    let half = button::HEIGHT * 0.5;
+    D2D_RECT_F { left: right - width, top: mid - half, right, bottom: mid + half }
+}
+
+fn toggle_rect(right: f32, mid: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: right - TRAILING_CONTROL_W, top: mid - 10.0, right, bottom: mid + 10.0 }
+}
+
+// Choices, swatches and font selection share both column edges. Move the whole
+// control below the label when the measured text would cross the gutter.
+#[allow(clippy::too_many_arguments)]
+fn choice_row(
+    g: &Graphics, family: Option<&str>, pal: &Palette, label: &str,
+    x: f32, y: f32, w: f32, min_width: f32,
+) -> (D2D_RECT_F, f32) {
+    let label_w = text_width(g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL);
+    let stacked = min_width > CHOICE_WIDTH || label_w + CONTROL_GAP + CHOICE_WIDTH > w;
+    let label_h = if stacked { SECTION_HEADER_H } else { ROW_H };
+    let control_y = if stacked { y + label_h } else { y };
+    let rect = button_rect(x + w, control_y + ROW_H * 0.5, if stacked { w } else { CHOICE_WIDTH });
+    let right = if stacked { x + w } else { rect.left - CONTROL_GAP };
+    draw_text_line(g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+        D2D_RECT_F { left: x, top: y, right, bottom: y + label_h }, hex_color(pal.ink));
+    (rect, control_y + ROW_H)
 }
 
 fn draw_reset_button(
@@ -4065,12 +3804,6 @@ pub(super) fn draw_toggle(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, on: boo
     fill_round(g, kr, knob * 0.5, hex_color(edge));
 }
 
-fn swatch_row_wraps(g: &Graphics, family: Option<&str>, label: &str, inner_w: f32) -> bool {
-    let label_w = text_width(g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL) + 8.0;
-    let swatch_total = 36.0 * PALETTE_COLORS.len() as f32;
-    inner_w < label_w + swatch_total
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_color_swatch_row<F>(
     g: &Graphics,
@@ -4081,41 +3814,31 @@ fn draw_color_swatch_row<F>(
     x: f32,
     y: f32,
     inner_w: f32,
-    wraps: bool,
     hits: &mut Vec<HitRegion>,
     make_action: F,
 ) -> f32
 where
     F: Fn(usize) -> SettingsAction,
 {
-    let sw_y = if wraps { y + 24.0 } else { y + 3.0 };
-    let sw_w = 36.0f32.min(inner_w / PALETTE_COLORS.len() as f32);
-    let sw_x0 = x + inner_w - sw_w * PALETTE_COLORS.len() as f32;
-    draw_text_line(
-        g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F {
-            left: x,
-            top: y,
-            right: if wraps { x + inner_w } else { sw_x0 - 8.0 },
-            bottom: if wraps { sw_y } else { y + 36.0 },
-        },
-        hex_color(pal.ink),
-    );
+    let (group, next) = choice_row(g, family, pal, label, x, y, inner_w, CHOICE_WIDTH);
+    let gap = 4.0;
+    let step = (group.right - group.left + gap) / PALETTE_COLORS.len() as f32;
     for (i, col_opt) in PALETTE_COLORS.iter().enumerate() {
-        let r = D2D_RECT_F {
-            left: sw_x0 + i as f32 * sw_w + 2.0,
-            top: sw_y,
-            right: sw_x0 + (i + 1) as f32 * sw_w - 2.0,
-            bottom: sw_y + 30.0,
-        };
+        let left = group.left + i as f32 * step;
+        let r = D2D_RECT_F { left, right: left + step - gap, ..group };
         let active = selected == i as i32;
-        let fg = if active || col_opt.is_none() { button::choice_surface(g, pal, r, active) } else { pal.ink };
+        let fg = button::segment(g, pal, r, active);
         if let Some(hex) = col_opt {
             let cx = (r.left + r.right) * 0.5;
             let cy = (r.top + r.bottom) * 0.5;
             let dot_rect = D2D_RECT_F { left: cx - 7.0, top: cy - 7.0, right: cx + 7.0, bottom: cy + 7.0 };
             fill_round(g, dot_rect, 7.0, hex_color(hex));
-            stroke_round_w(g, dot_rect, 7.0, hex_with_alpha(pal.ink, 0.22), 1.0);
+            let edge = if crate::theme::system_high_contrast() { hex_color(fg) } else { hex_with_alpha(pal.ink, 0.30) };
+            stroke_round(g, dot_rect, 7.0, edge);
+            if active {
+                let check = if crate::theme::contrast(pal.ink, hex) >= 3.0 { pal.ink } else { pal.card };
+                draw_vector_icon(g, Icon::Check, 10.0, dot_rect, hex_color(check));
+            }
         } else {
             draw_text_line(
                 g,
@@ -4133,7 +3856,7 @@ where
             action: make_action(i),
         });
     }
-    if wraps { 60.0 } else { 36.0 }
+    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4149,12 +3872,63 @@ fn draw_toggle_setting(
     hits: &mut Vec<HitRegion>,
     action: SettingsAction,
 ) {
+    let tog = toggle_rect(x + w, y + ROW_H * 0.5);
     draw_wrapped_text(g, family, name, 13.0,
-        D2D_RECT_F { left: x, top: y, right: x + w - 50.0, bottom: y + 36.0 }, pal.ink);
-    let tog = D2D_RECT_F { left: x + w - 34.0, top: y + 8.0, right: x + w, bottom: y + 28.0 };
+        D2D_RECT_F { left: x, top: y, right: tog.left - CONTROL_GAP, bottom: y + ROW_H }, pal.ink);
     let hit = expand_y(tog, 5.0);
     draw_toggle(g, pal, tog, on);
     hits.push(HitRegion { rect: hit, action });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scheme_picker(
+    g: &Graphics, family: Option<&str>, pal: &Palette, prefs: &Prefs,
+    x: f32, y: f32, w: f32, hits: &mut Vec<HitRegion>,
+) -> f32 {
+    let label = "配色方案";
+    let light = is_light(prefs.theme_mode);
+    let high_contrast = crate::theme::system_high_contrast();
+    let label_w = text_width(g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL);
+    let name_w = SCHEMES.iter().map(|s| {
+        text_width(g, family, s.name, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+    }).fold(0.0, f32::max);
+    // Two series samples on the left, a check on the right. Stack before clipping either.
+    let min_cell = name_w + 58.0;
+    let row_width = (w - label_w - CONTROL_GAP).min(CHOICE_WIDTH * 1.5);
+    let stacked = row_width < min_cell * 3.0 + CONTROL_GAP * 2.0;
+    let width = if stacked { w } else { row_width };
+    let columns = grid_columns(width, min_cell, CONTROL_GAP, 3);
+    let cell = (width - CONTROL_GAP * (columns - 1) as f32) / columns as f32;
+    let label_bottom = y + if stacked { SECTION_HEADER_H } else { ROW_H };
+    draw_text_line(g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+        D2D_RECT_F { left: x, top: y, right: x + w, bottom: label_bottom }, hex_color(pal.ink));
+    let top = if stacked { label_bottom } else { y } + (ROW_H - button::HEIGHT) * 0.5;
+    let stride = button::HEIGHT + 4.0;
+    for (i, scheme) in SCHEMES.iter().enumerate() {
+        let left = x + w - width + (i % columns) as f32 * (cell + CONTROL_GAP);
+        let mid = top + (i / columns) as f32 * stride + button::HEIGHT * 0.5;
+        let rect = button_rect(left + cell, mid, cell);
+        let selected = prefs.color_scheme == scheme.id;
+        let fg = button::face(g, pal, rect, ButtonStyle::choice(selected));
+        if !high_contrast {
+            let sample = scheme.palette(light);
+            for (dx, color) in [(9.0, sample.chart_blue), (20.0, sample.chart_pink)] {
+                let dot = D2D_RECT_F { left: left + dx, top: mid - 4.5, right: left + dx + 9.0, bottom: mid + 4.5 };
+                fill_round(g, dot, 4.5, hex_color(color));
+            }
+        }
+        draw_text_line(g, family, scheme.name, 12.0,
+            if selected { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            D2D_RECT_F { left: left + if high_contrast { 9.0 } else { 35.0 }, right: rect.right - 21.0, ..rect },
+            hex_color(fg));
+        if selected {
+            draw_vector_icon(g, Icon::Check, 12.0,
+                D2D_RECT_F { left: rect.right - 20.0, right: rect.right - 6.0, ..rect }, hex_color(fg));
+        }
+        hits.push(HitRegion { rect, action: SettingsAction::SetColorScheme(scheme.id) });
+    }
+    top + SCHEMES.len().div_ceil(columns) as f32 * stride
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4170,27 +3944,32 @@ fn draw_choice_setting<F>(
     w: f32,
     hits: &mut Vec<HitRegion>,
     make_action: F,
-) where
+) -> f32
+where
     F: Fn(usize) -> SettingsAction,
 {
-    let widths: Vec<_> = options.iter().map(|opt|
-        (text_width(g, family, opt, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 16.0).max(44.0)
-    ).collect();
-    let natural_width = widths.iter().sum::<f32>();
-    let label_width = text_width(g, family, name, 13.0, DWRITE_FONT_WEIGHT_NORMAL);
-    let group_w = natural_width.min((w - (label_width + 8.0).min(w * 0.44)).max(1.0));
-    let gx = x + w - group_w;
-    draw_wrapped_text(g, family, name, 13.0,
-        D2D_RECT_F { left: x, top: y, right: gx - 8.0, bottom: y + 36.0 }, pal.ink);
-    let fit = group_w / natural_width;
-    let mut group = button::Segments::new(g, family, pal,
-        D2D_RECT_F { left: gx, top: y + 3.0, right: x + w, bottom: y + 33.0 });
-    let mut right = gx;
+    // Tabs inset the text by 4 DIP on each side. Keep a further pixel for rounding.
+    let widths: Vec<_> = options.iter().map(|opt| {
+        (text_width(g, family, opt, button::TAB_LABEL_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 10.0).max(32.0)
+    }).collect();
+    let minimum = widths.iter().sum::<f32>();
+    let (group, next) = choice_row(g, family, pal, name, x, y, w, minimum);
+    let available = group.right - group.left;
+    let equal = widths.iter().all(|width| *width * options.len() as f32 <= available);
+    let mut tabs = button::Tabs::new(g, family, pal, group);
+    let mut right = group.left;
     for (i, (opt, width)) in options.iter().zip(widths).enumerate() {
-        right += width * fit;
-        let rect = group.item(right, opt, i == selected);
+        right = if i + 1 == options.len() {
+            group.right
+        } else if equal {
+            group.left + available * (i + 1) as f32 / options.len() as f32
+        } else {
+            right + width * available / minimum
+        };
+        let rect = tabs.item(right, opt, i == selected);
         hits.push(HitRegion { rect, action: make_action(i) });
     }
+    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4201,18 +3980,18 @@ fn draw_item_font(g: &Graphics, family: Option<&str>, pal: &Palette, prefs: &Pre
         let left_w = (text_width(g, family, "任务栏字号", 13.0, DWRITE_FONT_WEIGHT_NORMAL) + 12.0).max(88.0);
         draw_text_line(
             g, family, "任务栏字号", 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left: x + 14.0, top: y, right: x + 14.0 + left_w, bottom: y + 32.0 },
+            D2D_RECT_F { left: x, top: y, right: x + left_w, bottom: y + ROW_H },
             hex_color(pal.ink),
         );
         draw_text_line(
             g, family, &format!("{} px · 跟随通用设置", prefs.font_size), 12.0,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
-            D2D_RECT_F { left: x + 14.0 + left_w, top: y, right: x + w - 14.0, bottom: y + 32.0 },
+            D2D_RECT_F { left: x + left_w, top: y, right: x + w, bottom: y + ROW_H },
             hex_color(pal.muted),
         );
     } else {
         draw_slider_row(g, family, pal, prefs, "任务栏字号", prefs.font_for(key).min(max), 8, max,
-            SliderId::ItemFont(key.into()), x + 14.0, y, w - 28.0, hits, sliders, tooltips);
+            SliderId::ItemFont(key.into()), x, y, w, hits, sliders, tooltips);
     }
 }
 
@@ -4234,19 +4013,20 @@ fn draw_slider_row(
     sliders: &mut Vec<SliderHit>,
     tooltips: &mut Vec<(D2D_RECT_F, String)>,
 ) {
-    let label_w = (text_width(g, family, name, 13.0, DWRITE_FONT_WEIGHT_NORMAL) + 8.0).clamp(80.0, 112.0);
+    let mid = y + ROW_H * 0.5;
+    let label_right = x + text_width(g, family, name, 13.0, DWRITE_FONT_WEIGHT_NORMAL).max(80.0);
     draw_text_line(
         g, family, name, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-        D2D_RECT_F { left: x, top: y, right: x + label_w, bottom: y + 32.0 },
+        D2D_RECT_F { left: x, top: y, right: label_right, bottom: y + ROW_H },
         hex_color(pal.ink),
     );
-    let reset_rect = D2D_RECT_F { left: x + w - 28.0, top: y + 2.0, right: x + w, bottom: y + 30.0 };
-    let val_rect = D2D_RECT_F { left: x + w - 92.0, top: y + 3.0, right: x + w - 36.0, bottom: y + 29.0 };
+    let reset_rect = button_rect(x + w, mid, TRAILING_CONTROL_W);
+    let val_rect = D2D_RECT_F { left: x + w - 92.0, right: x + w - 48.0, ..reset_rect };
     let track = D2D_RECT_F {
-        left: x + label_w + 8.0,
-        top: y + 14.0,
+        left: label_right + CONTROL_GAP,
+        top: mid - 2.0,
         right: x + w - 102.0,
-        bottom: y + 18.0,
+        bottom: mid + 2.0,
     };
 
     let frac = ((value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
@@ -4256,14 +4036,15 @@ fn draw_slider_row(
     if fill_x > track.left + 1.0 {
         fill_round(g, D2D_RECT_F { right: fill_x, ..track }, 2.0, hex_color(pal.accent));
     }
-    let knob = D2D_RECT_F { left: fill_x - 6.5, top: y + 9.5, right: fill_x + 6.5, bottom: y + 22.5 };
+    let knob = D2D_RECT_F { left: fill_x - 6.5, top: mid - 6.5, right: fill_x + 6.5, bottom: mid + 6.5 };
     fill_round(g, knob, 6.5, hex_color(pal.card));
     stroke_round_w(g, knob, 6.5, hex_color(pal.accent), 1.8);
 
-    draw_text_line(
-        g, family, &format!("{value} px"), 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-        val_rect, hex_color(pal.ink),
-    );
+    if let Ok(fmt) = g.text_format(family, g.ui_size(11.5, val_rect.bottom - val_rect.top),
+        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+    {
+        g.draw_text_tabular(&format!("{value} px"), &fmt, val_rect, hex_color(pal.ink));
+    }
     let modified = slider_is_modified(&id, prefs);
     draw_reset_button(g, pal, reset_rect, modified, tooltips);
 
@@ -4328,11 +4109,176 @@ mod tests {
     }
 
     #[test]
+    fn palette_choices_wrap_without_clipping_names_or_sharing_hit_areas() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+
+        let mut gfx = Graphics::new().unwrap();
+        let mut prefs = Prefs::default();
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        for (font, dpi, width, mode) in [(12, 96.0, 600.0, 2), (14, 168.0, 366.0, 1), (14, 192.0, 246.0, 2)] {
+            prefs.ui_font_size = font;
+            prefs.theme_mode = mode;
+            gfx.ui_font_scale = prefs.ui_font_scale();
+            gfx.paint_dc_buffered(dc, 960, 512, dpi, |g, _, _| {
+                let pal = palette_with_scheme(mode, prefs.color_scheme);
+                let mut hits = Vec::new();
+                let end = draw_scheme_picker(g, None, &pal, &prefs, 8.0, 0.0, width, &mut hits);
+                assert_eq!(hits.len(), SCHEMES.len());
+                for (i, (entry, hit)) in SCHEMES.iter().zip(&hits).enumerate() {
+                    let rect = hit.rect;
+                    assert_eq!(hit.action, SettingsAction::SetColorScheme(entry.id));
+                    let name = text_width(g, None, entry.name, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                    assert!(rect.right - rect.left >= name + 56.0);
+                    assert!(rect.left >= 8.0 && rect.right <= 8.0 + width + 0.01 && rect.bottom < end);
+                    assert!(hits[..i].iter().all(|other| clip_rect(other.rect, rect).is_none()));
+                }
+            }).unwrap();
+        }
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
+    fn large_font_choices_wrap_as_a_group_and_leave_the_next_row_clear() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let labels = ["关闭", "10 秒", "30 秒", "1 分钟", "5 分钟"];
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        for (width, stacked) in [(330.0, true), (580.0, false)] {
+            gfx.paint_dc_buffered(dc, 1080, 144, 168.0, |g, _, _| {
+                let mut hits = Vec::new();
+                let next = draw_choice_setting(g, None, &crate::theme::DARK_PALETTE, "自动测速间隔",
+                    &labels, 2, 10.0, 4.0, width, &mut hits,
+                    |i| SettingsAction::SetServiceInterval(crate::config::SERVICE_INTERVALS[i]));
+                assert_eq!(hits.len(), labels.len());
+                assert_eq!(hits[0].rect.top >= 28.0, stacked);
+                assert!(hits.windows(2).all(|pair| pair[0].rect.right == pair[1].rect.left));
+                for (hit, label) in hits.iter().zip(labels) {
+                    let rect = hit.rect;
+                    let text = text_width(g, None, label, button::TAB_LABEL_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                    assert!(rect.left >= 10.0 && rect.right <= 10.0 + width);
+                    assert!(rect.right - rect.left >= text + 8.0 && rect.bottom < next);
+                }
+            }).unwrap();
+        }
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
+    fn form_controls_share_column_edges_and_row_centers() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+
+        let mut gfx = Graphics::new().unwrap();
+        let mut prefs = Prefs::default();
+        prefs.set_global_diameter(Some(22));
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        for (font, dpi, width, family) in [
+            (10.0, 96.0, 584.0, None),
+            (12.0, 144.0, 584.0, None),
+            (14.0, 168.0, 366.0, None),
+            (14.0, 168.0, 366.0, Some("Microsoft YaHei UI")),
+        ] {
+            gfx.ui_font_scale = font / 12.0;
+            gfx.paint_dc_buffered(dc, 960, 380, dpi, |g, _, _| {
+                let pal = &crate::theme::LIGHT_PALETTE;
+                let mut hits = Vec::new();
+                let mut sliders = Vec::new();
+                let mut tips = Vec::new();
+                let x = 12.0;
+                let right = x + width;
+                let mut y = 8.0;
+                let periods = crate::config::HISTORY_PERIODS.map(|p| p.short_label);
+                for options in [&["自动", "100%"][..], &periods[..]] {
+                    let next = draw_choice_setting(g, family, pal, "趋势范围", options, 0, x, y,
+                        width, &mut hits, |i| SettingsAction::SetHistoryPeriod("system:CPU".into(),
+                            crate::config::HISTORY_PERIODS[i].secs as i32));
+                    assert_eq!(hits[0].rect.left, right - CHOICE_WIDTH);
+                    assert_eq!(hits.last().unwrap().rect.right, right);
+                    assert!(hits.iter().all(|h| h.rect.top + h.rect.bottom == 2.0 * y + ROW_H));
+                    assert_eq!(next - y, ROW_H);
+                    y = next;
+                    hits.clear();
+                }
+                y = draw_color_swatch_row(g, family, pal, "颜色", 0, x, y, width,
+                    &mut hits, |i| SettingsAction::SetColor("system:CPU".into(), i as i32));
+                assert_eq!(hits[0].rect.left, right - CHOICE_WIDTH);
+                assert_eq!(hits.last().unwrap().rect.right, right);
+                draw_toggle_setting(g, family, pal, "开机自动启动", true, x, y, width,
+                    &mut hits, SettingsAction::ToggleLogin);
+                let toggle = hits.last().unwrap().rect;
+                y += ROW_H;
+                draw_slider_row(g, family, pal, &prefs, "圆环直径", 22, 10, 28, SliderId::GlobalDiameter,
+                    x, y, width, &mut hits, &mut sliders, &mut tips);
+                let reset = hits.last().unwrap().rect;
+                let track = sliders[0].track_rect;
+                assert_eq!(reset.top - toggle.top, ROW_H);
+                assert_eq!(reset.left + reset.right, toggle.left + toggle.right);
+                assert_eq!(reset.top + reset.bottom, track.top + track.bottom);
+            }).unwrap();
+        }
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
+    fn style_actions_share_one_row_and_disabled_buttons_keep_their_space() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        gfx.paint_dc_buffered(dc, 1100, 320, 168.0, |g, _, _| {
+            let render = |prefs: &Prefs, key: &str, width: f32| {
+                let mut hits = Vec::new();
+                let mut tips = Vec::new();
+                let bottom = draw_style_actions(g, None, &crate::theme::LIGHT_PALETTE, prefs,
+                    key, 0.0, width, 0.0, None, &mut hits, &mut tips);
+                assert_eq!(bottom, tips.last().unwrap().0.bottom);
+                (hits, tips.into_iter().map(|(r, _)| r).collect::<Vec<_>>())
+            };
+            let mut prefs = Prefs::default();
+            prefs.set_item_diameter("system:MEM", Some(22));
+            let (hits, row) = render(&prefs, "system:CPU", 584.0);
+            assert_eq!(row.len(), 3);
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].action, SettingsAction::ResetAllStyles);
+            assert_eq!(hits[1].action, SettingsAction::ApplyAll("system:CPU".into()));
+            assert!(row.iter().all(|r| ((r.right - r.left) - row[0].right).abs() < 0.01));
+            assert!(row.windows(2).all(|pair| (pair[1].left - pair[0].right - 8.0).abs() < 0.01));
+            assert!(row.iter().all(|r| r.top == row[0].top && r.bottom - r.top == button::HEIGHT));
+            assert!(row[0].top <= SECTION_HEADER_H + 8.0);
+
+            prefs.set_item_diameter("system:CPU", Some(24));
+            let (hits, enabled) = render(&prefs, "system:CPU", 584.0);
+            assert_eq!(row, enabled);
+            assert_eq!(hits.len(), 3);
+            assert_eq!(hits[0].action, SettingsAction::RevertItem("system:CPU".into()));
+            let (_, narrow) = render(&prefs, "system:CPU", 260.0);
+            assert!(narrow.windows(2).all(|pair| pair[0].bottom < pair[1].top));
+            let (hits, single) = render(&prefs, "weather", 366.0);
+            assert!(hits.is_empty());
+            assert_eq!(single.len(), 1);
+        }).unwrap();
+        unsafe { let _ = DeleteDC(dc); }
+    }
+
+    #[test]
     fn preview_keeps_selected_cell_in_view_without_changing_its_width() {
         assert_eq!(preview_offset(None, 180.0), 0.0);
         assert_eq!(preview_offset(Some((60.0, 100.0)), 180.0), 0.0);
         assert_eq!(preview_offset(Some((440.0, 96.0)), 180.0), 356.0);
         assert_eq!(preview_offset(Some((440.0, 200.0)), 180.0), 440.0);
+    }
+
+    #[test]
+    fn wrapped_hints_reserve_space_for_words_and_explicit_line_breaks() {
+        let mut gfx = Graphics::new().unwrap();
+        gfx.ui_font_scale = 14.0 / 12.0;
+        let hint = "任务栏显示 Windows 通知和 Token 用量";
+        let height = |text, width| wrapped_height(&gfx, None, text, 11.5, width);
+        let single = height(hint, 580.0);
+        assert!(height(hint, 108.0) > single);
+        assert!(height("Windows\n\nToken", 580.0) > single * 2.0);
     }
 
     #[test]
@@ -4542,11 +4488,12 @@ mod tests {
             None,
             Some(SOURCES_KEY.into()),
             Some(DEVICES_KEY.into()),
+            Some(ALERTS_KEY.into()),
+            Some("power:pc".into()),
             Some("system:CPU".into()),
             Some("system:NET".into()),
         ] {
-            win.selected = page.clone();
-            win.scroll_y = 0.0;
+            win.select_page(page.clone(), &prefs);
             win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
             if page.as_deref() == Some(SOURCES_KEY) {
                 for action in [SettingsAction::ToggleShowUsedQuota, SettingsAction::RefreshAi, SettingsAction::SetTokenFallback(0)] {

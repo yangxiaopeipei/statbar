@@ -106,13 +106,14 @@ impl SettingsWindow {
     }
 }
 
-pub(super) fn draw_grip(g: &Graphics, pal: &Palette, row: D2D_RECT_F) -> D2D_RECT_F {
+pub(super) fn draw_grip(g: &Graphics, ink: &str, row: D2D_RECT_F) -> D2D_RECT_F {
     let cy = (row.top + row.bottom) * 0.5;
+    let color = hex_with_alpha(ink, if crate::theme::system_high_contrast() { 1.0 } else { 0.78 });
     for dy in [-5.0, -1.0, 3.0] {
         for dx in [5.0, 9.0] {
             let left = row.left + dx;
             let top = cy + dy;
-            fill_rect(g, D2D_RECT_F { left, top, right: left + 2.0, bottom: top + 2.0 }, hex_color(pal.muted));
+            fill_rect(g, D2D_RECT_F { left, top, right: left + 2.0, bottom: top + 2.0 }, color);
         }
     }
     D2D_RECT_F { right: row.left + 22.0, ..row }
@@ -124,8 +125,8 @@ pub(super) fn draw_indicator(g: &Graphics, pal: &Palette, rows: &[Row], drag: Op
         fill_round(g, source.rect, 5.0, hex_with_alpha(pal.accent, 0.09));
     }
     if let Some((_, _, y)) = drag.drop_target(rows, drag.pointer.0, drag.pointer.1, view) {
-        fill_rect(g, D2D_RECT_F { left: view.left + 14.0, top: y - 1.0,
-            right: view.right - 14.0, bottom: y + 1.0 }, hex_color(pal.accent));
+        fill_rect(g, D2D_RECT_F { left: view.left, top: y - 1.0,
+            right: view.right, bottom: y + 1.0 }, hex_color(pal.accent));
     }
 }
 

@@ -130,7 +130,7 @@ pub(super) fn draw_tabs(
     let items = [("@all", "总览"), ("pc", BATTERY_TITLE)]
         .into_iter()
         .chain(devices[range.clone()].iter().map(|d| (d.id.as_str(), display_name(d, prefs))));
-    let mut group = button::Segments::new(gfx, family, pal, bounds(x, y, x + width, tabs::HEIGHT));
+    let mut group = button::Tabs::new(gfx, family, pal, bounds(x, y, x + width, tabs::HEIGHT));
     let mut right = x;
     for (i, (id, label)) in items.enumerate() {
         right += if i < 2 { fixed_w } else { device_w };

@@ -3,8 +3,8 @@ use std::f32::consts::TAU;
 use crate::config::{MeterKind, MeterStyle, Prefs, PALETTE_COLORS};
 use crate::theme::rgb_contrast as contrast;
 use crate::theme::{
-    hex_color, hex_with_alpha, strip_accent, strip_ink, system_contrast_colors, BLUE, DARK_PALETTE,
-    LIGHT_PALETTE, PINK, WHITE,
+    hex_color, hex_with_alpha, scheme, strip_ink, system_contrast_colors, Scheme, BLUE, CORAL,
+    DARK_PALETTE, DEFAULT_SCHEME, GOLD, PINK, WHITE,
 };
 use crate::ui::Graphics;
 use crate::weather::describe_code;
@@ -285,9 +285,13 @@ pub(super) struct StripColors {
     pub bg: D2D1_COLOR_F,
     pub ink: D2D1_COLOR_F,
     pub muted: D2D1_COLOR_F,
+    scheme: &'static Scheme,
+    highlight: Option<D2D1_COLOR_F>,
+    ring_alpha: f32,
 }
 
-pub(super) fn strip_colors(light: bool, hovered: bool, active: bool) -> StripColors {
+pub(super) fn strip_colors(id: i32, light: bool, hovered: bool, active: bool) -> StripColors {
+    let scheme = scheme(id);
     if let Some(system) = system_contrast_colors() {
         let (bg, fg) = if hovered || active {
             (system.selected, system.selected_ink)
@@ -295,17 +299,42 @@ pub(super) fn strip_colors(light: bool, hovered: bool, active: bool) -> StripCol
             (system.canvas, system.ink)
         };
         return StripColors {
+            scheme,
+            highlight: None,
+            ring_alpha: 1.0,
             bg: hex_color(bg),
             ink: hex_color(fg),
             muted: hex_color(fg),
         };
     }
-    let pal = if light { LIGHT_PALETTE } else { DARK_PALETTE };
-    let ink = strip_ink(WHITE, light);
+    let pal = scheme.palette(light);
+    let (ink, muted) = if pal.legacy_colors {
+        let ink = strip_ink(WHITE, light);
+        (hex_color(ink), hex_with_alpha(ink, if light { 0.78 } else { 0.82 }))
+    } else {
+        (hex_color(pal.ink), hex_color(pal.muted))
+    };
+    let highlight = (hovered || active).then(|| match (light, pal.legacy_colors) {
+        (true, true) => hex_with_alpha("#000000", if active { 0.14 } else { 0.08 }),
+        (false, true) => hex_with_alpha("#FFFFFF", if active { 0.16 } else { 0.09 }),
+        (true, false) => hex_with_alpha(pal.accent, if active { 0.08 } else { 0.045 }),
+        (false, false) => hex_with_alpha(pal.accent, if active { 0.14 } else { 0.08 }),
+    });
+    // The selection tint already darkens a light taskbar. Keep the ring track pale.
+    let ring_alpha = match (light, pal.legacy_colors) {
+        (true, true) => 0.22,
+        (false, true) => 0.25,
+        (true, false) if active => 0.11,
+        (true, false) => 0.15,
+        (false, false) => 0.23,
+    };
     StripColors {
+        scheme,
+        highlight,
+        ring_alpha,
         bg: hex_color(pal.preview_bg),
-        ink: hex_color(ink),
-        muted: hex_with_alpha(ink, if light { 0.78 } else { 0.82 }),
+        ink,
+        muted,
     }
 }
 
@@ -363,18 +392,13 @@ pub fn draw_strip_item(
     let Some(clip) = cell_rect(x, y_off, cell_w, bar_h) else {
         return;
     };
-    let colors = strip_colors(light_surface, hovered, active);
+    let colors = strip_colors(prefs.color_scheme, light_surface, hovered, active);
     let system = system_contrast_colors().is_some();
     if system {
         paint_strip_cell(gfx, &clip, colors);
-    } else if hovered || active {
+    } else if let Some(tint) = colors.highlight {
         let pad = ((bar_h - 30.0) * 0.5).max(2.0);
         if let Some(rect) = cell_rect(x - 1.0, y_off + pad, cell_w + 2.0, bar_h - 2.0 * pad) {
-            let tint = if light_surface {
-                hex_with_alpha("#000000", if active { 0.14 } else { 0.08 })
-            } else {
-                hex_with_alpha("#FFFFFF", if active { 0.16 } else { 0.09 })
-            };
             fill_shape(gfx, &rect, 5.0, tint);
         }
     }
@@ -386,6 +410,7 @@ pub fn draw_strip_item(
             accent,
         } => draw_gauge(
             gfx,
+            &item.key,
             &prefs.style_for(&item.key),
             label,
             reading,
@@ -450,6 +475,7 @@ fn with_clip(gfx: &Graphics, clip: &D2D_RECT_F, draw: impl FnOnce()) {
 #[allow(clippy::too_many_arguments)]
 pub fn draw_band_cell_with_style(
     gfx: &Graphics,
+    key: &str,
     style: &MeterStyle,
     label: &str,
     reading: &str,
@@ -465,11 +491,12 @@ pub fn draw_band_cell_with_style(
     let Some(clip) = cell_rect(x, y_off, cell_w, bar_h) else {
         return;
     };
-    let colors = strip_colors(light_surface, false, false);
+    let colors = strip_colors(prefs.color_scheme, light_surface, false, false);
     paint_strip_cell(gfx, &clip, colors);
     with_clip(gfx, &clip, || {
         draw_gauge(
             gfx,
+            key,
             style,
             label,
             reading,
@@ -486,13 +513,43 @@ pub fn draw_band_cell_with_style(
     });
 }
 
-fn gauge_accent(style: &MeterStyle, base: &'static str, scheme: i32) -> &'static str {
-    style.color(strip_accent(base, scheme))
+fn gauge_accent(
+    style: &MeterStyle,
+    base: &'static str,
+    key: &str,
+    percent: Option<f64>,
+    prefs: &Prefs,
+    light: bool,
+) -> &'static str {
+    // A dark bar or pie track needs a bright fill even on a light taskbar.
+    let light_fill = light && (style.kind() == MeterKind::Ring || !prefs.dark_gauge_track);
+    if let Some(color) = style.explicit_color() {
+        return strip_ink(color, light_fill);
+    }
+    let scheme = scheme(prefs.color_scheme);
+    let pal = scheme.palette(light_fill);
+    if !pal.legacy_colors {
+        // Power sources reuse the GPU and disk keys for low and critical battery levels.
+        if key.starts_with("power:") {
+            match base {
+                CORAL => return pal.danger,
+                GOLD => return pal.warning,
+                _ => {}
+            }
+        } else if key.starts_with("ai:") {
+            if let Some(value) = percent {
+                let remaining = if prefs.show_used_quota { 100.0 - value } else { value };
+                return scheme.strip_quota(light_fill, remaining);
+            }
+        }
+    }
+    scheme.strip_accent(base, light_fill)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_gauge(
     gfx: &Graphics,
+    key: &str,
     style: &MeterStyle,
     label: &str,
     reading: &str,
@@ -523,11 +580,15 @@ fn draw_gauge(
     let read_w = reading_width(gfx, &fmt, display, "");
     let text_w = (w - 2.0 * TEXT_PAD).max(0.0);
     let tx = x + TEXT_PAD;
-    let mapped_accent = gauge_accent(style, accent, prefs.color_scheme);
     let read_color = if kind == MeterKind::Text && system_contrast_colors().is_none() {
-        hex_color(strip_ink(style.color(WHITE), light))
+        style.explicit_color().map_or(colors.ink, |color| hex_color(strip_ink(color, light)))
     } else {
         colors.ink
+    };
+    let caption_color = if kind == MeterKind::Text && style.explicit_color().is_some() {
+        D2D1_COLOR_F { a: colors.muted.a, ..read_color }
+    } else {
+        colors.muted
     };
     let draw_value = |xx, yy, ww, hh| {
         draw_reading(
@@ -538,7 +599,7 @@ fn draw_gauge(
         draw_meter_on(
             gfx,
             style,
-            mapped_accent,
+            gauge_accent(style, accent, key, percent, prefs, light),
             percent,
             gx,
             gy,
@@ -546,8 +607,7 @@ fn draw_gauge(
             gh,
             prefs.dark_gauge_track,
             Some(light),
-            colors.bg,
-            colors.ink,
+            colors,
         );
     };
     if style.text_mode == 0 && text_w >= read_w {
@@ -572,10 +632,7 @@ fn draw_gauge(
                             gfx,
                             &lead_fmt,
                             label,
-                            D2D1_COLOR_F {
-                                a: colors.muted.a,
-                                ..read_color
-                            },
+                            caption_color,
                             row_x,
                             top,
                             label_avail,
@@ -620,10 +677,7 @@ fn draw_gauge(
             font,
             label,
             display,
-            D2D1_COLOR_F {
-                a: colors.muted.a,
-                ..read_color
-            },
+            caption_color,
             read_color,
             left,
             y,
@@ -887,7 +941,7 @@ fn network_arrow_color(
         }
         return hex_color(strip_ink(explicit, light));
     }
-    hex_color(strip_ink(strip_accent(base, prefs.color_scheme), light))
+    hex_color(colors.scheme.strip_accent(base, light))
 }
 
 fn draw_network_arrow(
@@ -1171,7 +1225,7 @@ fn draw_network_cell(
     }
 }
 
-fn blend(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+pub(super) fn blend(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     let lerp = |u, v| u + (v - u) * t;
     D2D1_COLOR_F {
         r: lerp(a.r, b.r),
@@ -1221,12 +1275,13 @@ fn strip_meter_colors(
     accent: &str,
     light: bool,
     dark: bool,
+    colors: StripColors,
 ) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
-    let ink = strip_ink(accent, light);
+    let legacy_pie = kind == MeterKind::Pie && colors.scheme.light.legacy_colors;
     let (mut track, edge) = match (light, dark) {
         (true, true) => (hex_color("#D61F2023"), hex_color("#CF202125")),
         (true, false) => (
-            hex_with_alpha("#1E2430", if kind == MeterKind::Pie { 0.14 } else { 0.08 }),
+            hex_with_alpha("#1E2430", if legacy_pie { 0.14 } else { 0.08 }),
             if kind == MeterKind::Pie {
                 hex_color("#727984")
             } else {
@@ -1255,18 +1310,10 @@ fn strip_meter_colors(
     } else {
         edge
     };
-    let ring = kind == MeterKind::Ring;
-    let track = if ring {
-        hex_with_alpha(ink, if light { 0.22 } else { 0.25 })
-    } else {
-        track
-    };
-    let fill = hex_color(if ring || (light && !dark) {
-        ink
-    } else {
-        accent
-    });
-    (track, fill, edge)
+    if kind == MeterKind::Ring {
+        track = hex_with_alpha(accent, colors.ring_alpha);
+    }
+    (track, hex_color(accent), edge)
 }
 
 pub fn draw_strip_sample(
@@ -1277,8 +1324,8 @@ pub fn draw_strip_sample(
     rect: D2D_RECT_F,
     light: bool,
 ) {
-    let colors = strip_colors(light, false, false);
-    let accent = gauge_accent(style, base, prefs.color_scheme);
+    let colors = strip_colors(prefs.color_scheme, light, false, false);
+    let accent = gauge_accent(style, base, "", None, prefs, light);
     draw_meter_on(
         gfx,
         style,
@@ -1290,13 +1337,12 @@ pub fn draw_strip_sample(
         rect.bottom - rect.top,
         prefs.dark_gauge_track,
         Some(light),
-        colors.bg,
-        colors.ink,
+        colors,
     );
 }
 
 /// Renders a gauge with an already resolved semantic accent; explicit per-item color has priority.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_meter(
     gfx: &Graphics,
     style: &MeterStyle,
@@ -1309,7 +1355,7 @@ pub fn draw_meter(
     light: bool,
     dark_track: bool,
 ) {
-    let colors = strip_colors(light, false, false);
+    let colors = strip_colors(DEFAULT_SCHEME, light, false, false);
     draw_meter_on(
         gfx,
         style,
@@ -1321,8 +1367,7 @@ pub fn draw_meter(
         h,
         dark_track,
         None,
-        colors.bg,
-        colors.ink,
+        colors,
     );
 }
 
@@ -1346,9 +1391,9 @@ fn draw_meter_on(
     h: f32,
     dark_track: bool,
     strip_light: Option<bool>,
-    surface: D2D1_COLOR_F,
-    ink: D2D1_COLOR_F,
+    colors: StripColors,
 ) {
+    let StripColors { bg: surface, ink, .. } = colors;
     let Some(bounds) = cell_rect(x, y, w, h) else {
         return;
     };
@@ -1361,7 +1406,7 @@ fn draw_meter_on(
     let (track, fill, edge) = if system.is_some() {
         (surface, ink, ink)
     } else if let Some(light) = classic {
-        strip_meter_colors(style.kind(), accent, light, dark_track)
+        strip_meter_colors(style.kind(), accent, light, dark_track, colors)
     } else {
         let raw_track = raw_meter_track(dark_track, surface, ink);
         let edge = contrasting_ink(ink, surface, 3.0);
@@ -1544,7 +1589,7 @@ fn draw_meter_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::BLUE;
+    use crate::theme::{BLUE, LIGHT_PALETTE, MINT, SCHEMES};
 
     #[test]
     fn meter_endpoints_are_unique_and_missing_is_not_zero() {
@@ -1565,12 +1610,70 @@ mod tests {
             palette: 2,
             ..Default::default()
         };
-        for scheme in 0..=3 {
-            assert_eq!(gauge_accent(&explicit, BLUE, scheme), explicit.color(WHITE));
-            assert_eq!(
-                gauge_accent(&MeterStyle::default(), BLUE, scheme),
-                strip_accent(BLUE, scheme)
-            );
+        for s in &SCHEMES {
+            let mut prefs = Prefs::default();
+            prefs.color_scheme = s.id;
+            for light in [false, true] {
+                let get = |style| gauge_accent(style, BLUE, "system:CPU", Some(36.0), &prefs, light);
+                assert_eq!(get(&explicit), strip_ink(MINT, light));
+                assert_eq!(get(&MeterStyle::default()), s.strip_accent(BLUE, light));
+            }
+        }
+    }
+
+    #[test]
+    fn new_schemes_distinguish_alerts_from_hardware_and_follow_remaining_quota() {
+        let style = MeterStyle::default();
+        for s in SCHEMES.iter().filter(|s| !s.light.legacy_colors) {
+            let mut prefs = Prefs::default();
+            prefs.color_scheme = s.id;
+            for light in [false, true] {
+                let pal = s.palette(light);
+                let power = |base| gauge_accent(&style, base, "power:pc", None, &prefs, light);
+                assert_eq!(power(GOLD), pal.warning);
+                assert_eq!(power(CORAL), pal.danger);
+                assert_ne!(power(GOLD), s.strip_accent(GOLD, light));
+                assert_ne!(power(CORAL), s.strip_accent(CORAL, light));
+                for used in [false, true] {
+                    prefs.show_used_quota = used;
+                    for (left, color) in [(10.0, pal.danger), (20.0, pal.quota_low),
+                        (39.0, pal.warning), (40.0, s.strip_accent(BLUE, light)),
+                        (80.0, s.strip_accent(MINT, light))]
+                    {
+                        let percent = if used { 100.0 - left } else { left };
+                        assert_eq!(gauge_accent(&style, CORAL, "ai:test", Some(percent), &prefs, light), color);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_taskbar_meters_contrast_with_the_composited_track() {
+        if system_contrast_colors().is_some() {
+            return;
+        }
+        for s in SCHEMES.iter().filter(|s| !s.light.legacy_colors) {
+            for light in [true, false] {
+                for (hover, active) in [(false, false), (true, false), (true, true)] {
+                    let colors = strip_colors(s.id, light, hover, active);
+                    let bg = colors.highlight.map_or(colors.bg, |t| blend(colors.bg, t, t.a));
+                    assert!(contrast(colors.ink, bg) >= 4.5);
+                    assert!(contrast(colors.muted, bg) >= 4.5);
+                    for dark in [true, false] {
+                        for kind in [MeterKind::Ring, MeterKind::Pie, MeterKind::Column, MeterKind::Horizontal] {
+                            let light_fill = light && (kind == MeterKind::Ring || !dark);
+                            let pal = s.palette(light_fill);
+                            let accents = crate::theme::SERIES_KEYS.map(|key| s.strip_accent(key, light_fill));
+                            for color in accents.into_iter().chain([pal.danger, pal.warning, pal.quota_low]) {
+                                let (track, fill, _) = strip_meter_colors(kind, color, light, dark, colors);
+                                assert!(contrast(fill, blend(bg, track, track.a)) >= 3.0,
+                                    "{} {kind:?} {color} light={light} dark_track={dark} active={active}", s.name);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1610,7 +1713,7 @@ mod tests {
         ] {
             for dark in [false, true] {
                 for kind in [MeterKind::Column, MeterKind::Horizontal] {
-                    let (_, _, edge) = strip_meter_colors(kind, BLUE, light, dark);
+                    let (_, _, edge) = strip_meter_colors(kind, BLUE, light, dark, strip_colors(0, light, false, false));
                     assert!(contrast(edge, hex_color(bg)) >= 3.0);
                 }
             }
@@ -1618,15 +1721,21 @@ mod tests {
     }
 
     #[test]
-    fn classic_strip_preserves_saturation_and_translucent_tracks() {
+    fn explicit_strip_colors_keep_their_tints_when_classic_changes() {
         if system_contrast_colors().is_some() {
             return;
         }
         for light in [false, true] {
             for dark in [false, true] {
                 for kind in [MeterKind::Ring, MeterKind::Column, MeterKind::Pie] {
-                    for base in crate::config::PALETTE_COLORS.into_iter().flatten() {
-                        let (track, fill, _) = strip_meter_colors(kind, base, light, dark);
+                    let mut prefs = Prefs::default();
+                    prefs.color_scheme = 0;
+                    prefs.dark_gauge_track = dark;
+                    for (index, base) in PALETTE_COLORS.iter().enumerate().skip(1) {
+                        let base = base.unwrap();
+                        let style = MeterStyle { shape: kind as i32, palette: index as i32, ..Default::default() };
+                        let accent = gauge_accent(&style, BLUE, "system:CPU", None, &prefs, light);
+                        let (track, fill, _) = strip_meter_colors(kind, accent, light, dark, strip_colors(0, light, false, false));
                         if dark && kind == MeterKind::Column {
                             assert_eq!(track.a, 1.0);
                             assert!(contrast(track, hex_color("#FFFFFF")) >= 3.0);
@@ -1643,8 +1752,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(strip_accent(BLUE, 0), BLUE);
-        assert_eq!(strip_ink(BLUE, true), "#0070E0");
+        assert_ne!(scheme(0).strip_accent(BLUE, false), BLUE);
+        assert_eq!(
+            crate::theme::SERIES_KEYS.map(|key| strip_ink(key, true)),
+            ["#0070E0", "#D6336C", "#D97706", "#0D9668", "#7C3AED", "#E04F5F"]
+        );
         assert_eq!(strip_ink(WHITE, true), "#1E2430");
     }
 
@@ -1705,9 +1817,10 @@ mod tests {
             return;
         }
         for light in [false, true] {
-            let colors = strip_colors(light, false, false);
-            let bg = colors.bg;
-            for scheme in 0..=3 {
+            for choice in &SCHEMES {
+                let scheme = choice.id;
+                let colors = strip_colors(scheme, light, false, false);
+                let bg = colors.bg;
                 let mut prefs = Prefs::default();
                 prefs.color_scheme = scheme;
                 // Auto mode: Upload (PINK) and Download (BLUE) contrast against taskbar surface.
@@ -1762,7 +1875,8 @@ mod tests {
         prefs.network_arrow_weight = 2;
         prefs.network_arrow_color_mode = 0;
 
-        let render_arrow_xs = |up: &str, down: &str| -> ((i32, i32), (i32, i32)) {
+        let render_arrow_xs = |prefs: &Prefs, up: &str, down: &str| -> ((i32, i32), (i32, i32)) {
+            let selected = scheme(prefs.color_scheme);
             let item = StripItem {
                 key: "system:NET".into(),
                 title: "网络".into(),
@@ -1772,7 +1886,7 @@ mod tests {
                     down: down.into(),
                 },
             };
-            let cell_w = item.measured_cell_width(&gfx, &prefs, 40.0);
+            let cell_w = item.measured_cell_width(&gfx, prefs, 40.0);
             let w = cell_w.ceil() as i32 + 4;
             let h = 40;
             let dc = unsafe { CreateCompatibleDC(None) };
@@ -1794,23 +1908,23 @@ mod tests {
             let old = unsafe { SelectObject(dc, HGDIOBJ(bmp.0)) };
             gfx.paint_dc_buffered(dc, w, h, 96.0, |g, _, _| {
                 unsafe {
-                    g.dc_target.Clear(Some(&hex_color(LIGHT_PALETTE.preview_bg)));
+                    g.dc_target.Clear(Some(&hex_color(selected.light.preview_bg)));
                 }
-                draw_strip_item(g, &item, &prefs, 0.0, 0.0, cell_w, h as f32, true, false, false, 0.0);
+                draw_strip_item(g, &item, prefs, 0.0, 0.0, cell_w, h as f32, true, false, false, 0.0);
             })
             .unwrap();
-            // Up arrow is pink/reddish (R > B + 40), down arrow is blue (B > R + 40).
+            // Compare solid arrow pixels, ignoring antialiased edges and numeric text.
+            let up_ink = crate::color_ref(selected.strip_accent(PINK, true));
+            let down_ink = crate::color_ref(selected.strip_accent(BLUE, true));
             let mut up_bounds = (i32::MAX, i32::MIN);
             let mut down_bounds = (i32::MAX, i32::MIN);
             for py in 0..h {
                 for px in 0..w {
-                    let c = unsafe { GetPixel(dc, px, py).0 };
-                    let r = (c & 0xFF) as i32;
-                    let b = ((c >> 16) & 0xFF) as i32;
-                    if py < h / 2 && r > b + 40 {
+                    let c = unsafe { GetPixel(dc, px, py) };
+                    if py < h / 2 && c == up_ink {
                         up_bounds.0 = up_bounds.0.min(px);
                         up_bounds.1 = up_bounds.1.max(px);
-                    } else if py >= h / 2 && b > r + 40 {
+                    } else if py >= h / 2 && c == down_ink {
                         down_bounds.0 = down_bounds.0.min(px);
                         down_bounds.1 = down_bounds.1.max(px);
                     }
@@ -1824,13 +1938,16 @@ mod tests {
             (up_bounds, down_bounds)
         };
 
-        let (up1, down1) = render_arrow_xs("80B/s", "222B/s");
-        let (up2, down2) = render_arrow_xs("12.5MB/s", "1B/s");
-        assert!(up1.0 <= up1.1, "up arrow must render colored pixels");
-        assert!(down1.0 <= down1.1, "down arrow must render colored pixels");
-        assert_eq!(up1, down1, "up and down arrows must align vertically");
-        assert_eq!(up1, up2, "up arrow must not move when speed text changes");
-        assert_eq!(down1, down2, "down arrow must not move when speed text changes");
+        for choice in &SCHEMES {
+            prefs.color_scheme = choice.id;
+            let (up1, down1) = render_arrow_xs(&prefs, "80B/s", "222B/s");
+            let (up2, down2) = render_arrow_xs(&prefs, "12.5MB/s", "1B/s");
+            assert!(up1.0 <= up1.1, "{}: missing up arrow", choice.name);
+            assert!(down1.0 <= down1.1, "{}: missing down arrow", choice.name);
+            assert_eq!(up1, down1, "up and down arrows must align vertically");
+            assert_eq!(up1, up2, "up arrow must not move when speed text changes");
+            assert_eq!(down1, down2, "down arrow must not move when speed text changes");
+        }
     }
 
     #[test]

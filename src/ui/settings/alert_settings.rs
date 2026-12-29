@@ -199,8 +199,14 @@ impl SettingsWindow {
     }
 }
 
-pub(super) fn edit_feedback_height(width: f32) -> f32 {
-    if width < 400.0 { 44.0 } else { 30.0 }
+impl Draft {
+    fn message(&self) -> String {
+        self.error.clone().unwrap_or_else(|| self.field.hint(self.kind))
+    }
+
+    pub(super) fn extra_height(&self, g: &Graphics, family: Option<&str>, width: f32) -> f32 {
+        4.0 + wrapped_height(g, family, &self.message(), 11.5, width)
+    }
 }
 
 fn field_buttons(
@@ -215,7 +221,7 @@ fn field_buttons(
     // Pack from the end so duration and cooldown stay together when the threshold wraps.
     let mut cols = buttons.len();
     while cols > 1 {
-        let available = (width + 8.0) / cols as f32 - 8.0;
+        let available = (width + CONTROL_GAP) / cols as f32 - CONTROL_GAP;
         if buttons[buttons.len() - cols..].iter().all(|(_, label, _)| {
             text_width(g, family, label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 16.0 <= available
         }) {
@@ -224,12 +230,12 @@ fn field_buttons(
         cols -= 1;
     }
     for (i, group) in buttons.rchunks_mut(cols).rev().enumerate() {
-        let stride = (width + 8.0) / group.len() as f32;
+        let stride = (width + CONTROL_GAP) / group.len() as f32;
         for (j, (_, _, rect)) in group.iter_mut().enumerate() {
             rect.left += j as f32 * stride;
-            rect.right = rect.left + stride - 8.0;
-            rect.top += i as f32 * 40.0;
-            rect.bottom += i as f32 * 40.0;
+            rect.right = rect.left + stride - CONTROL_GAP;
+            rect.top += i as f32 * (row.bottom - row.top + CONTROL_GAP);
+            rect.bottom += i as f32 * (row.bottom - row.top + CONTROL_GAP);
         }
     }
     buttons
@@ -251,115 +257,48 @@ pub(super) fn draw(
     hits: &mut Vec<HitRegion>,
     desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
 ) -> f32 {
-    let nav = D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + 90.0,
-    };
-    draw_card(g, pal, nav);
-    let left = x + 14.0;
-    let right = nav.right - 14.0;
-    draw_choice_setting(
-        g,
-        family,
-        pal,
-        "提醒类别",
-        &["系统与设备", "AI"],
-        usize::from(ai),
-        left,
-        y + 8.0,
-        right - left,
-        hits,
-        |i| SettingsAction::SelectAlertGroup(i == 1),
+    let left = x;
+    let right = x + w;
+    y = draw_choice_setting(
+        g, family, pal, "提醒类别", &["系统与设备", "AI"], usize::from(ai),
+        left, y, w, hits, |i| SettingsAction::SelectAlertGroup(i == 1),
     );
     let description = if ai {
         "数据来自 Magpie。今日 Token 含全部输入输出，费用只算有定价的请求。点数值修改，按回车或保存生效。"
     } else {
         "达到条件时发送系统通知。点数值修改，按回车或保存生效。"
     };
-    draw_wrapped_text(
-        g,
-        family,
-        description,
-        11.5,
-        D2D_RECT_F {
-            left,
-            top: y + 48.0,
-            right,
-            bottom: nav.bottom - 4.0,
-        },
-        pal.muted,
-    );
-    y = nav.bottom + 14.0;
+    let height = wrapped_height(g, family, description, 11.5, w);
+    draw_wrapped_text(g, family, description, 11.5,
+        D2D_RECT_F { left, top: y, right, bottom: y + height }, pal.muted);
+    y += height + SECTION_GAP;
 
     if !ai {
         y = draw_low_battery_card(g, family, pal, prefs, x, w, y, hits);
         if let Some(message) = feedback {
-            draw_text_line(
-                g,
-                family,
-                message,
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                D2D_RECT_F {
-                    left: x + 2.0,
-                    top: y - 12.0,
-                    right,
-                    bottom: y + 10.0,
-                },
-                hex_color(feedback_color(pal, message)),
-            );
-            y += 18.0;
+            let top = y - SECTION_GAP;
+            let height = wrapped_height(g, family, message, 11.5, w);
+            draw_wrapped_text(g, family, message, 11.5,
+                D2D_RECT_F { left, top, right, bottom: top + height }, feedback_color(pal, message));
+            y += height;
         }
     }
 
-    y = section_label(
-        g,
-        family,
-        pal,
-        if ai {
-            "AI 提醒规则"
-        } else {
-            "系统提醒规则"
-        },
-        x,
-        y,
-    );
-    for kind in AlertKind::ALL
-        .into_iter()
-        .filter(|&kind| kind.is_ai() == ai)
-    {
+    let title = if ai { "AI 提醒规则" } else { "系统提醒规则" };
+    y = section_label(g, family, pal, title, x, y, w);
+    for (index, kind) in AlertKind::ALL.into_iter().filter(|kind| kind.is_ai() == ai).enumerate() {
+        if index != 0 {
+            draw_row_divider(g, pal, left, y, w);
+            y += CONTROL_GAP;
+        }
         let rule = prefs.alerts.rule(kind);
         let active = edit.filter(|draft| draft.kind == kind);
         let fields = field_buttons(g, family, kind, rule,
-            D2D_RECT_F { left, top: y + 55.0, right, bottom: y + 89.0 });
+            D2D_RECT_F { left, top: y + ROW_H, right, bottom: y + ROW_H + button::HEIGHT });
         let fields_bottom = fields.last().unwrap().2.bottom;
-        let bottom = fields_bottom + if active.is_some() { 35.0 + edit_feedback_height(w) } else { 11.0 };
-        draw_card(
-            g,
-            pal,
-            D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom,
-            },
-        );
-        draw_toggle_setting(
-            g,
-            family,
-            pal,
-            kind.label(),
-            rule.enabled,
-            left,
-            y + 6.0,
-            right - left,
-            hits,
-            SettingsAction::ToggleAlert(kind),
-        );
-        draw_row_divider(g, pal, left, y + 46.0, right - left);
+        let mut bottom = fields_bottom;
+        draw_toggle_setting(g, family, pal, kind.label(), rule.enabled, left, y, w, hits,
+            SettingsAction::ToggleAlert(kind));
 
         for (field, label, rect) in fields {
             let selected = active.is_some_and(|draft| draft.field == field);
@@ -370,22 +309,10 @@ pub(super) fn draw(
             });
         }
         if let Some(draft) = active {
-            let save = D2D_RECT_F {
-                left: right - 64.0,
-                top: fields_bottom + 5.0,
-                right,
-                bottom: fields_bottom + 35.0,
-            };
-            let cancel = D2D_RECT_F {
-                left: save.left - 72.0,
-                right: save.left - 8.0,
-                ..save
-            };
-            let input = D2D_RECT_F {
-                left,
-                right: cancel.left - 8.0,
-                ..save
-            };
+            let mid = fields_bottom + CONTROL_GAP + button::HEIGHT * 0.5;
+            let save = button_rect(right, mid, SHORT_ACTION_W);
+            let cancel = button_rect(save.left - CONTROL_GAP, mid, SHORT_ACTION_W);
+            let input = D2D_RECT_F { left, right: cancel.left - CONTROL_GAP, ..save };
             *desired_edit = Some((
                 EditPurpose::AlertValue(kind, draft.field),
                 input,
@@ -401,17 +328,14 @@ pub(super) fn draw(
                 rect: save,
                 action: SettingsAction::SaveAlert(kind, draft.field),
             });
-            let hint = draft.field.hint(kind);
-            draw_wrapped_text(
-                g,
-                family,
-                draft.error.as_deref().unwrap_or(&hint),
-                11.5,
-                D2D_RECT_F { left, top: save.bottom + 2.0, right, bottom: bottom - 3.0 },
-                if draft.error.is_some() { pal.danger } else { pal.muted },
-            );
+            let message = draft.message();
+            let top = save.bottom + 4.0;
+            bottom = top + wrapped_height(g, family, &message, 11.5, w);
+            draw_wrapped_text(g, family, &message, 11.5,
+                D2D_RECT_F { left, top, right, bottom },
+                if draft.error.is_some() { pal.danger } else { pal.muted });
         }
-        y = bottom + 10.0;
+        y = bottom + CONTROL_GAP;
     }
     y
 }
@@ -425,7 +349,7 @@ mod tests {
         let mut gfx = Graphics::new().unwrap();
         gfx.ui_font_scale = 14.0 / 12.0;
         let prefs = Prefs::default();
-        let row = D2D_RECT_F { left: 14.0, top: 55.0, right: 352.0, bottom: 89.0 };
+        let row = D2D_RECT_F { left: 14.0, top: 55.0, right: 352.0, bottom: 55.0 + button::HEIGHT };
         for kind in AlertKind::ALL {
             let fields = field_buttons(&gfx, None, kind, prefs.alerts.rule(kind), row);
             if kind == AlertKind::AiDailyTokens {
@@ -433,7 +357,9 @@ mod tests {
                 assert!(fields[1].2.top > row.bottom);
             }
             for pair in fields.windows(2) {
-                assert!(pair[0].2.right < pair[1].2.left || pair[0].2.bottom < pair[1].2.top);
+                let (a, b) = (pair[0].2, pair[1].2);
+                let gap = if a.top == b.top { b.left - a.right } else { b.top - a.bottom };
+                assert!((gap - CONTROL_GAP).abs() < 0.01);
             }
             for (_, label, rect) in fields {
                 let width = text_width(&gfx, None, &label, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);

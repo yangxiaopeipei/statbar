@@ -1360,8 +1360,8 @@ mod navigation_tests {
     #[test]
     fn chart_marks_and_control_foregrounds_contrast_in_all_palettes() {
         for mode in 0..=2 {
-            for scheme in 0..=3 {
-                let pal = palette_with_scheme(mode, scheme);
+            for scheme in &crate::theme::SCHEMES {
+                let pal = palette_with_scheme(mode, scheme.id);
                 for color in [pal.chart_blue, pal.chart_mint, pal.chart_pink, pal.chart_purple, pal.chart_amber, pal.chart_coral] {
                     assert!(rgb_contrast(hex_color(chart_mark(color, &pal)), hex_color(pal.card)) >= 3.0);
                 }
@@ -1442,8 +1442,8 @@ mod navigation_tests {
             // Only count the system color, including antialiased edges, not gridlines.
             for px in 25..335 {
                 assert!((20..94).any(|py| {
-                    let [r, g, _, _] = unsafe { GetPixel(dc, px, py).0 }.to_le_bytes();
-                    r.saturating_sub(g) > 40
+                    let [_, g, b, _] = unsafe { GetPixel(dc, px, py).0 }.to_le_bytes();
+                    b.saturating_sub(g) > 40
                 }), "missing system curve at x={px}");
             }
         }
@@ -4960,7 +4960,7 @@ fn draw_monitor_detail(
                     let left = x + CARD_PAD;
                     let r = D2D_RECT_F { left, top, right: left + adapters.len() as f32 * width,
                         bottom: top + tabs::HEIGHT };
-                    let mut group = button::Segments::new(gfx, family, pal, r);
+                    let mut group = button::Tabs::new(gfx, family, pal, r);
                     for (col, adapter) in adapters.iter().enumerate() {
                         let i = row * count + col;
                         let rect = group.item(left + (col + 1) as f32 * width,

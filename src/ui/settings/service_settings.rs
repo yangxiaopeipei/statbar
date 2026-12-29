@@ -16,7 +16,7 @@ impl Draft {
     }
 
     pub(super) fn extra_height(&self, g: &Graphics, family: Option<&str>, width: f32) -> f32 {
-        44.0 + wrapped_height(g, family, self.message(), 11.5, width)
+        button::HEIGHT + 4.0 + CONTROL_GAP + wrapped_height(g, family, self.message(), 11.5, width)
     }
 }
 
@@ -114,13 +114,12 @@ impl SettingsWindow {
     }
 }
 
-const EDIT_H: f32 = 32.0;
 pub(super) const FIELD_LABEL_H: f32 = 22.0;
 
 fn row_height(item: ServiceItem<'_>) -> f32 {
     match item {
         ServiceItem::Custom(s) if !s.name.is_empty() => 52.0,
-        _ => 36.0,
+        _ => LIST_ROW_H,
     }
 }
 
@@ -129,7 +128,7 @@ pub(super) fn fields(rect: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
     let width = rect.right - rect.left;
     let name_w = (width * 0.34).clamp(132.0, 210.0).min(width * 0.46);
     let name = D2D_RECT_F { left: rect.right - name_w, ..rect };
-    (D2D_RECT_F { right: name.left - 10.0, ..rect }, name)
+    (D2D_RECT_F { right: name.left - CONTROL_GAP, ..rect }, name)
 }
 
 impl SettingsWindow {
@@ -154,10 +153,13 @@ pub(super) fn draw(
     tooltips: &mut Vec<(D2D_RECT_F, String)>, desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
     rows: &mut Vec<reorder::Row>,
 ) -> f32 {
-    let top = section_label(g, family, pal, "服务状态", x, y);
-    let left = x + 14.0;
-    let right = x + w - 14.0;
-    let inner_w = right - left;
+    let left = x;
+    let right = x + w;
+    let header = D2D_RECT_F { left, top: y, right, bottom: y + button::HEIGHT };
+    let add_w = action_width(g, family, "添加服务");
+    let add = D2D_RECT_F { left: right - add_w, ..header };
+    section_heading(g, family, pal, "服务状态", header, left,
+        if draft.is_none() { add.left - CONTROL_GAP } else { right });
     let items = prefs.ordered_services();
     let hint = if !prefs.card_visible("system:NET", "quality") {
         "“网络诊断”已隐藏。请在下方“详情弹窗”中开启“网络诊断”，以检测所选服务。"
@@ -167,25 +169,17 @@ pub(super) fn draw(
         "打开网络详情时先测一次，点“刷新”可重测。关闭详情后停止自动测速。"
     };
     let editing = draft.and_then(|d| d.original.as_deref());
-    let editor_h = draft.map_or(0.0, |d| FIELD_LABEL_H + EDIT_H + d.extra_height(g, family, inner_w) + 8.0);
-    let rows_h: f32 = items.iter().copied().filter(|s| Some(s.key()) != editing).map(row_height).sum();
-    let stacked = inner_w < 350.0 * g.ui_font_scale;
-    let interval_y = top + 47.0;
-    let interval_h = if stacked { 60.0 } else { 36.0 };
-    let mut row = interval_y + interval_h + 10.0;
-    let hint_top = row + rows_h + editor_h + 6.0;
-    let hint_bottom = hint_top + wrapped_height(g, family, hint, 11.5, inner_w);
-    draw_card(g, pal, D2D_RECT_F { left: x, top, right: x + w, bottom: hint_bottom + 10.0 });
-
-    let add = D2D_RECT_F { left: right - 88.0, top: top + 11.0, right, bottom: top + 41.0 };
+    let editor_h = draft.map_or(0.0, |d| FIELD_LABEL_H + button::HEIGHT + d.extra_height(g, family, w) + CONTROL_GAP);
     let count = prefs.custom_services.len();
     let guide = if draft.is_some() {
         format!("自定义地址  {count}/{MAX_CUSTOM_SERVICES}")
     } else {
-        "拖动左侧手柄排序，或按 Ctrl + ↑ / ↓。".into()
+        "拖动手柄或按 Ctrl + ↑ / ↓ 排序".into()
     };
+    let guide_h = wrapped_height(g, family, &guide, 11.5, w);
+    let top = header.bottom + 4.0;
     draw_wrapped_text(g, family, &guide, 11.5,
-        D2D_RECT_F { left, top: top + 3.0, right: add.left - 8.0, bottom: top + 49.0 }, pal.muted);
+        D2D_RECT_F { left, top, right, bottom: top + guide_h }, pal.muted);
     if draft.is_none() && count < MAX_CUSTOM_SERVICES {
         button::text(g, family, pal, add, "添加服务", ButtonStyle::Normal);
         hits.push(HitRegion { rect: add, action: SettingsAction::EditService(None) });
@@ -195,26 +189,16 @@ pub(super) fn draw(
     }
     let selected = SERVICE_INTERVALS.iter().position(|&s| s == prefs.service_interval_secs).unwrap_or(0);
     let labels = ["关闭", "10 秒", "30 秒", "1 分钟", "5 分钟"];
-    if stacked {
-        draw_text_line(g, family, "自动测速间隔", 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-            D2D_RECT_F { left, right, top: interval_y, bottom: interval_y + 22.0 }, hex_color(pal.ink));
-        let step = inner_w / SERVICE_INTERVALS.len() as f32;
-        let labels = if step < 46.0 * g.ui_font_scale { ["关闭", "10秒", "30秒", "1分", "5分"] } else { labels };
-        let mut group = button::Segments::new(g, family, pal,
-            D2D_RECT_F { left, right, top: interval_y + 26.0, bottom: interval_y + 56.0 });
-        for (i, seconds) in SERVICE_INTERVALS.into_iter().enumerate() {
-            let rect = group.item(left + (i + 1) as f32 * step, labels[i], selected == i);
-            hits.push(HitRegion { rect, action: SettingsAction::SetServiceInterval(seconds) });
-        }
-    } else {
-        draw_choice_setting(g, family, pal, "自动测速间隔", &labels, selected, left, interval_y,
-            inner_w, hits, |i| SettingsAction::SetServiceInterval(SERVICE_INTERVALS[i]));
-    }
-    draw_row_divider(g, pal, left, row - 5.0, inner_w);
+    let mut row = draw_choice_setting(
+        g, family, pal, "自动测速间隔", &labels, selected, left, top + guide_h + 4.0, w,
+        hits, |i| SettingsAction::SetServiceInterval(SERVICE_INTERVALS[i]),
+    );
+    draw_row_divider(g, pal, left, row, w);
+    row += 4.0;
 
-    let compact = inner_w < 310.0 * g.ui_font_scale;
-    let icon_left = left + if compact { 18.0 } else { 23.0 };
-    let text_left = icon_left + if compact { 24.0 } else { 28.0 };
+    let compact = w < 310.0 * g.ui_font_scale;
+    let icon_left = left + if compact { 18.0 } else { 24.0 };
+    let text_left = icon_left + 18.0 + CONTROL_GAP;
     for item in items {
         let key = item.key();
         if let Some(d) = draft.filter(|_| editing == Some(key)) {
@@ -225,26 +209,22 @@ pub(super) fn draw(
         let height = row_height(item);
         let mid = row + height * 0.5;
         let bounds = D2D_RECT_F { left, top: row, right, bottom: row + height };
-        let toggle = D2D_RECT_F { left: right - 34.0, top: mid - 10.0, right, bottom: mid + 10.0 };
-        let edit = D2D_RECT_F {
-            left: toggle.left - if compact { 54.0 } else { 72.0 },
-            right: toggle.left - if compact { 10.0 } else { 16.0 },
-            top: mid - 15.0, bottom: mid + 15.0,
-        };
+        let toggle = toggle_rect(right, mid);
+        let edit = button_rect(toggle.left - CONTROL_GAP, mid, if compact { 48.0 } else { SHORT_ACTION_W });
         let editable = matches!(item, ServiceItem::Custom(_)) && draft.is_none();
         let end = if editable { edit.left } else { toggle.left };
         if draft.is_none() {
-            let grip = reorder::draw_grip(g, pal, bounds);
+            let grip = reorder::draw_grip(g, pal.muted, bounds);
             // The icon and label can start a drag, but the editor and switch cannot.
             rows.push(reorder::Row {
                 item: reorder::Item::Service(key.into()), rect: bounds,
-                grip: Some(D2D_RECT_F { right: end - 6.0, ..grip }),
+                grip: Some(D2D_RECT_F { right: end - CONTROL_GAP, ..grip }),
             });
         }
         draw_service_icon(g, pal, key, D2D_RECT_F {
             left: icon_left, right: icon_left + 18.0, top: mid - 9.0, bottom: mid + 9.0,
         });
-        let label = D2D_RECT_F { left: text_left, right: end - 6.0, ..edit };
+        let label = D2D_RECT_F { left: text_left, right: end - CONTROL_GAP, ..edit };
         let action = match item {
             ServiceItem::Preset(service) => {
                 draw_text_line(g, family, service.name, 13.0, DWRITE_FONT_WEIGHT_NORMAL,
@@ -266,10 +246,12 @@ pub(super) fn draw(
     }
     if let Some(d) = draft.filter(|d| d.original.is_none()) {
         draw_editor(g, family, pal, d, left, right, row, view, hits, desired_edit);
+        row += editor_h;
     }
-    draw_wrapped_text(g, family, hint, 11.5,
-        D2D_RECT_F { left, top: hint_top, right, bottom: hint_bottom }, pal.muted);
-    hint_bottom + 26.0
+    let top = row + 6.0;
+    let bottom = top + wrapped_height(g, family, hint, 11.5, w);
+    draw_wrapped_text(g, family, hint, 11.5, D2D_RECT_F { left, top, right, bottom }, pal.muted);
+    bottom + SECTION_GAP
 }
 
 fn draw_custom_label(g: &Graphics, family: Option<&str>, pal: &Palette, service: &CustomService,
@@ -308,7 +290,7 @@ fn draw_editor(
     g: &Graphics, family: Option<&str>, pal: &Palette, draft: &Draft, left: f32, right: f32, y: f32,
     view: D2D_RECT_F, hits: &mut Vec<HitRegion>, desired_edit: &mut Option<(EditPurpose, D2D_RECT_F, String)>,
 ) {
-    let input = D2D_RECT_F { left, top: y + FIELD_LABEL_H, right, bottom: y + FIELD_LABEL_H + EDIT_H };
+    let input = D2D_RECT_F { left, top: y + FIELD_LABEL_H, right, bottom: y + FIELD_LABEL_H + button::HEIGHT };
     let (address, name) = fields(input);
     for (rect, label) in [(address, "测速地址"), (name, "显示名称（可选）")] {
         draw_text_line(g, family, label, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -316,13 +298,14 @@ fn draw_editor(
     }
     *desired_edit = Some((EditPurpose::ServiceAddress, input, draft.text.clone()));
     let bottom = input.bottom + draft.extra_height(g, family, right - left);
-    let save = D2D_RECT_F { left: right - 64.0, top: bottom - button::HEIGHT, right, bottom };
-    let cancel = D2D_RECT_F { left: save.left - 72.0, right: save.left - 8.0, ..save };
+    let mid = bottom - button::HEIGHT * 0.5;
+    let save = button_rect(right, mid, SHORT_ACTION_W);
+    let cancel = button_rect(save.left - CONTROL_GAP, mid, SHORT_ACTION_W);
     draw_wrapped_text(g, family, draft.message(), 11.5,
-        D2D_RECT_F { left, top: input.bottom + 4.0, right, bottom: save.top - 6.0 },
+        D2D_RECT_F { left, top: input.bottom + 4.0, right, bottom: save.top - CONTROL_GAP },
         if draft.error.is_some() { pal.danger } else { pal.muted });
     if draft.original.is_some() {
-        let rect = D2D_RECT_F { left, right: left + 60.0, ..save };
+        let rect = D2D_RECT_F { left, right: left + SHORT_ACTION_W, ..save };
         button::text(g, family, pal, rect, "移除", ButtonStyle::Danger);
         hits.push(HitRegion { rect, action: SettingsAction::RemoveService });
     }

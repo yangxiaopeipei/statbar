@@ -14,6 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
+mod schemes;
+pub use schemes::{scheme, Scheme, DEFAULT_SCHEME, SCHEMES};
+
 // Existing metric/color-choice keys; resolved independently of the semantic roles below.
 pub const BLUE: &str = "#65C5FF";
 pub const PINK: &str = "#FF6B9D";
@@ -46,6 +49,10 @@ pub struct Palette {
     pub success: &'static str,
     pub warning: &'static str,
     pub danger: &'static str,
+    pub quota_low: &'static str,
+    pub warm: &'static str,
+    pub history_opacity: f32,
+    pub legacy_colors: bool,
     pub chart_blue: &'static str,
     pub chart_pink: &'static str,
     pub chart_amber: &'static str,
@@ -59,8 +66,7 @@ pub struct Palette {
 
 // Order matches the six named Palette fields.
 type Series = [&'static str; 6];
-#[cfg(test)]
-const SERIES_KEYS: Series = [BLUE, PINK, GOLD, MINT, PURPLE, CORAL];
+pub(crate) const SERIES_KEYS: Series = [BLUE, PINK, GOLD, MINT, PURPLE, CORAL];
 
 struct DataScheme {
     light: Series,
@@ -69,10 +75,10 @@ struct DataScheme {
 
 const CLASSIC: DataScheme = DataScheme {
     light: [
-        "#0050B0", "#A62451", "#7D3F00", "#006B6D", "#765AA4", "#AF4529",
+        "#046A50", "#464BC0", "#00658D", "#50630D", "#602DA2", "#3F4F69",
     ],
     dark: [
-        "#67D8F7", "#FF8FBD", "#FFC46B", "#5DEAB3", "#C0A3FF", "#FF9D85",
+        "#3BD6A1", "#8C9EFF", "#78DBF5", "#ABD976", "#C6ABFF", "#9AACBE",
     ],
 };
 const OCEAN: DataScheme = DataScheme {
@@ -101,6 +107,17 @@ const MONO: DataScheme = DataScheme {
 };
 
 impl Palette {
+    pub const fn series(&self) -> Series {
+        [
+            self.chart_blue,
+            self.chart_pink,
+            self.chart_amber,
+            self.chart_mint,
+            self.chart_purple,
+            self.chart_coral,
+        ]
+    }
+
     const fn with_data(mut self, colors: Series) -> Self {
         self.chart_blue = colors[0];
         self.chart_pink = colors[1];
@@ -108,7 +125,41 @@ impl Palette {
         self.chart_mint = colors[3];
         self.chart_purple = colors[4];
         self.chart_coral = colors[5];
+        if self.legacy_colors {
+            self.quota_low = self.chart_coral;
+            self.warm = self.chart_amber;
+        }
         self
+    }
+
+    pub fn secondary_marker(&self, legacy: &'static str) -> &'static str {
+        if self.legacy_colors {
+            legacy
+        } else {
+            self.muted
+        }
+    }
+
+    pub fn efficiency_core(&self) -> &'static str {
+        if self.legacy_colors {
+            self.chart_mint
+        } else {
+            self.chart_coral
+        }
+    }
+
+    pub fn quota_color(&self, remaining: f64) -> &'static str {
+        if remaining <= 10.0 {
+            self.danger
+        } else if remaining <= 20.0 {
+            self.quota_low
+        } else if remaining < 40.0 {
+            self.warning
+        } else if remaining < 80.0 {
+            self.chart_blue
+        } else {
+            self.chart_mint
+        }
     }
 }
 
@@ -133,6 +184,10 @@ pub const DARK_PALETTE: Palette = Palette {
     success: "#5DE0B1",
     warning: "#FFC46B",
     danger: "#FFA59A",
+    quota_low: CLASSIC.dark[5],
+    warm: CLASSIC.dark[2],
+    history_opacity: 1.0,
+    legacy_colors: true,
     chart_blue: CLASSIC.dark[0],
     chart_pink: CLASSIC.dark[1],
     chart_amber: CLASSIC.dark[2],
@@ -165,6 +220,10 @@ pub const LIGHT_PALETTE: Palette = Palette {
     success: "#086447",
     warning: "#854B00",
     danger: "#A3293A",
+    quota_low: CLASSIC.light[5],
+    warm: CLASSIC.light[2],
+    history_opacity: 1.0,
+    legacy_colors: true,
     chart_blue: CLASSIC.light[0],
     chart_pink: CLASSIC.light[1],
     chart_amber: CLASSIC.light[2],
@@ -302,6 +361,10 @@ fn contrast_palette(colors: SystemContrastColors, focus: &'static str) -> Palett
         success: ink,
         warning: ink,
         danger: ink,
+        quota_low: ink,
+        warm: ink,
+        history_opacity: 1.0,
+        legacy_colors: false,
         chart_blue: ink,
         chart_pink: ink,
         chart_amber: ink,
@@ -361,122 +424,33 @@ pub fn is_light(theme_mode: i32) -> bool {
     }
 }
 
-fn resolve_palette(light: bool, scheme: i32) -> Palette {
-    let p = if light { LIGHT_PALETTE } else { DARK_PALETTE };
-    p.with_data(series_for(scheme, light))
-}
-
 pub fn palette(theme_mode: i32) -> Palette {
-    palette_with_scheme(theme_mode, 0)
+    palette_with_scheme(theme_mode, DEFAULT_SCHEME)
 }
 
-pub fn palette_with_scheme(theme_mode: i32, scheme: i32) -> Palette {
+pub fn palette_with_scheme(theme_mode: i32, id: i32) -> Palette {
     if let Some(palette) = SYSTEM_CONTRAST.with(|cache| cache.get().map(|state| state.palette)) {
         return palette;
     }
-    resolve_palette(is_light(theme_mode), scheme)
+    *scheme(id).palette(is_light(theme_mode))
 }
 
-fn series_for(scheme: i32, light: bool) -> Series {
-    let colors = match scheme {
-        1 => OCEAN,
-        2 => MORANDI,
-        3 => MONO,
-        _ => CLASSIC,
-    };
-    if light {
-        colors.light
-    } else {
-        colors.dark
-    }
-}
-
-#[cfg(test)]
-fn series_index(base: &str) -> Option<usize> {
-    SERIES_KEYS
-        .iter()
-        .position(|key| base.eq_ignore_ascii_case(key))
-}
-
-/// Keep the transparent taskbar independent from the opaque chart palettes.
-pub fn strip_accent(base_accent: &'static str, scheme: i32) -> &'static str {
-    match scheme {
-        1 => match base_accent {
-            BLUE => "#38BDF8",
-            PINK | PURPLE => "#818CF8",
-            GOLD => "#22D3EE",
-            CORAL => "#60A5FA",
-            MINT => "#2DD4BF",
-            _ => base_accent,
-        },
-        2 => match base_accent {
-            BLUE => "#6C95BF",
-            PURPLE => "#9A89B8",
-            GOLD => "#C8A064",
-            PINK | CORAL => "#C97B84",
-            MINT => "#68A48F",
-            _ => base_accent,
-        },
-        3 => "#CBD5E1",
-        _ => base_accent,
-    }
-}
-
-fn strip_dark_ink(color: &str) -> &str {
-    match color {
-        GOLD => "#D97706",
-        CORAL => "#E04F5F",
-        PINK => "#D6336C",
-        BLUE | "#38BDF8" => "#0070E0",
-        PURPLE | "#818CF8" => "#7C3AED",
-        MINT | "#2DD4BF" => "#0D9668",
-        "#22D3EE" => "#0891B2",
-        "#60A5FA" => "#2563EB",
-        "#CBD5E1" => "#334155",
-        "#6C95BF" => "#4E79A7",
-        "#9A89B8" => "#7A689C",
-        "#C8A064" => "#A97D38",
-        "#C97B84" => "#B05B66",
-        "#68A48F" => "#478570",
-        WHITE => "#1E2430",
-        MUTED => "#5E6778",
-        "#D8E6FA" => "#556A84",
-        "#D5D9FF" => "#555FA0",
-        _ => color,
-    }
-}
-
-pub fn strip_ink(color: &str, light: bool) -> &str {
+/// Explicit color choices retain their original taskbar tints regardless of the active scheme.
+pub fn strip_ink(color: &'static str, light: bool) -> &'static str {
     if let Some(system) = system_contrast_colors() {
         system.ink
     } else if light {
-        strip_dark_ink(color)
-    } else {
-        color
-    }
-}
-
-/// Adapt built-in ink on a light Windows taskbar; preserve unknown custom colors.
-#[cfg(test)]
-fn dark_ink(color: &str) -> &str {
-    if let Some(i) = series_index(color) {
-        return CLASSIC.light[i];
-    }
-    match color {
-        WHITE => LIGHT_PALETTE.ink,
-        MUTED => LIGHT_PALETTE.muted,
-        "#D8E6FA" => "#556A84",
-        "#D5D9FF" => "#555FA0",
-        _ => color,
-    }
-}
-
-#[cfg(test)]
-pub fn taskbar_ink(color: &str, light_taskbar: bool) -> &str {
-    if let Some(colors) = system_contrast_colors() {
-        colors.ink
-    } else if light_taskbar {
-        dark_ink(color)
+        match color {
+            BLUE => "#0070E0",
+            PINK => "#D6336C",
+            GOLD => "#D97706",
+            MINT => "#0D9668",
+            PURPLE => "#7C3AED",
+            CORAL => "#E04F5F",
+            WHITE => "#1E2430",
+            MUTED => "#5E6778",
+            _ => color,
+        }
     } else {
         color
     }
@@ -553,17 +527,6 @@ mod tests {
         ]
     }
 
-    fn chart_inks(p: Palette) -> Series {
-        [
-            p.chart_blue,
-            p.chart_pink,
-            p.chart_amber,
-            p.chart_mint,
-            p.chart_purple,
-            p.chart_coral,
-        ]
-    }
-
     #[test]
     fn hex_parsing_handles_rgb_and_argb() {
         let c = hex_color("#65C5FF");
@@ -574,15 +537,24 @@ mod tests {
     }
 
     #[test]
-    fn dark_ink_maps_taskbar_colors() {
-        assert_eq!(dark_ink(WHITE), LIGHT_PALETTE.ink);
-        assert_eq!(dark_ink(BLUE), CLASSIC.light[0]);
-        assert_eq!(dark_ink("#123456"), "#123456");
+    fn scheme_ids_are_unique_and_have_a_stable_default() {
+        assert_eq!(SCHEMES[0].id, DEFAULT_SCHEME);
+        assert_eq!(scheme(DEFAULT_SCHEME).name, "海岛蓝");
+        assert_eq!(scheme(-1).id, DEFAULT_SCHEME);
+        assert_eq!(scheme(i32::MAX).id, DEFAULT_SCHEME);
+        assert_eq!(scheme(0).strip_accent("#123456", true), "#123456");
+        for (i, entry) in SCHEMES.iter().enumerate() {
+            assert!(SCHEMES[..i]
+                .iter()
+                .all(|s| s.id != entry.id && s.name != entry.name));
+            assert_eq!(scheme(entry.id).name, entry.name);
+            assert_ne!(entry.light.series(), entry.dark.series());
+        }
     }
 
     #[test]
     fn semantic_text_and_required_boundaries_have_contrast() {
-        for p in [LIGHT_PALETTE, DARK_PALETTE] {
+        for p in SCHEMES.iter().flat_map(|s| [s.light, s.dark]) {
             for bg in [p.canvas, p.rail, p.card, p.tile, p.input, p.selected] {
                 for ink in semantic_inks(p) {
                     assert!(contrast(ink, bg) >= 4.5, "{ink} on {bg}");
@@ -595,15 +567,36 @@ mod tests {
     }
 
     #[test]
-    fn schemes_change_only_data_colors() {
+    fn classic_keeps_its_id_and_separates_capacity_from_alerts() {
+        let classic = scheme(0);
+        assert_eq!(classic.name, "经典");
+        for (pal, series) in [(classic.light, CLASSIC.light), (classic.dark, CLASSIC.dark)] {
+            assert_eq!(pal.series(), series);
+            assert_ne!(pal.chart_coral, pal.quota_color(15.0));
+            assert_ne!(pal.chart_amber, pal.warm);
+            assert_eq!(pal.secondary_marker(pal.chart_amber), pal.muted);
+        }
+    }
+
+    #[test]
+    fn legacy_schemes_keep_their_original_surfaces_and_data_colors() {
+        for (id, old) in [(1, OCEAN), (2, MORANDI), (3, MONO)] {
+            let s = scheme(id);
+            assert_eq!(semantic_inks(s.light), semantic_inks(LIGHT_PALETTE));
+            assert_eq!(semantic_inks(s.dark), semantic_inks(DARK_PALETTE));
+            assert_eq!(s.light.series(), old.light);
+            assert_eq!(s.dark.series(), old.dark);
+        }
+    }
+
+    #[test]
+    fn chart_labels_have_contrast_in_both_modes() {
         for light in [true, false] {
-            let classic = resolve_palette(light, 0);
-            for scheme in 0..=3 {
-                let p = resolve_palette(light, scheme);
-                assert_eq!(semantic_inks(p), semantic_inks(classic));
-                assert_eq!(chart_inks(p), series_for(scheme, light));
+            for entry in &SCHEMES {
+                let scheme = entry.id;
+                let p = entry.palette(light);
                 for bg in [p.card, p.tile, p.selected] {
-                    for color in chart_inks(p) {
+                    for color in p.series() {
                         assert!(
                             contrast(color, bg) >= 4.5,
                             "light={light} scheme={scheme}: {color} on {bg}"
@@ -612,7 +605,6 @@ mod tests {
                 }
             }
         }
-        assert_ne!(series_for(0, true), series_for(0, false));
     }
 
     // Machado et al. (2009), full-severity protanopia/deuteranopia on linear sRGB.
@@ -656,11 +648,12 @@ mod tests {
     #[test]
     fn data_marks_contrast_and_categories_survive_color_vision_simulation() {
         for light in [true, false] {
-            let taskbar = if light { LIGHT_PALETTE } else { DARK_PALETTE };
-            let surfaces = [taskbar.preview_bg, taskbar.card, taskbar.track, taskbar.quota_track];
-            for scheme in 0..=3 {
-                let colors = series_for(scheme, light);
-                for a in colors {
+            for entry in &SCHEMES {
+                let scheme = entry.id;
+                let p = entry.palette(light);
+                let surfaces = [p.preview_bg, p.card, p.track, p.quota_track];
+                let colors = p.series();
+                for a in colors.into_iter().chain([p.quota_low, p.warm]) {
                     for &bg in &surfaces {
                         assert!(
                             contrast(a, bg) >= 3.0,
@@ -674,13 +667,15 @@ mod tests {
                             let [l1, a1, b1] = simulated_lab(a, matrix);
                             let [l2, a2, b2] = simulated_lab(b, matrix);
                             let distance =
-                                ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2))
-                                    .sqrt();
+                                ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt();
                             // Project guardrails, not WCAG thresholds. Compare all pairs because
                             // chart order varies. Mono packs six levels into the usable text
                             // contrast range and needs labels/separators in addition to lightness.
                             let minimum = if scheme == 3 { 0.04 } else { 0.05 };
-                            assert!(distance >= minimum, "scheme={scheme} light={light}: {a} vs {b}: {distance:.3}");
+                            assert!(
+                                distance >= minimum,
+                                "scheme={scheme} light={light}: {a} vs {b}: {distance:.3}"
+                            );
                         }
                     }
                 }
@@ -703,7 +698,7 @@ mod tests {
             assert_eq!(p.preview_bg, canvas);
             assert_eq!(p.input_border, ink);
             assert!(contrast(colors.selected_ink, colors.selected) >= 4.5);
-            assert_eq!(chart_inks(p), [ink; 6]);
+            assert_eq!(p.series(), [ink; 6]);
             assert!(contrast(p.accent, p.selected) >= 4.5);
 
             let light = luminance(canvas) > luminance(ink);
@@ -718,7 +713,7 @@ mod tests {
                     is_light(mode),
                     palette_with_scheme(mode, 2).canvas,
                     strip_ink(BLUE, !light),
-                    taskbar_ink(WHITE, !light),
+                    palette_with_scheme(mode, DEFAULT_SCHEME).quota_color(12.0),
                 );
                 cache.set(old);
                 assert_eq!(actual, (light, canvas, ink, ink));

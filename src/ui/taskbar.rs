@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::Prefs;
 use crate::theme::{
-    hex_color, hex_with_alpha, palette, system_contrast_colors, system_high_contrast,
+    hex_color, hex_with_alpha, palette_with_scheme, system_contrast_colors, system_high_contrast,
     system_taskbar_light,
 };
 use crate::ui::meter::{
@@ -409,7 +409,7 @@ impl TaskbarBand {
 
                 if self.show_more {
                     let hovered = self.hovered == HitTarget::MoreButton;
-                    let colors = strip_colors(light, hovered, false);
+                    let colors = strip_colors(prefs.color_scheme, light, hovered, false);
                     if let Some(rect) = cell_rect(self.more_x, 1.0, self.more_w, dip_h - 2.0) {
                         paint_strip_cell(g, &rect, colors);
                         if let Ok(fmt) = Self::page_format(g, prefs) {
@@ -432,7 +432,7 @@ impl TaskbarBand {
                         let ink = if let Some(sys) = system {
                             hex_color(sys.ink)
                         } else {
-                            strip_colors(light, false, false).ink
+                            strip_colors(prefs.color_scheme, light, false, false).ink
                         };
                         fill_shape(g, &rect, 1.0, ink);
                     }
@@ -747,7 +747,7 @@ impl BandTooltip {
         let dpi = if dx >= 96 { dx as f32 } else { 96.0 };
         let scale = dpi / 96.0;
 
-        let pal = palette(prefs.theme_mode);
+        let pal = palette_with_scheme(prefs.theme_mode, prefs.color_scheme);
         let family = prefs.typeface.as_deref();
         let title_sz = 12.0 * gfx.ui_font_scale;
         let hint_sz = 11.0 * gfx.ui_font_scale;

@@ -388,7 +388,7 @@ pub fn show_tray_menu(owner: HWND, paged: bool, update_label: Option<&str>) -> u
         let items = [
             (CMD_OPEN_SETTINGS, "通用设置"),
             (CMD_OPEN_AI, "AI 用量"),
-            (CMD_OPEN_DEVICES, "设备电量"),
+            (CMD_OPEN_DEVICES, "电池与外设"),
             (CMD_REFRESH_ALL, "刷新全部数据"),
             (CMD_CHECK_UPDATE, update_text),
             (CMD_OPEN_CONFIG, "打开配置目录"),

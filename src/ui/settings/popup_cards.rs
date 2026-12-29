@@ -3,7 +3,6 @@ use super::*;
 use crate::config::popup_cards;
 
 pub(super) const PROCESS_COUNTS: [usize; 5] = [3, 5, 6, 8, 10];
-const ROW_HEIGHT: f32 = 40.0;
 
 pub(super) fn configurable(key: &str) -> bool {
     let cards = popup_cards(key);
@@ -78,7 +77,7 @@ impl SettingsWindow {
         if let Some(row) = self.sort_rows.iter().find(|r| {
             matches!(&r.item, Item::Card(page, card) if page == key && *card == id)
         }) {
-            let dy = if down { ROW_HEIGHT } else { -ROW_HEIGHT };
+            let dy = if down { LIST_ROW_H } else { -LIST_ROW_H };
             self.reveal_body_rect(D2D_RECT_F {
                 top: row.rect.top + dy,
                 bottom: row.rect.bottom + dy,
@@ -108,71 +107,50 @@ pub(super) fn draw(
     let cards = popup_cards(key);
     let has_processes = cards.iter().any(|&(id, _)| id == "processes");
     let order = prefs.card_order(key);
-    y = section_label(g, family, pal, "详情弹窗", x, y);
-    let left = x + 14.0;
-    let right = x + w - 14.0;
-    let height = 62.0 + ROW_HEIGHT * order.len() as f32 + if has_processes { 48.0 } else { 0.0 };
-    draw_card(
-        g,
-        pal,
-        D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + height,
-        },
-    );
-    let reset = D2D_RECT_F {
-        left: right - 96.0,
-        top: y + 16.0,
-        right,
-        bottom: y + 46.0,
-    };
+    let left = x;
+    let right = x + w;
+    let header = D2D_RECT_F { left, top: y, right, bottom: y + button::HEIGHT };
+    let reset_w = action_width(g, family, "恢复默认");
+    let reset = D2D_RECT_F { left: right - reset_w, ..header };
+    section_heading(g, family, pal, "详情弹窗", header, left, reset.left - CONTROL_GAP);
     if can_reset(prefs, key, &order) {
         button::text(g, family, pal, reset, "恢复默认", ButtonStyle::Normal);
         hits.push(HitRegion { rect: reset, action: SettingsAction::ResetPopupCards(key.into()) });
     } else {
         button::text(g, family, pal, reset, "恢复默认", ButtonStyle::Disabled);
     }
-    let hint = if order.len() > 2 {
-        "拖动左侧手柄、点击上下箭头或按 Ctrl + ↑ / ↓ 排序。"
-    } else {
-        "第一张卡片固定显示，调整后可点右上角预览。"
-    };
-    draw_wrapped_text(
-        g,
-        family,
-        hint,
-        11.5,
-        D2D_RECT_F {
-            left,
-            top: y + 6.0,
-            right: reset.left - 8.0,
-            bottom: y + 56.0,
-        },
-        pal.muted,
-    );
+    y = header.bottom + 4.0;
+    if order.len() > 2 {
+        let hint = "拖动手柄、点击箭头或按 Ctrl + ↑ / ↓ 排序";
+        let height = wrapped_height(g, family, hint, 11.5, w);
+        draw_wrapped_text(g, family, hint, 11.5,
+            D2D_RECT_F { left, top: y, right, bottom: y + height }, pal.muted);
+        y += height + 4.0;
+    }
     for (idx, &id) in order.iter().enumerate() {
         let Some(&(_, title)) = cards.iter().find(|&&(card, _)| card == id) else {
             continue;
         };
-        let ry = y + 52.0 + idx as f32 * ROW_HEIGHT;
-        draw_row_divider(g, pal, left, ry, right - left);
+        let ry = y + idx as f32 * LIST_ROW_H;
         let rect = D2D_RECT_F {
             left,
             top: ry,
             right,
-            bottom: ry + ROW_HEIGHT,
+            bottom: ry + LIST_ROW_H,
         };
         let fixed = idx == 0;
         let visible = fixed || prefs.card_visible(key, id);
-        let grip = (!fixed && order.len() > 2).then(|| reorder::draw_grip(g, pal, rect));
+        let grip = (!fixed && order.len() > 2).then(|| reorder::draw_grip(g, pal.muted, rect));
         if let Some(grip) = grip {
             tooltips.push((grip, "拖动排序".into()));
         }
+        let mid = (rect.top + rect.bottom) * 0.5;
+        let toggle = toggle_rect(right, mid);
+        let down_btn = button_rect(toggle.left - CONTROL_GAP, mid, TRAILING_CONTROL_W);
+        let up_btn = button_rect(down_btn.left - CONTROL_GAP, mid, TRAILING_CONTROL_W);
         let title_rect = D2D_RECT_F {
-            left: left + 24.0,
-            right: right - 115.0,
+            left: if order.len() > 2 { left + 24.0 } else { left },
+            right: up_btn.left - CONTROL_GAP,
             ..rect
         };
         draw_text_line(
@@ -194,18 +172,12 @@ pub(super) fn draw(
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 D2D_RECT_F {
-                    left: right - 112.0,
+                    left: up_btn.left,
                     ..rect
                 },
                 hex_color(pal.muted),
             );
         } else {
-            let toggle = D2D_RECT_F {
-                left: right - 34.0,
-                top: ry + 10.0,
-                right,
-                bottom: ry + 30.0,
-            };
             draw_toggle(g, pal, toggle, visible);
             hits.push(HitRegion {
                 rect: expand_y(toggle, 5.0),
@@ -214,22 +186,16 @@ pub(super) fn draw(
             tooltips.push((
                 toggle,
                 if visible {
-                    "隐藏卡片"
+                    "隐藏此分区"
                 } else {
-                    "显示卡片"
+                    "显示此分区"
                 }
                 .into(),
             ));
-            for (down, icon, tip, left) in [
-                (false, Icon::ChevronUp, "上移", right - 105.0),
-                (true, Icon::ChevronDown, "下移", right - 71.0),
+            for (down, icon, tip, button) in [
+                (false, Icon::ChevronUp, "上移", up_btn),
+                (true, Icon::ChevronDown, "下移", down_btn),
             ] {
-                let button = D2D_RECT_F {
-                    left,
-                    top: ry + 6.0,
-                    right: left + 28.0,
-                    bottom: ry + 34.0,
-                };
                 if move_neighbor(&order, id, down).is_some() {
                     button::icon(g, pal, button, icon, ButtonStyle::Normal);
                     hits.push(HitRegion {
@@ -248,14 +214,14 @@ pub(super) fn draw(
             grip,
         });
     }
+    y += LIST_ROW_H * order.len() as f32;
     if has_processes {
-        let py = y + 52.0 + ROW_HEIGHT * order.len() as f32;
-        draw_row_divider(g, pal, left, py, right - left);
+        draw_row_divider(g, pal, left, y, w);
         let selected = PROCESS_COUNTS
             .iter()
             .position(|&n| n == prefs.process_count(key))
             .unwrap_or(2);
-        draw_choice_setting(
+        y = draw_choice_setting(
             g,
             family,
             pal,
@@ -263,13 +229,13 @@ pub(super) fn draw(
             &["3", "5", "6", "8", "10"],
             selected,
             left,
-            py + 6.0,
+            y + 4.0,
             right - left,
             hits,
             |i| SettingsAction::SetProcessCount(key.into(), PROCESS_COUNTS[i]),
         );
     }
-    y + height + 16.0
+    y + SECTION_GAP
 }
 
 #[cfg(test)]

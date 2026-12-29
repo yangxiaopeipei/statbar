@@ -3,6 +3,7 @@ pub mod fonts;
 pub mod icons;
 pub mod meter;
 pub mod popup;
+mod section;
 pub mod settings;
 pub mod taskbar;
 pub mod tray;
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
@@ -364,6 +365,41 @@ impl Graphics {
         }
     }
 
+    fn tabular_layout(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+    ) -> Result<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe { self.dwrite.CreateTextLayout(&wide, fmt, width, height) }?;
+        if let Ok(typo) = unsafe { self.dwrite.CreateTypography() } {
+            let feat = DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            };
+            unsafe {
+                let _ = typo.AddFontFeature(feat);
+                let _ = layout.SetTypography(
+                    &typo,
+                    DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 },
+                );
+            }
+        }
+        Ok(layout)
+    }
+
+    pub fn measure_tabular_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if let Ok(layout) = self.tabular_layout(text, fmt, 2000.0, 100.0) {
+            if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                return metrics.widthIncludingTrailingWhitespace.ceil();
+            }
+        }
+        self.measure_text_width(text, fmt)
+    }
+
     /// Draws text with OpenType Tabular Figures (`tnum`) enabled so changing numeric metrics
     /// never jitter horizontally. Returns the width including tabular digit spacing.
     pub fn draw_text_tabular(
@@ -379,26 +415,9 @@ impl Graphics {
         let Ok(brush) = self.brush(color) else {
             return 0.0;
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
         let w = (rect.right - rect.left).max(1.0);
         let h = (rect.bottom - rect.top).max(1.0);
-        if let Ok(layout) = unsafe { self.dwrite.CreateTextLayout(&wide, fmt, w, h) } {
-            if let Ok(typo) = unsafe { self.dwrite.CreateTypography() } {
-                let feat = DWRITE_FONT_FEATURE {
-                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                    parameter: 1,
-                };
-                unsafe {
-                    let _ = typo.AddFontFeature(feat);
-                    let _ = layout.SetTypography(
-                        &typo,
-                        DWRITE_TEXT_RANGE {
-                            startPosition: 0,
-                            length: wide.len() as u32,
-                        },
-                    );
-                }
-            }
+        if let Ok(layout) = self.tabular_layout(text, fmt, w, h) {
             unsafe {
                 self.dc_target.DrawTextLayout(
                     D2D_POINT_2F {
