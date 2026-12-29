@@ -13,13 +13,25 @@ use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
 use windows::Devices::Power::Battery;
 use windows::Foundation::Collections::{IIterable, IIterable_Impl, IIterator, IIterator_Impl};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-    SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW,
+    DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Properties::{DEVPROPTYPE, DEVPROPKEY};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Power::{
+    BatteryInformation, BatteryTemperature, CallNtPowerInformation, GetSystemPowerStatus,
+    SystemBatteryState, BATTERY_CAPACITY_RELATIVE, BATTERY_INFORMATION, BATTERY_IS_SHORT_TERM,
+    BATTERY_QUERY_INFORMATION, BATTERY_STATUS, BATTERY_SYSTEM_BATTERY, BATTERY_UNKNOWN_CAPACITY, BATTERY_UNKNOWN_RATE,
+    BATTERY_UNKNOWN_VOLTAGE, BATTERY_WAIT_STATUS, IOCTL_BATTERY_QUERY_INFORMATION,
+    IOCTL_BATTERY_QUERY_STATUS, IOCTL_BATTERY_QUERY_TAG, SYSTEM_BATTERY_STATE, SYSTEM_POWER_STATUS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::config::Prefs;
@@ -91,12 +103,36 @@ impl Peripheral {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BatteryState {
+    #[default]
+    Unknown,
+    Absent,
+    Charging,
+    Discharging,
+    Idle,
+    Full,
+}
+
+impl BatteryState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "未知",
+            Self::Absent => "无电池",
+            Self::Charging => "充电中",
+            Self::Discharging => "放电中",
+            Self::Idle => "电量保持中",
+            Self::Full => "已充满",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PowerInfo {
     pub valid: bool,
     pub scan_failed: bool,
     pub ac_line: u8,
-    pub battery_flag: u8,
+    pub reported_state: BatteryState,
     pub battery_percent: u8,
     pub saver: u8,
     pub remaining_seconds: u32,
@@ -104,6 +140,10 @@ pub struct PowerInfo {
     pub full_mwh: Option<i32>,
     pub remaining_mwh: Option<i32>,
     pub rate_mw: Option<i32>,
+    pub(crate) rate_from_scan: bool,
+    pub cycle_count: Option<u32>,
+    pub voltage_mv: Option<u32>,
+    pub temperature_c: Option<f32>,
     pub devices: Vec<Peripheral>,
 }
 
@@ -132,8 +172,93 @@ impl PowerInfo {
         devices
     }
 
+    fn refresh_status(&mut self) -> bool {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+            self.valid = false;
+            self.ac_line = 255;
+            self.rate_mw = None;
+            return false;
+        }
+        let mut battery = SYSTEM_BATTERY_STATE::default();
+        let present = status.BatteryFlag == 255 || status.BatteryFlag & 128 == 0;
+        let available = present
+            && unsafe {
+                CallNtPowerInformation(
+                    SystemBatteryState,
+                    None,
+                    0,
+                    Some(std::ptr::addr_of_mut!(battery).cast()),
+                    std::mem::size_of_val(&battery) as u32,
+                )
+            }
+            .is_ok();
+        self.apply_status(status, available.then_some(battery))
+    }
+
+    fn apply_status(
+        &mut self,
+        status: SYSTEM_POWER_STATUS,
+        battery: Option<SYSTEM_BATTERY_STATE>,
+    ) -> bool {
+        use BatteryState::*;
+        let flags = status.BatteryFlag;
+        // The two calls can straddle a plug/unplug event. Never mix opposite power sources.
+        let received_report = battery.is_some();
+        let battery = battery.filter(|b| {
+            b.BatteryPresent.as_bool()
+                && (status.ACLineStatus == 255 || b.AcOnLine.as_bool() == (status.ACLineStatus == 1))
+        });
+        let ac = battery.map_or(status.ACLineStatus, |b| u8::from(b.AcOnLine.as_bool()));
+        let reported = if flags != 255 && flags & 128 != 0 {
+            Absent
+        } else if ac == 0 || battery.is_some_and(|b| b.Discharging.as_bool()) {
+            Discharging
+        } else if (flags != 255 && flags & 8 != 0) || battery.is_some_and(|b| b.Charging.as_bool()) {
+            Charging
+        } else if ac == 1 && (flags != 255 || battery.is_some()) {
+            Idle
+        } else {
+            Unknown
+        };
+        let changed = !self.valid || self.ac_line != ac || self.reported_state != reported;
+        // The DWORD holds a signed LONG. Only a slower WinRT/driver fallback can span ticks.
+        let rate = battery.map(|b| b.Rate as i32).filter(|&mw| valid_rate(ac, mw));
+        if changed || rate.is_some() || !self.rate_from_scan || (received_report && battery.is_none()) {
+            self.rate_mw = rate;
+            self.rate_from_scan = false;
+        }
+        self.valid = true;
+        self.ac_line = ac;
+        self.reported_state = reported;
+        self.battery_percent = status.BatteryLifePercent;
+        self.saver = status.SystemStatusFlag;
+        self.remaining_seconds = status.BatteryLifeTime;
+        changed
+    }
+
+    fn apply_battery_readings(&mut self, battery: &BATTERY_INFORMATION, status: Option<BATTERY_STATUS>) {
+        self.cycle_count = (battery.CycleCount > 0).then_some(battery.CycleCount);
+        self.voltage_mv = status.map(|s| s.Voltage).filter(|&v| v > 0 && v != BATTERY_UNKNOWN_VOLTAGE);
+        // Relative units cannot fill gaps in the aggregate mWh/mW report.
+        if battery.Capabilities & BATTERY_CAPACITY_RELATIVE != 0 {
+            return;
+        }
+        let capacity = |value| i32::try_from(value).ok().filter(|&n| n > 0);
+        self.design_mwh = self.design_mwh.or_else(|| capacity(battery.DesignedCapacity));
+        self.full_mwh = self.full_mwh.or_else(|| capacity(battery.FullChargedCapacity));
+        if let Some(s) = status {
+            if self.remaining_mwh.is_none() && s.Capacity != BATTERY_UNKNOWN_CAPACITY {
+                self.remaining_mwh = i32::try_from(s.Capacity).ok();
+            }
+            if self.rate_mw.is_none() && valid_rate(self.ac_line, s.Rate) {
+                self.rate_mw = Some(s.Rate);
+            }
+        }
+    }
+
     pub fn no_battery(&self) -> bool {
-        self.valid && self.battery_flag != 255 && (self.battery_flag & 128) != 0
+        self.valid && self.reported_state == BatteryState::Absent
     }
 
     pub fn level(&self) -> Option<i32> {
@@ -145,7 +270,25 @@ impl PowerInfo {
     }
 
     pub fn charging(&self) -> bool {
-        self.valid && !self.no_battery() && self.battery_flag != 255 && (self.battery_flag & 8) != 0
+        self.charge_state() == BatteryState::Charging
+    }
+
+    pub fn charge_state(&self) -> BatteryState {
+        use BatteryState::*;
+        if !self.valid {
+            return Unknown;
+        }
+        if self.reported_state == Absent {
+            return Absent;
+        }
+        // A signed rate can reveal charging even when BatteryFlag lacks the charging bit.
+        match self.rate_mw {
+            _ if self.ac_line == 0 => Discharging,
+            Some(mw) if mw < 0 => Discharging,
+            Some(mw) if mw > 0 => Charging,
+            _ if self.reported_state == Idle && self.ac_line == 1 && self.battery_percent == 100 => Full,
+            _ => self.reported_state,
+        }
     }
 
     pub fn health(&self) -> Option<f64> {
@@ -155,17 +298,36 @@ impl PowerInfo {
         }
     }
 
+    pub fn current_ma(&self) -> Option<i32> {
+        let mw = self.rate_mw?;
+        let mv = self.voltage_mv.filter(|&v| v > 0)?;
+        Some((mw as i64 * 1000 / mv as i64) as i32)
+    }
+
+    // BatteryLifeTime estimates runtime, never time to full.
+    pub fn runtime(&self) -> Option<(u32, u32)> {
+        let seconds = self.remaining_seconds;
+        (self.ac_line == 0 && self.charge_state() == BatteryState::Discharging
+            && (1..u32::MAX).contains(&seconds))
+            .then_some((seconds / 3600, seconds % 3600 / 60))
+    }
+
+    pub fn charge_status_text(&self) -> String {
+        if let Some((h, m)) = self.runtime() {
+            return format!("约 {h}h {m}m");
+        }
+        match self.charge_state() {
+            BatteryState::Discharging if self.ac_line == 0 => "电池供电".into(),
+            BatteryState::Idle | BatteryState::Unknown if self.ac_line == 1 => "已接通电源".into(),
+            state => state.label().into(),
+        }
+    }
+
     pub fn supply_text(&self) -> &'static str {
-        if !self.valid {
-            "电源状态未知"
-        } else if self.charging() {
-            "充电中"
-        } else if self.ac_line == 1 {
-            "交流电源"
-        } else if self.ac_line == 0 {
-            "电池供电"
-        } else {
-            "电源状态未知"
+        match (self.valid, self.ac_line) {
+            (true, 1) => "交流电源",
+            (true, 0) => "电池供电",
+            _ => "电源状态未知",
         }
     }
 
@@ -264,10 +426,14 @@ pub fn shade_for(pct: Option<i32>) -> &'static str {
     }
 }
 
+pub const WATT_HISTORY_LEN: usize = 60;
+pub const LEVEL_HISTORY_LEN: usize = 48;
+
 pub struct PowerModule {
     pub data: Option<PowerInfo>,
     pub sampled_at: Option<DateTime<Local>>,
     pub watt_history: VecDeque<PowerWattSample>,
+    pub level_history: VecDeque<(DateTime<Local>, u8, BatteryState)>,
 
     alerted: HashMap<String, i32>,
     // Cached readings are for display only and never trigger alerts.
@@ -282,7 +448,8 @@ impl PowerModule {
         Self {
             data: None,
             sampled_at: None,
-            watt_history: VecDeque::with_capacity(64),
+            watt_history: VecDeque::with_capacity(WATT_HISTORY_LEN + 1),
+            level_history: VecDeque::with_capacity(LEVEL_HISTORY_LEN + 1),
 
             alerted: HashMap::new(),
             cached_levels: HashMap::new(),
@@ -364,12 +531,8 @@ impl PowerModule {
                         } else {
                             "本机电池低电量提醒"
                         };
-                        let rem = if info.remaining_seconds > 0 && info.remaining_seconds != u32::MAX {
-                            format!(
-                                "，预计可用 {} 小时 {} 分钟",
-                                info.remaining_seconds / 3600,
-                                (info.remaining_seconds % 3600) / 60
-                            )
+                        let rem = if let Some((h, m)) = info.runtime() {
+                            format!("，预计可用 {h} 小时 {m} 分钟")
                         } else {
                             String::new()
                         };
@@ -429,30 +592,27 @@ impl PowerModule {
     /// Records live system power draw every monitor tick (1s-2s) for the Power popup's
     /// live wattage KPI and Power History chart.
     pub fn record_watt_sample(&mut self, cpu_w: Option<f64>, gpu_w: Option<f64>) {
-        // Keep power mode in sync between slower device scans.
-        let mut status = SYSTEM_POWER_STATUS::default();
-        let mut on_ac = false;
-        let mut charging = false;
-        if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
-            on_ac = status.ACLineStatus == 1;
-            charging = status.BatteryFlag != 255 && (status.BatteryFlag & 8) != 0;
-            if let Some(ref mut d) = self.data {
-                if d.ac_line != status.ACLineStatus || d.charging() != charging {
-                    d.rate_mw = None;
-                    self.next_poll = None;
+        // Keep live battery readings independent of the slower peripheral scan.
+        let mut initial = PowerInfo::default();
+        let info = self.data.as_mut().unwrap_or(&mut initial);
+        if info.refresh_status() {
+            self.next_poll = None;
+        }
+        let now = Local::now();
+        let state = info.charge_state();
+        if let Some(level) = info.level() {
+            let level = level as u8;
+            let should_push = self.level_history.back().is_none_or(|(last, pct, previous)| {
+                *pct != level || *previous != state || (now - *last).num_seconds() >= 60
+            });
+            if should_push {
+                self.level_history.push_back((now, level, state));
+                while self.level_history.len() > LEVEL_HISTORY_LEN {
+                    self.level_history.pop_front();
                 }
-                d.ac_line = status.ACLineStatus;
-                d.battery_flag = status.BatteryFlag;
-                d.battery_percent = status.BatteryLifePercent;
-                d.saver = status.SystemStatusFlag;
-                d.remaining_seconds = status.BatteryLifeTime;
             }
         }
-        let battery_w = self
-            .data
-            .as_ref()
-            .and_then(|d| d.rate_mw)
-            .map(|mw| mw as f64 / 1000.0);
+        let battery_w = info.rate_mw.map(|mw| mw as f64 / 1000.0);
 
         let comp_sum = cpu_w.unwrap_or(0.0) + gpu_w.unwrap_or(0.0);
         let has_comp = cpu_w.is_some() || gpu_w.is_some();
@@ -465,15 +625,14 @@ impl PowerModule {
         if !has_comp && battery_w.is_none() {
             return;
         }
-        let now = Local::now();
         let sample = PowerWattSample {
             time: now,
             total_w,
             cpu_w,
             gpu_w,
             battery_w,
-            charging,
-            on_ac,
+            charging: state == BatteryState::Charging,
+            on_ac: info.ac_line == 1,
         };
         if self.watt_history.back().is_some_and(|last| {
             (now - last.time).num_seconds() > 30 || last.source_label() != sample.source_label()
@@ -481,7 +640,7 @@ impl PowerModule {
             self.watt_history.clear();
         }
         self.watt_history.push_back(sample);
-        while self.watt_history.len() > 60 {
+        while self.watt_history.len() > WATT_HISTORY_LEN {
             self.watt_history.pop_front();
         }
     }
@@ -520,7 +679,7 @@ impl PowerModule {
                 status: self
                     .data
                     .as_ref()
-                    .map(|d| d.supply_text().to_string())
+                    .map(|d| if d.charging() { "充电中" } else { d.supply_text() }.to_string())
                     .unwrap_or_else(|| "正在读取".into()),
                 accent: shade_for(level),
             });
@@ -626,25 +785,17 @@ fn read_power_info() -> PowerInfo {
     info
 }
 
+fn valid_rate(ac_line: u8, mw: i32) -> bool {
+    mw != BATTERY_UNKNOWN_RATE as i32 && (ac_line != 0 || mw <= 0)
+}
+
 fn read_power_info_inner() -> PowerInfo {
-    let mut status = SYSTEM_POWER_STATUS::default();
-    let valid = unsafe { GetSystemPowerStatus(&mut status) }.is_ok();
-    let mut info = PowerInfo {
-        valid,
-        scan_failed: false,
-        ac_line: status.ACLineStatus,
-        battery_flag: status.BatteryFlag,
-        battery_percent: status.BatteryLifePercent,
-        saver: status.SystemStatusFlag,
-        remaining_seconds: status.BatteryLifeTime,
-        design_mwh: None,
-        full_mwh: None,
-        remaining_mwh: None,
-        rate_mw: None,
-        devices: Vec::new(),
-    };
+    let mut info = PowerInfo::default();
+    read_peripherals(&mut info);
+    info.refresh_status();
 
     if info.valid && !info.no_battery() {
+        let needs_rate = info.rate_mw.is_none();
         if let Ok(bat) = Battery::AggregateBattery() {
             if let Ok(rep) = bat.GetReport() {
                 info.design_mwh = rep
@@ -659,14 +810,22 @@ fn read_power_info_inner() -> PowerInfo {
                     .RemainingCapacityInMilliwattHours()
                     .ok()
                     .and_then(|r| r.GetInt32().ok());
-                info.rate_mw = rep
-                    .ChargeRateInMilliwatts()
-                    .ok()
-                    .and_then(|r| r.GetInt32().ok());
+                if needs_rate {
+                    info.rate_mw = rep
+                        .ChargeRateInMilliwatts()
+                        .ok()
+                        .and_then(|r| r.GetInt32().ok());
+                }
             }
         }
+        read_battery_ioctl(&mut info);
+        info.rate_mw = info.rate_mw.filter(|&mw| valid_rate(info.ac_line, mw));
+        info.rate_from_scan = needs_rate && info.rate_mw.is_some();
     }
+    info
+}
 
+fn read_peripherals(info: &mut PowerInfo) {
     // Enumerate present PnP devices with battery percentage property.
     let key_level = DEVPROPKEY {
         fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
@@ -749,7 +908,6 @@ fn read_power_info_inner() -> PowerInfo {
     };
     let radios = poll_receivers();
     info.merge_radio(&ble_states, radios);
-    info
 }
 
 fn get_dev_prop(
@@ -910,6 +1068,160 @@ fn read_bluetooth_states() -> HashMap<String, bool> {
     states
 }
 
+fn read_battery_ioctl(info: &mut PowerInfo) {
+    // GUID_DEVINTERFACE_BATTERY = {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
+    const GUID_DEVINTERFACE_BATTERY: GUID = GUID::from_u128(0x72631E54_78A4_11D0_BCF7_00AA00B7B32A);
+    let Ok(dev_set) = (unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_DEVINTERFACE_BATTERY),
+            None,
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }) else {
+        return;
+    };
+    let mut iface = SP_DEVICE_INTERFACE_DATA {
+        cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+        ..Default::default()
+    };
+    let mut idx = 0u32;
+    while unsafe {
+        SetupDiEnumDeviceInterfaces(dev_set, None, &GUID_DEVINTERFACE_BATTERY, idx, &mut iface)
+    }
+    .is_ok()
+    {
+        idx += 1;
+        let mut req_bytes = 0u32;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(dev_set, &iface, None, 0, Some(&mut req_bytes), None)
+        };
+        if req_bytes < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32
+            || req_bytes > 4096
+        {
+            continue;
+        }
+        let mut buf = vec![0u32; (req_bytes as usize).div_ceil(std::mem::size_of::<u32>())];
+        let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        unsafe {
+            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                dev_set,
+                &iface,
+                Some(detail),
+                req_bytes,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let path = windows::core::PCWSTR((*detail).DevicePath.as_ptr());
+            let Ok(handle) = CreateFileW(
+                path,
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            ) else {
+                continue;
+            };
+            let wait_timeout = 0u32;
+            let mut tag = 0u32;
+            let mut returned = 0u32;
+            let got_tag = DeviceIoControl(
+                handle,
+                IOCTL_BATTERY_QUERY_TAG,
+                Some((&wait_timeout as *const u32).cast()),
+                std::mem::size_of::<u32>() as u32,
+                Some((&mut tag as *mut u32).cast()),
+                std::mem::size_of::<u32>() as u32,
+                Some(&mut returned),
+                None,
+            )
+            .is_ok()
+                && returned == std::mem::size_of_val(&tag) as u32 && tag != 0;
+
+            if got_tag {
+                let mut bi = BATTERY_INFORMATION::default();
+                let bqi = BATTERY_QUERY_INFORMATION {
+                    BatteryTag: tag,
+                    InformationLevel: BatteryInformation,
+                    AtRate: 0,
+                };
+                if DeviceIoControl(
+                    handle,
+                    IOCTL_BATTERY_QUERY_INFORMATION,
+                    Some((&bqi as *const BATTERY_QUERY_INFORMATION).cast()),
+                    std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                    Some((&mut bi as *mut BATTERY_INFORMATION).cast()),
+                    std::mem::size_of::<BATTERY_INFORMATION>() as u32,
+                    Some(&mut returned),
+                    None,
+                )
+                .is_err()
+                    || returned != std::mem::size_of_val(&bi) as u32
+                    || bi.Capabilities & (BATTERY_SYSTEM_BATTERY | BATTERY_IS_SHORT_TERM) != BATTERY_SYSTEM_BATTERY
+                {
+                    let _ = CloseHandle(handle);
+                    continue;
+                }
+
+                let mut temp_dk = 0u32;
+                let tqi = BATTERY_QUERY_INFORMATION {
+                    BatteryTag: tag,
+                    InformationLevel: BatteryTemperature,
+                    AtRate: 0,
+                };
+                if DeviceIoControl(
+                    handle,
+                    IOCTL_BATTERY_QUERY_INFORMATION,
+                    Some((&tqi as *const BATTERY_QUERY_INFORMATION).cast()),
+                    std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+                    Some((&mut temp_dk as *mut u32).cast()),
+                    std::mem::size_of::<u32>() as u32,
+                    Some(&mut returned),
+                    None,
+                )
+                .is_ok()
+                    && returned == std::mem::size_of_val(&temp_dk) as u32
+                    && (2500..=3800).contains(&temp_dk)
+                {
+                    info.temperature_c = Some(temp_dk as f32 / 10.0 - 273.15);
+                }
+
+                let bws = BATTERY_WAIT_STATUS {
+                    BatteryTag: tag,
+                    ..Default::default()
+                };
+                let mut bs = BATTERY_STATUS::default();
+                let got_status = DeviceIoControl(
+                    handle,
+                    IOCTL_BATTERY_QUERY_STATUS,
+                    Some((&bws as *const BATTERY_WAIT_STATUS).cast()),
+                    std::mem::size_of::<BATTERY_WAIT_STATUS>() as u32,
+                    Some((&mut bs as *mut BATTERY_STATUS).cast()),
+                    std::mem::size_of::<BATTERY_STATUS>() as u32,
+                    Some(&mut returned),
+                    None,
+                )
+                .is_ok() && returned == std::mem::size_of_val(&bs) as u32;
+                info.apply_battery_readings(&bi, got_status.then_some(bs));
+            }
+            let _ = CloseHandle(handle);
+            if got_tag {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(dev_set);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,16 +1229,10 @@ mod tests {
     fn paired_node() -> PowerInfo {
         PowerInfo {
             valid: true,
-            scan_failed: false,
             ac_line: 1,
-            battery_flag: 128,
+            reported_state: BatteryState::Absent,
             battery_percent: 255,
-            saver: 0,
             remaining_seconds: u32::MAX,
-            design_mwh: None,
-            full_mwh: None,
-            remaining_mwh: None,
-            rate_mw: None,
             devices: vec![Peripheral {
                 id: "11111111-2222-3333-4444-555555555555".into(),
                 name: "Node 75 HP-1".into(),
@@ -938,6 +1244,7 @@ mod tests {
                 offline: false,
                 cached: false,
             }],
+            ..Default::default()
         }
     }
 
@@ -1040,12 +1347,164 @@ mod tests {
     }
 
     #[test]
+    fn driver_readings_preserve_aggregate_data_and_respect_relative_units() {
+        let mut info = PowerInfo { full_mwh: Some(45_000), ..Default::default() };
+        let mut battery = BATTERY_INFORMATION {
+            Capabilities: BATTERY_SYSTEM_BATTERY | BATTERY_CAPACITY_RELATIVE,
+            CycleCount: 12, DesignedCapacity: 50_000, FullChargedCapacity: 44_000,
+            ..Default::default()
+        };
+        let status = BATTERY_STATUS { Voltage: 16_000, Capacity: 0, Rate: -8_000, ..Default::default() };
+        info.apply_battery_readings(&battery, Some(status));
+        assert_eq!((info.cycle_count, info.voltage_mv), (Some(12), Some(16_000)));
+        assert_eq!((info.design_mwh, info.remaining_mwh, info.rate_mw), (None, None, None));
+        battery.Capabilities = BATTERY_SYSTEM_BATTERY;
+        info.apply_battery_readings(&battery, Some(status));
+        assert_eq!((info.design_mwh, info.full_mwh), (Some(50_000), Some(45_000)));
+        assert_eq!((info.remaining_mwh, info.current_ma()), (Some(0), Some(-500)));
+    }
+
+    #[test]
+    fn live_system_battery_driver_reports_supported_fields() {
+        let mut info = PowerInfo::default();
+        read_battery_ioctl(&mut info);
+        println!("Battery driver fields: cycles={}, voltage={}, temperature={}, capacity={}",
+            info.cycle_count.is_some(), info.voltage_mv.is_some(), info.temperature_c.is_some(),
+            info.design_mwh.is_some());
+        assert!(info.voltage_mv.is_none_or(|mv| mv > 0 && mv != BATTERY_UNKNOWN_VOLTAGE));
+        assert!(info.design_mwh.is_none_or(|n| n > 0));
+        assert!(info.full_mwh.is_none_or(|n| n > 0));
+    }
+
+    #[test]
+    fn plugged_in_at_78_percent_is_idle_without_evidence_of_charging() {
+        let mut info = PowerInfo::default();
+        let status = SYSTEM_POWER_STATUS {
+            ACLineStatus: 1,
+            BatteryFlag: 1,
+            BatteryLifePercent: 78,
+            BatteryLifeTime: u32::MAX,
+            ..Default::default()
+        };
+        let mut battery = SYSTEM_BATTERY_STATE {
+            BatteryPresent: true.into(),
+            AcOnLine: true.into(),
+            ..Default::default()
+        };
+        info.apply_status(status, Some(battery));
+        assert_eq!(info.supply_text(), "交流电源");
+        assert_eq!(info.charge_status_text(), "已接通电源");
+        assert_eq!(info.charge_state().label(), "电量保持中");
+        assert!(!info.charging());
+
+        battery.Rate = 12_000;
+        info.apply_status(status, Some(battery));
+        assert!(info.charging());
+        assert_eq!(info.supply_text(), "交流电源");
+        assert_eq!(info.charge_status_text(), "充电中");
+        assert_eq!(info.charge_state().label(), "充电中");
+        battery.Rate = (-3_000i32) as u32;
+        info.apply_status(status, Some(battery));
+        assert!(!info.charging());
+        assert_eq!(info.charge_status_text(), "放电中");
+        assert_eq!(info.charge_state().label(), "放电中");
+        battery.Rate = BATTERY_UNKNOWN_RATE;
+        info.apply_status(status, Some(battery));
+        assert_eq!(info.rate_mw, None);
+        assert_eq!(info.charge_state(), BatteryState::Idle);
+        // A device with no live rate can still have an independent WinRT reading.
+        info.rate_mw = Some(9_000);
+        info.rate_from_scan = true;
+        info.apply_status(status, Some(battery));
+        assert!(info.charging());
+        battery.Rate = 7_000;
+        info.apply_status(status, Some(battery));
+        assert_eq!(info.rate_mw, Some(7_000));
+        info.apply_status(status, None);
+        assert_eq!(info.rate_mw, None);
+        assert!(!info.charging());
+    }
+
+    #[test]
+    fn charging_flags_and_unplug_events_do_not_reuse_stale_power_or_runtime() {
+        let mut info = PowerInfo::default();
+        let mut status = SYSTEM_POWER_STATUS {
+            ACLineStatus: 1,
+            BatteryFlag: 9,
+            BatteryLifePercent: 78,
+            BatteryLifeTime: 5_400,
+            ..Default::default()
+        };
+        info.apply_status(status, None);
+        assert_eq!(info.charge_status_text(), "充电中");
+        let mut battery = SYSTEM_BATTERY_STATE {
+            BatteryPresent: true.into(),
+            AcOnLine: true.into(),
+            Charging: true.into(),
+            Rate: BATTERY_UNKNOWN_RATE,
+            ..Default::default()
+        };
+        status.BatteryFlag = 1;
+        info.apply_status(status, Some(battery));
+        assert!(info.charging());
+        assert_eq!(info.rate_mw, None);
+        battery.Rate = 0;
+        info.apply_status(status, Some(battery));
+        assert_eq!(info.charge_status_text(), "充电中");
+        battery.Rate = 8_000;
+        info.apply_status(status, Some(battery));
+        assert_eq!(info.rate_mw, Some(8_000));
+
+        status.ACLineStatus = 0;
+        status.BatteryFlag = 9;
+        assert!(info.apply_status(status, Some(battery)));
+        assert_eq!(info.rate_mw, None);
+        assert_eq!(info.charge_state(), BatteryState::Discharging);
+        assert_eq!(info.charge_status_text(), "约 1h 30m");
+        status.ACLineStatus = 1;
+        status.BatteryFlag = 1;
+        battery.AcOnLine = false.into();
+        battery.Rate = (-10_000i32) as u32;
+        assert!(info.apply_status(status, Some(battery)));
+        assert_eq!(info.rate_mw, None);
+        assert_eq!(info.charge_state(), BatteryState::Idle);
+    }
+
+    #[test]
+    fn only_a_known_full_idle_battery_is_full() {
+        use BatteryState::*;
+        let mut info = PowerInfo::default();
+        for (ac, flags, percent, expected) in [
+            (1, 1, 99, Idle),
+            (1, 1, 100, Full),
+            (1, 1, 255, Idle),
+            (1, 255, 255, Unknown),
+            (1, 128, 255, Absent),
+            (255, 1, 78, Unknown),
+            (0, 1, 100, Discharging),
+        ] {
+            let status = SYSTEM_POWER_STATUS {
+                ACLineStatus: ac,
+                BatteryFlag: flags,
+                BatteryLifePercent: percent,
+                ..Default::default()
+            };
+            info.apply_status(status, None);
+            assert_eq!(info.charge_state(), expected, "{status:?}");
+            assert!(!info.charging());
+            if expected == Unknown {
+                assert_eq!(info.charge_status_text(), if ac == 1 { "已接通电源" } else { "未知" });
+            }
+        }
+    }
+
+    #[test]
     fn health_calculates_percentage() {
         let info = PowerInfo {
             valid: true,
             scan_failed: false,
             ac_line: 1,
-            battery_flag: 1,
+            reported_state: BatteryState::Idle,
             battery_percent: 90,
             saver: 0,
             remaining_seconds: 0,
@@ -1053,10 +1512,13 @@ mod tests {
             full_mwh: Some(45_000),
             remaining_mwh: Some(40_500),
             rate_mw: Some(-8_000),
-            devices: Vec::new(),
+            cycle_count: Some(23),
+            voltage_mv: Some(16_000),
+            ..Default::default()
         };
         assert_eq!(info.health(), Some(90.0));
         assert_eq!(info.level(), Some(90));
+        assert_eq!(info.current_ma(), Some(-500));
     }
 
     #[test]
@@ -1070,14 +1532,9 @@ mod tests {
             valid: true,
             scan_failed: false,
             ac_line: 0,
-            battery_flag: 1,
+            reported_state: BatteryState::Discharging,
             battery_percent: 18,
-            saver: 0,
             remaining_seconds: 3600,
-            design_mwh: None,
-            full_mwh: None,
-            remaining_mwh: None,
-            rate_mw: None,
             devices: vec![Peripheral {
                 id: "vxe".into(),
                 name: "VXE 鼠标".into(),
@@ -1089,6 +1546,7 @@ mod tests {
                 offline: false,
                 cached: false,
             }],
+            ..Default::default()
         });
 
         let first = module.check_low_battery_alerts(&prefs);
@@ -1123,14 +1581,8 @@ mod tests {
             valid: true,
             scan_failed: false,
             ac_line: 1,
-            battery_flag: 1,
+            reported_state: BatteryState::Idle,
             battery_percent: 80,
-            saver: 0,
-            remaining_seconds: 0,
-            design_mwh: None,
-            full_mwh: None,
-            remaining_mwh: None,
-            rate_mw: None,
             devices: vec![Peripheral {
                 id: "vxe-3554-f58a".into(),
                 name: "VXE 鼠标".into(),
@@ -1142,6 +1594,7 @@ mod tests {
                 offline: false,
                 cached: false,
             }],
+            ..Default::default()
         };
         module.apply_sleep_cache(&mut awake, now);
         assert_eq!(awake.devices[0].level, Some(95));

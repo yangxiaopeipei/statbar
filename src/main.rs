@@ -264,7 +264,7 @@ impl AppState {
                 .popup
                 .active_key
                 .as_deref()
-                .map_or(false, |k| k.starts_with("system:") || k == "power:pc")
+                .is_some_and(|k| k.starts_with("system:") || k.starts_with("power:"))
             || self.settings.is_open();
 
         if !need_monitor {

@@ -48,7 +48,7 @@ use crate::monitor::{
     format_bytes, format_percent, format_percent_precise, format_speed, format_speed_compact,
     MonitorModule,
 };
-use crate::power::PowerModule;
+use crate::power::{BatteryState, PowerModule};
 use crate::theme::rgb_contrast;
 use crate::theme::{selected_colors, hex_color, hex_with_alpha, is_light, palette_with_scheme, Palette};
 use crate::ui::icons::{draw_vector_icon, item_icon, Icon};
@@ -1039,14 +1039,13 @@ mod navigation_tests {
 
         let mut power = PowerModule::new();
         power.data = Some(PowerInfo {
-            valid: true, ac_line: 1, battery_flag: 128, battery_percent: 255,
-            scan_failed: false, saver: 0, remaining_seconds: 0, design_mwh: None,
-            full_mwh: None, remaining_mwh: None, rate_mw: None,
+            valid: true, ac_line: 1, reported_state: BatteryState::Absent, battery_percent: 255,
             devices: (0..5).map(|i| Peripheral {
                 id: i.to_string(), name: format!("外设 {i} · 名称较长的蓝牙设备"), receiver: None,
                 level: Some(i * 20), connected: Some(true),
                 charging: i == 2, unavailable: false, offline: false, cached: false,
             }).collect(),
+            ..Default::default()
         });
         power
     }
@@ -2242,14 +2241,16 @@ mod navigation_tests {
             valid: true,
             scan_failed: false,
             ac_line: 1,
-            battery_flag: 8,
-            battery_percent: 82,
-            saver: 0,
-            remaining_seconds: 14400,
-            design_mwh: Some(72000),
-            full_mwh: Some(66800),
-            remaining_mwh: Some(54776),
-            rate_mw: Some(24500),
+            reported_state: BatteryState::Idle,
+            battery_percent: 80,
+            remaining_seconds: u32::MAX,
+            design_mwh: Some(80000),
+            full_mwh: Some(74200),
+            remaining_mwh: Some(59360),
+            rate_mw: Some(0),
+            cycle_count: Some(23),
+            voltage_mv: Some(16098),
+            temperature_c: Some(32.0),
             devices: vec![
                 Peripheral {
                     id: "vxe-3554-f58a".into(),
@@ -2274,7 +2275,16 @@ mod navigation_tests {
                     cached: false,
                 },
             ],
+            ..Default::default()
         });
+        for i in 0..36 {
+            let pct = (72 + ((i as f32 * 0.22).sin() * 4.0 + i as f32 * 0.25) as i32).clamp(10, 100) as u8;
+            power.level_history.push_back((
+                chrono::Local::now() - chrono::Duration::minutes((36 - i) as i64),
+                pct,
+                if i < 18 { BatteryState::Discharging } else { BatteryState::Charging },
+            ));
+        }
         for i in 0..24 {
             power.watt_history.push_back(PowerWattSample {
                 time: chrono::Local::now(),
