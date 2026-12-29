@@ -143,7 +143,7 @@ impl MonitorModule {
             "system:MEM" => d.memory_percent(),
             "system:GPU" if d.gpus.is_empty() => d.gpu,
             "system:GPU" => d.gpus.get(self.active_gpu)?.load,
-            "system:DISK" => d.primary_disk_percent(),
+            "system:DISK" => d.primary_volume().and_then(stats::VolumeInfo::used_percent),
             _ => None,
         }
     }
@@ -275,6 +275,27 @@ mod tests {
     }
 
     #[test]
+    fn disk_indicator_follows_the_system_volume_then_the_first_readable_volume() {
+        let mut monitor = MonitorModule::new();
+        let mut snap = monitor.reader.read();
+        let volume = |name: &str, is_system, used| stats::VolumeInfo {
+            name: name.into(), is_system, used, total: 100,
+            volume_id: name.into(), sampled_at: std::time::Instant::now(),
+            label: None, file_system: None, disk_numbers: Vec::new(),
+        };
+        snap.volumes = vec![volume("C:", false, 25), volume("D:", true, 80)];
+        assert_eq!(snap.primary_volume().unwrap().name, "D:");
+        monitor.latest = Some(snap);
+        assert_eq!(monitor.percent_for("system:DISK"), Some(80.0));
+        let snap = monitor.latest.as_mut().unwrap();
+        snap.volumes[1].total = 0;
+        assert_eq!(snap.primary_volume().unwrap().name, "C:");
+        assert_eq!(monitor.percent_for("system:DISK"), Some(25.0));
+        monitor.latest.as_mut().unwrap().volumes.clear();
+        assert_eq!(monitor.percent_for("system:DISK"), None);
+    }
+
+    #[test]
     fn active_network_interfaces_stay_stably_ordered_under_traffic_swaps() {
         let make = |wlan_bps: f64, vpn_bps: f64| {
             let mut list = vec![
@@ -395,6 +416,10 @@ mod tests {
         assert_eq!(snap.effective_net_totals(false), (9000.0, 1000.0));
         assert_eq!(snap.effective_net_down(true), 5_150.0);
         assert_eq!(snap.effective_net_totals(true), (17800.0, 1980.0));
+        let mut snap = snap;
+        snap.interfaces.clear();
+        let (recv, sent) = snap.effective_net_totals(false);
+        assert_eq!((format_bytes(recv, false), format_bytes(sent, false)), ("0 B".into(), "0 B".into()));
         assert_eq!(
             stats::extract_luid("pid_1608_luid_0x00000000_0x000129D7_phys_0_eng_0_engtype_3d"),
             Some("luid_0x00000000_0x000129d7".into())

@@ -52,6 +52,10 @@ impl VolumeInfo {
         (self.total > 0).then(|| self.remaining() as f64 * 100.0 / self.total as f64)
     }
 
+    pub fn used_percent(&self) -> Option<f64> {
+        self.free_percent().map(|free| 100.0 - free)
+    }
+
     pub fn low_capacity(&self, threshold_gb: f64) -> bool {
         self.total > 0 && self.remaining() as f64 / 1_073_741_824.0 <= threshold_gb
     }
@@ -149,9 +153,9 @@ impl Snapshot {
 
     pub fn effective_net_totals(&self, include_virtual: bool) -> (f64, f64) {
         let slice = self.active_network_slice(include_virtual);
-        let recv: f64 = slice.iter().map(|n| n.received as f64).sum();
-        let sent: f64 = slice.iter().map(|n| n.sent as f64).sum();
-        (recv, sent)
+        slice.into_iter().fold((0.0, 0.0), |(recv, sent), nic| {
+            (recv + nic.received as f64, sent + nic.sent as f64)
+        })
     }
 
     pub fn gpu_at(&self, index: usize) -> Option<&GpuAdapterSnap> {
@@ -166,13 +170,8 @@ impl Snapshot {
         }
     }
 
-    pub fn primary_disk_percent(&self) -> Option<f64> {
-        let v = self.volumes.first()?;
-        if v.total > 0 {
-            Some((v.used as f64 * 100.0 / v.total as f64).clamp(0.0, 100.0))
-        } else {
-            None
-        }
+    pub fn primary_volume(&self) -> Option<&VolumeInfo> {
+        self.volumes.iter().filter(|v| v.total > 0).min_by_key(|v| !v.is_system)
     }
 }
 

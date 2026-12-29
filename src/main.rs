@@ -118,11 +118,13 @@ impl AppState {
         let mut all = Vec::new();
 
         // 1. System Monitor indicators
+        let disk_tip = self.monitor.latest.as_ref().and_then(|snap| snap.primary_volume())
+            .map(|volume| format!("{} 已用空间", volume.name));
         let tips = [
             "CPU 使用率",
             "内存使用率",
             "GPU 使用率",
-            "首个本地磁盘已用空间",
+            disk_tip.as_deref().unwrap_or("磁盘已用空间"),
             "上方为上传速度，下方为下载速度",
         ];
         for i in 0..MONITOR_KEYS.len() {
