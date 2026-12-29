@@ -12,7 +12,7 @@
   - **服务状态**的预设站点默认关闭，使用 HTTPS。预设为 `www.google.com`、`github.com`、`chatgpt.com`、`claude.ai`、`gemini.google.com`、`www.bilibili.com`、`www.baidu.com`、`www.taobao.com` 和 `www.jd.com`。
   - **自定义地址**保存在本机 `settings.json`，添加后默认启用。地址默认使用 HTTPS，显式输入 `http://` 时使用明文 HTTP。不接受含账号密码、查询参数或片段的地址。请勿在路径中放入密钥等敏感信息。
   - 「网络诊断」卡片可见时，打开网络详情、启用或更改测速地址、手动刷新会触发对应的 HEAD 请求。自动测速默认关闭，选择间隔后会按设定周期重复请求已启用的服务。服务检测遵循系统代理设置，不跟随重定向，不读取网页正文。关闭详情或隐藏卡片后停止定时请求并清除结果。
-  - **AI 用量**：仅以只读方式请求本机回环地址 `http://127.0.0.1:3425` 上的 Magpie 网关 `/v1/magpie/quotas` 与 `/v1/magpie/usage`（明确绕过系统代理）。StatBar 不读取任何登录凭据、不切换账号，也不扫描本地会话日志。
+  - **AI 用量**：仅以只读方式请求本机回环地址 `http://127.0.0.1:3425` 上的 Magpie 网关 `/v1/magpie/quotas` 与 `/v1/magpie/usage`，绕过系统代理且不跟随重定向。按订阅查询时，StatBar 将网关返回的服务商和账号标识作为筛选参数发回本机网关，不读取登录凭据、不切换登录账号，也不扫描本地会话日志。
   - **软件更新**：默认每天通过 HTTPS 请求一次 GitHub Releases API（`api.github.com/repos/yangxiaopeipei/statbar/releases`），可在「通用设置 → 软件更新」中关闭自动检查或选择是否包含预发布版。应用内更新仅允许从 `github.com` / `*.githubusercontent.com` 通过 HTTPS（禁止 HTTPS→HTTP 降级）下载官方便携版压缩包与 `SHA256SUMS.txt`，强制校验 SHA-256、ZIP CRC-32 与 x64 PE 文件头后再同目录安全替换并重启；若安装目录不可写或缺少校验文件，提供前往官方 Releases 页面的手动下载入口。
 - **系统与外设遥测**：仅通过标准 Windows Win32 / PDH / WinRT / HID API 以只读方式读取硬件状态，不会修改系统注册表中的非自启项（登录自启仅读写当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 StatBar 条目）。
 
