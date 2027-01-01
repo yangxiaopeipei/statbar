@@ -49,6 +49,7 @@ pub(super) fn body_layout(
         return BodyLayout::fixed(72.0);
     }
     let mut layout = BodyLayout::fixed(0.0);
+    let entry_key = key;
     let expanded = devices::expanded_id(key);
     // The entry point selects a device, while the PC preferences order the shared sections.
     let key = if key.starts_with("power:") {
@@ -60,7 +61,9 @@ pub(super) fn body_layout(
         key
     };
     for id in prefs.card_order(key) {
-        if !prefs.card_visible(key, id) {
+        let visible = prefs.card_visible(key, id)
+            || (key == "power:pc" && id == "devices" && devices::show_devices(entry_key, prefs));
+        if !visible {
             continue;
         }
         let height = match (key, id) {
@@ -105,14 +108,14 @@ pub(super) fn body_layout(
             ("weather", "daily") => {
                 32.0 + weather.data.as_ref().unwrap().daily.time.len().min(5) as f32 * 28.0
             }
-            ("power:pc", "battery") => {
-                layout.push("battery", 88.0);
+            ("power:pc", "battery") => 88.0,
+            ("power:pc", "devices") => {
                 let info = power.data.as_ref().unwrap();
                 if info.scan_failed || info.visible_devices(prefs).next().is_some() {
-                    let rows = devices::devices_height(power, prefs, page, expanded);
-                    layout.push("devices", chrome::SECTION_HEADER_H + rows);
+                    chrome::SECTION_HEADER_H + devices::devices_height(power, prefs, page, expanded)
+                } else {
+                    continue;
                 }
-                continue;
             }
             ("power:pc", "watts") => {
                 let info = power.data.as_ref().unwrap();

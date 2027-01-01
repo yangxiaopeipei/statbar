@@ -1277,6 +1277,22 @@ mod navigation_tests {
             assert!(panel.top("devices", 0.0).is_some());
             assert!(panel.top("capacity", 0.0).is_some());
         }
+        prefs.move_card("power:pc", "devices", "capacity", true);
+        for key in ["power:pc", "power:@all", "power:0"] {
+            let panel = layout(key, &power, &prefs);
+            assert!(panel.top("devices", 0.0).unwrap() > panel.top("capacity", 0.0).unwrap());
+        }
+        prefs.toggle_card("power:pc", "devices");
+        assert_eq!(layout("power:pc", &power, &prefs).top("devices", 0.0), None);
+        assert_eq!(footer_layout("power:pc", &power, &prefs, 0), (0.0, 0));
+        for key in ["power:@all", "power:0"] {
+            let panel = layout(key, &power, &prefs);
+            assert!(panel.top("devices", 0.0).unwrap() > panel.top("capacity", 0.0).unwrap());
+            assert_eq!(footer_layout(key, &power, &prefs, 0), (layout::FOOTER, 0));
+        }
+        prefs.toggle_card("power:pc", "devices");
+        prefs.move_card("power:pc", "devices", "watts", false);
+
         power.data.as_mut().unwrap().devices.clear();
         let battery_only = layout("power:@all", &power, &prefs);
         assert_eq!(battery_only.top("devices", 0.0), None);
@@ -3770,7 +3786,7 @@ fn draw_popup_contents(
 }
 
 fn footer_layout(key: &str, power: &PowerModule, prefs: &Prefs, page: usize) -> (f32, usize) {
-    if key.starts_with("power:") {
+    if key.starts_with("power:") && devices::show_devices(key, prefs) {
         devices::footer_layout(power, prefs, page, devices::expanded_id(key))
     } else {
         (0.0, 0)

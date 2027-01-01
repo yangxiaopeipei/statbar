@@ -108,6 +108,7 @@ pub fn popup_cards(key: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "power:pc" => &[
             ("battery", "电量总览"),
+            ("devices", "外设电量"),
             ("watts", "电量或功耗历史"),
             ("capacity", "电源与电池详情"),
         ],
@@ -290,7 +291,7 @@ mod tests {
             "power:pc":{"Order":["processes","capacity","watts"],"ProcessCount":8},
             "power:mouse":{"Order":["trend","info"]}
         }}"#).unwrap();
-        assert_eq!(p.card_order("power:pc"), ["battery", "capacity", "watts"]);
+        assert_eq!(p.card_order("power:pc"), ["battery", "capacity", "watts", "devices"]);
         assert_eq!(p.card_order("power:mouse"), ["device", "info"]);
         assert!(!p.card_visible("power:pc", "processes"));
         assert!(!p.card_visible("power:mouse", "trend"));

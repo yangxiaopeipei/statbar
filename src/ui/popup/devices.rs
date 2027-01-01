@@ -14,6 +14,10 @@ pub(super) fn peripherals_only(key: &str, power: &PowerModule) -> bool {
     key != "power:pc" && power.data.as_ref().is_some_and(|info| info.no_battery())
 }
 
+pub(super) fn show_devices(key: &str, prefs: &Prefs) -> bool {
+    key != "power:pc" || prefs.card_visible("power:pc", "devices")
+}
+
 pub(super) fn expanded_id(key: &str) -> Option<&str> {
     key.strip_prefix("power:").filter(|&id| id != "@all" && id != "pc")
 }
