@@ -59,4 +59,4 @@ cargo check --locked --all-targets
 
 ## 许可协议
 
-本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布。你提交的贡献将遵循相同协议。
+本项目基于 [MIT + No Capture License (MITNC-1.1)](LICENSE) 发布。你提交的贡献将遵循相同协议。

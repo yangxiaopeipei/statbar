@@ -9,7 +9,7 @@ No external runtime, no WebView, single portable executable transparently embedd
 
 [![CI](https://github.com/yangxiaopeipei/statbar/actions/workflows/ci.yml/badge.svg)](https://github.com/yangxiaopeipei/statbar/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangxiaopeipei/statbar?include_prereleases&label=Release)](https://github.com/yangxiaopeipei/statbar/releases)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#download--usage)
 
 [简体中文](README.md) | English
@@ -58,7 +58,7 @@ Optional live taskbar screenshot & demo GIF (drop into docs/images/, see docs/im
 | **Battery & Peripherals** | See the PC battery and connected peripherals in one popup. Click a device row or its taskbar indicator to expand its details. The popup shows the PC's charge status, usage history, battery health, live wattage, and capacity. Duplicate entries are merged, offline devices are hidden, and you can set custom short labels. Peripheral battery readings support Bluetooth with live BLE connection checks and select 2.4 GHz/USB HID receivers, including VXE NordicMouse 1K and NuPhy Node 75 HP. |
 | **AI Quotas & Usage** | Reads the local Magpie gateway (`127.0.0.1:3425`, `/v1/magpie/quotas` and `/v1/magpie/usage`) and skips empty or failed subscriptions. View quotas, tokens, costs, requests, speed, trends and model usage for the selected subscription or all services. StatBar never reads credentials, changes the signed-in account or scans session logs. |
 | **Alerts & Notifications** | Low-battery alerts plus 12 opt-in alert rules (CPU, memory, GPU, temperature, low volume space, Magpie gateway unavailable, AI short/long window quota, quota recovery/reset, daily tokens, and metered cost) with independent thresholds, sustain durations, and cooldowns |
-| **Detail Popups & Settings** | Drag or use `Ctrl+Up/Down` to reorder detail cards; top process list (3/5/6/8/10 rows) with context-menu quick actions (`Shift+F10` / right-click); centralized native settings window with live taskbar preview, DirectWrite font picker, 5 gauge styles, 9 color palettes, undo, and start-on-login |
+| **Detail Popups & Settings** | Drag or use `Ctrl+Up/Down` to reorder detail cards; top process list (3/5/6/8/10 rows) with context-menu quick actions (`Shift+F10` / right-click); centralized native settings window with live taskbar preview, DirectWrite font picker, 5 gauge styles, 3 color palettes, undo, and start-on-login |
 | **In-App Updates** | Daily silent GitHub Releases check (toggleable in Settings, optional pre-release channel, and per-version skip); verifies official portable ZIP against `SHA256SUMS.txt` (SHA-256 + CRC-32 + x64 PE check) before safely replacing and restarting, with a manual download link for read-only folders |
 
 ## Download & Usage
@@ -78,7 +78,7 @@ Download the latest release from [GitHub Releases](https://github.com/yangxiaope
 
 ### Configuration & Data
 
-- Choose a palette under **General Settings → Color scheme**. New configurations use Island Blue. The other options are Orange Soda, Berry Pink, Lime Green, Graphite Blue, Classic, Ocean Blue, Morandi, and Mono. Upgrades preserve saved palettes and per-item colors. Taskbar colors follow the Windows taskbar light or dark setting independently of the app theme.
+- Under **General Settings → Color scheme**, choose Prism Cyan (default), Lava Orange, or Aurora Violet. In Prism Cyan, taskbar labels match their gauges and network speeds match their arrows (pink for upload and cyan-blue for download by default). Switching palettes preserves backgrounds and manual per-item colors. Taskbar colors follow the Windows taskbar light or dark setting independently of the app theme.
 - StatBar stores settings, weather data, performance history, and update status in `%LOCALAPPDATA%\StatBar\` (`settings.json`, `weather.json`, `history.json`, and `update.json`). Set `STATBAR_CONFIG_DIR` to use a different directory. Starting with v0.1.1, StatBar does not import data from the previous default directory.
 - Choose a separate time range for each CPU, memory, GPU, disk, and network chart. Options are 30 seconds, 1 minute, 5 minutes (default), 15 minutes, 30 minutes, and 1 hour. Recent data is restored on restart. Bars keep a fixed width from the first sample. New bars enter from the right as older bars slide left, leaving gaps where no samples were collected. With Windows animations off, charts update immediately. CPU, memory and GPU bars show averages; disk and network bars show peaks for each direction.
 - In GPU details, select the adapter at the top left. The menu shows each adapter’s live load.
@@ -127,4 +127,6 @@ cargo build --release --locked
 
 ## License
 
-This project is licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (a source-available license, not an OSI-approved open-source license). Everyone other than Excluded Parties may freely use, modify, distribute, and commercially use the software, while all rights including text-and-data-mining (TDM) rights are reserved against Excluded Parties. See [LICENSE](LICENSE) for full terms.
+StatBar uses the **[MIT + No Capture License (MITNC-1.1)](LICENSE)**, a source-available license that is not OSI-approved. `NC` means No Capture, not NonCommercial. Subject to the license terms, anyone other than an Excluded Party may use, modify, distribute, sublicense, and sell the software without paying license fees.
+
+Section 2 defines Excluded Parties by conduct rather than by company name. It covers certain groups that train AI models on publicly available third-party works and then impose asymmetric restrictions on lawful research or access to frontier models. See [LICENSE](LICENSE) for the full scope, exceptions, and text and data mining (TDM) rights.

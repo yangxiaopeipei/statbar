@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/yangxiaopeipei/statbar/actions/workflows/ci.yml/badge.svg)](https://github.com/yangxiaopeipei/statbar/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangxiaopeipei/statbar?include_prereleases&label=Release)](https://github.com/yangxiaopeipei/statbar/releases)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#下载与使用)
 
 简体中文 | [English](README_EN.md)
@@ -58,7 +58,7 @@
 | **电池与外设** | 同一弹窗显示本机电池和在线外设电量。点击设备行可展开详情，点击任务栏上的外设可直接展开该设备。电脑显示充放电状态、使用历史、健康度、实时功率和容量。外设支持自定义简称、自动去重、离线隐藏、蓝牙电量与实时 BLE 连接校验，以及 VXE NordicMouse 1K、NuPhy Node 75 HP 等 2.4G/USB HID 接收器的电量读取。 |
 | **AI 额度与用量** | 只读本机 Magpie 网关（`127.0.0.1:3425`）的 `/v1/magpie/quotas` 与 `/v1/magpie/usage`，自动过滤无有效额度或报错的订阅。按当前订阅查看额度、Token、费用、请求、速度、走势和模型用量，也可选择「全部服务」查看汇总。不读取凭据、不切换登录账号、不扫描会话日志 |
 | **通知与告警** | 内置低电量提醒及 12 条可按需启用的监控规则（CPU、内存、GPU、温度、卷剩余空间、Magpie 网关不可用、AI 短/长周期额度、额度恢复/重置、每日 Token 与已计价费用），各规则独立配置阈值、持续时间与冷却时间 |
-| **详情弹窗与原生设置** | 卡片顺序支持拖拽与 `Ctrl+↑/↓` 调整；进程排行可选 3/5/6/8/10 条并支持右键或 `Shift+F10` 快捷复制与打开位置；集中设置窗口提供任务栏实时预览、全局字体搜索选择器、5 种图形样式、9 套配色方案、撤销与登录自启 |
+| **详情弹窗与原生设置** | 卡片顺序支持拖拽与 `Ctrl+↑/↓` 调整；进程排行可选 3/5/6/8/10 条并支持右键或 `Shift+F10` 快捷复制与打开位置；集中设置窗口提供任务栏实时预览、全局字体搜索选择器、5 种图形样式、3 套配色方案、撤销与登录自启 |
 | **应用内更新** | 默认每天静默检查 GitHub Releases（设置中可关闭、可选包含预发布版、支持忽略指定版本）；下载官方便携包后强制按 `SHA256SUMS.txt` 校验 SHA-256、验证 x64 PE 并安全替换重启，目录只读时提供手动下载入口 |
 
 ## 下载与使用
@@ -70,7 +70,7 @@
 - **便携版**：`StatBar_<version>_x64-portable.zip`，解压后直接运行 `StatBar.exe`。
 - **校验文件**：`SHA256SUMS.txt`，可用于核验压缩包完整性。
 
-> **Windows SmartScreen 提示**：由于个人开源项目暂未购买商业代码签名证书，首次运行可执行文件时 Windows 可能提示「Windows 已保护你的电脑」。所有正式发行包均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/statbar/actions/workflows/release.yml) 从公开源码自动编译，你可以核对 `SHA256SUMS.txt` 后选择「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
+> **Windows SmartScreen 提示**：由于本项目暂未购买商业代码签名证书，首次运行可执行文件时 Windows 可能提示「Windows 已保护你的电脑」。所有正式发行包均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/statbar/actions/workflows/release.yml) 从公开源码自动编译，你可以核对 `SHA256SUMS.txt` 后选择「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
 >
 > ```powershell
 > Get-FileHash .\StatBar_0.1.2_x64-portable.zip -Algorithm SHA256
@@ -78,7 +78,7 @@
 
 ### 常用交互
 
-- **配色**可在「通用设置 → 配色方案」切换。新配置默认海岛蓝，另有橙汽水、莓果粉、青柠绿、石墨蓝、经典、海洋蓝、莫兰迪和极简。升级保留已保存的方案和单项颜色。任务栏按 Windows 任务栏明暗自动适配，详情和设置跟随「界面主题」。
+- **配色**可在「通用设置 → 配色方案」切换：棱镜青（默认）、熔岩橙、极光紫。棱镜青的任务栏指标名称与进度图同色，网速数字跟随方向箭头颜色，默认上传为粉色、下载为青蓝色。切换方案不改变底色或手动指定的单项颜色。任务栏按 Windows 任务栏明暗自动适配，详情和设置跟随「界面主题」。
 - **趋势图**可在 CPU、内存、GPU、磁盘和网络详情中分别选择近 30 秒、1 分钟、5 分钟、15 分钟、30 分钟或 1 小时。默认显示近 5 分钟，重启后会恢复近期记录。柱宽从第一条记录起保持不变，新柱从右侧进入，旧柱向左移动，未采样时留空。关闭 Windows 动画后直接更新。CPU、内存和 GPU 显示区间均值，网络和磁盘分别显示两个方向的区间峰值。
 - **GPU 详情**可在左上角切换显卡，菜单同时显示各卡负载。
 - **AI 详情**从任务栏额度打开时会选中对应的订阅。左上角可切换账号或查看「全部服务」。网关未提供账号标识时标注「服务商合计」。统计仅覆盖 Magpie 记录的用量，任务栏的备用 Token 读数和每日用量告警始终按全部服务统计。
@@ -133,4 +133,6 @@ cargo build --release --locked
 
 ## 许可协议
 
-本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** 协议发布（源代码可用协议，非 OSI 定义的开源协议）。非排除方（包括个人、企业与商业用途）可免费使用、修改、分发与再许可，但对排除方保留一切权利与文本数据挖掘（TDM）权利。详见 [LICENSE](LICENSE)。
+本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**，属于源代码可用协议，不符合 OSI 的开源定义。`NC` 指 No Capture，并非禁止商用。除协议界定的排除方外，个人和企业均可按协议免费使用、修改、分发、再许可和销售本软件。
+
+第 2 条按行为而非公司名称界定排除方，涵盖使用公开的第三方作品训练 AI 模型后，对合法研究或前沿模型访问施加不对等限制的情形。具体范围、例外及文本与数据挖掘（TDM）权利详见 [LICENSE](LICENSE)。
