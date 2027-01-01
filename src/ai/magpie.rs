@@ -211,7 +211,8 @@ impl GatewayUsage {
             && self.input.unwrap_or(0) == 0 && self.output.unwrap_or(0) == 0
             && self.cache_read.unwrap_or(0) == 0 && self.cache_write.unwrap_or(0) == 0
             && self.cost.unwrap_or(0.0) == 0.0 && self.models.is_empty()
-            && self.series.iter().all(|p| p.calls.unwrap_or(0) == 0 && p.tokens().unwrap_or(0) == 0)
+            && self.series.iter().all(|p| p.calls.unwrap_or(0) == 0 && p.input.unwrap_or(0) == 0
+                && p.output.unwrap_or(0) == 0 && p.cost.unwrap_or(0.0) == 0.0)
     }
 
     pub fn tokens(&self) -> Option<i64> {
@@ -1008,6 +1009,10 @@ mod tests {
         }, || day).unwrap();
         assert_eq!(empty.requested_day, Some(day));
         assert!(empty.is_empty());
+        for point in [r#"{"input":1}"#, r#"{"output":1}"#, r#"{"cost":0.4}"#] {
+            let data = format!(r#"{{"period":"today","calls":0,"series":[{point}]}}"#);
+            assert!(read_period_with(&request, |_| Ok(data.clone()), || day).is_err());
+        }
         let data = r#"{"period":"today","calls":3,"providers":[{"provider":"openrouter","calls":3}]}"#;
         assert!(read_period_with(&request, |_| Ok(data.into()), || day).is_ok());
         assert!(read_period_with(&request, |_| Ok(data.replace("openrouter", "cursor")), || day).is_err());

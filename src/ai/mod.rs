@@ -521,14 +521,19 @@ impl AiModule {
             } else {
                 (self.today_on(day), "今日")
             };
-            if let Some(tokens) = report.and_then(GatewayUsage::tokens) {
+            if let Some(report) = report {
+                let tokens = report.tokens().or_else(|| report.is_empty().then_some(0));
                 items.push(AiIndicator {
                     key: TOKEN_FALLBACK_KEY.into(),
                     name: format!("Magpie · {period} Token"),
                     label: "AI".into(),
-                    reading: format_count(tokens),
+                    reading: tokens.map(format_count).unwrap_or_else(|| "—".into()),
                     accent: PURPLE,
-                    hint: format!("Magpie {period} Token 用量，当前暂无可用订阅额度。"),
+                    hint: if tokens.is_some() {
+                        format!("Magpie {period} Token 用量，当前暂无可用订阅额度。")
+                    } else {
+                        format!("Magpie 未提供{period} Token 用量。")
+                    },
                     level: None,
                 });
             }
@@ -694,6 +699,27 @@ mod tests {
         *ai.pending.lock().unwrap() = Some(PollResult::Full(Instant::now(), snapshot));
         ai.on_poll_done();
         assert!(ai.missing_request(key).is_some());
+    }
+
+    #[test]
+    fn token_fallback_distinguishes_no_calls_from_unreported_tokens() {
+        let mut ai = AiModule::new();
+        let mut prefs = Prefs::default();
+        let day = Local::now().date_naive();
+        let empty = GatewayUsage { requested_day: Some(day), calls: Some(0), ..Default::default() };
+        ai.today = Some(empty.clone());
+        ai.week = Some(empty);
+        for period in [0, 1] {
+            prefs.token_fallback = period;
+            let items = ai.indicators_on(&prefs, day);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].key, TOKEN_FALLBACK_KEY);
+            assert_eq!(items[0].reading, "0");
+        }
+        ai.week.as_mut().unwrap().calls = Some(1);
+        assert_eq!(ai.indicators_on(&prefs, day)[0].reading, "—");
+        prefs.token_fallback = 2;
+        assert!(ai.indicators_on(&prefs, day).is_empty());
     }
 
     #[test]

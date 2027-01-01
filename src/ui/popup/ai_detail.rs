@@ -32,7 +32,7 @@ const TREND_H: f32 = HEADER_H + PLOT_TOP_GAP + PLOT_H + X_AXIS_H + CARD_BOTTOM_P
 enum Card<'a> {
     Accounts(Vec<Account<'a>>),
     Summary(&'a GatewayUsage),
-    Trend(&'a GatewayUsage),
+    Trend(&'a GatewayUsage, Option<f64>),
     Models(&'a [UsagePoint]),
     Empty { title: &'static str, state: UsageState<'a> },
     Message(&'a str, &'a str, bool),
@@ -41,8 +41,8 @@ enum Card<'a> {
 enum UsageState<'a> {
     Loading,
     Error(&'a str),
-    NoActivity,
-    NoModels,
+    Unavailable,
+    NoActivity { message: &'static str, period: Option<MagpiePeriod> },
 }
 
 struct Account<'a> {
@@ -112,9 +112,9 @@ impl Card<'_> {
                 let unpriced_h = if rep.unpriced.unwrap_or(0) > 0 { NOTE_H } else { 0.0 };
                 HEADER_H + TOTALS_H + ROW_H * detail_rows as f32 + unpriced_h + CARD_BOTTOM_PAD
             }
-            Self::Trend(rep) => if rep.series.is_empty() { EMPTY_H } else { TREND_H },
+            Self::Trend(_, Some(peak)) if *peak > 0.0 => TREND_H,
             Self::Models(models) => HEADER_H + MODEL_ROW_H * models.len() as f32 + CARD_BOTTOM_PAD,
-            Self::Empty { .. } => EMPTY_H,
+            Self::Trend(..) | Self::Empty { .. } => EMPTY_H,
             Self::Message(..) => MESSAGE_H,
         }
     }
@@ -155,10 +155,10 @@ fn cards<'a>(ai: &'a AiModule, prefs: &Prefs, section: &str) -> Vec<Card<'a>> {
         Some(service) => vec![Account::new(service, section, true)],
         None => ai.subscriptions().map(|s| Account::new(s, section, false)).collect(),
     };
-    if !accounts.is_empty() {
+    let has_accounts = !accounts.is_empty();
+    if has_accounts {
         cards.push(Card::Accounts(accounts));
-    }
-    if cards.is_empty() && ai.warnings.is_empty() {
+    } else if ai.warnings.is_empty() {
         cards.push(if ai.is_loading() {
             Card::Message("正在连接 Magpie…", "正在获取账号额度和用量数据。", false)
         } else {
@@ -172,7 +172,6 @@ fn cards<'a>(ai: &'a AiModule, prefs: &Prefs, section: &str) -> Vec<Card<'a>> {
 
     let request = ai.usage_request(section);
     let usage = ai.usage_for(&request);
-    let report = usage.filter(|r| !r.is_empty());
     let loading = ai.detail_loading(&request);
     let error = ai.detail_error(&request);
     let has_any_usage = usage.is_some()
@@ -183,38 +182,44 @@ fn cards<'a>(ai: &'a AiModule, prefs: &Prefs, section: &str) -> Vec<Card<'a>> {
         || loading
         || error.is_some();
 
-    if !has_any_usage {
+    if !has_any_usage && (!has_accounts || !ai.warnings.is_empty()) {
         return cards;
     }
+    let quiet = usage.is_some_and(GatewayUsage::is_empty);
+    let mut shortcut = quiet.then_some(request.period);
     for id in prefs.card_order(section) {
         if id == "account" || !prefs.card_visible(section, id) {
             continue;
         }
-        // Preserve the first visible period selector even when there is nothing to plot.
-        let Some(report) = report else {
-            let title = match id {
-                "trend" => "活动走势",
-                "models" => "模型用量",
-                _ => "Token 用量",
-            };
+        let (title, message) = match id {
+            "summary" => ("Token 用量", "0 Token · 0 次请求"),
+            "trend" => ("活动走势", "暂无走势数据"),
+            "models" => ("模型用量", "暂无模型明细"),
+            _ => continue,
+        };
+        // Loading or failure applies to the whole request, not each individual section.
+        let Some(report) = usage else {
             let state = if loading {
                 UsageState::Loading
             } else if let Some(message) = error {
                 UsageState::Error(message)
             } else {
-                UsageState::NoActivity
+                UsageState::Unavailable
             };
             cards.push(Card::Empty { title, state });
             break;
         };
         match id {
-            "summary" => cards.push(Card::Summary(report)),
-            "trend" => cards.push(Card::Trend(report)),
-            "models" if !report.models.is_empty() => cards.push(Card::Models(&report.models)),
-            "models" if !prefs.card_visible(section, "summary") && !prefs.card_visible(section, "trend") => {
-                cards.push(Card::Empty { title: "模型用量", state: UsageState::NoModels });
+            "summary" if !quiet => cards.push(Card::Summary(report)),
+            "trend" if !quiet => {
+                let peak = observed_peak(report.series.iter().filter_map(|p| metric_value(ai.active_metric, p)));
+                cards.push(Card::Trend(report, peak));
             }
-            _ => {}
+            "models" if !report.models.is_empty() => cards.push(Card::Models(&report.models)),
+            _ => cards.push(Card::Empty {
+                title,
+                state: UsageState::NoActivity { message, period: shortcut.take() },
+            }),
         }
     }
     cards
@@ -280,12 +285,12 @@ pub(super) fn draw_ai_detail(
         }
         match card {
             Card::Accounts(accounts) => ui.accounts(inner, &accounts, section),
-            Card::Empty { state, .. } => ui.empty(inner, request.period, state, hits),
+            Card::Empty { state, .. } => ui.empty(inner, state, hits),
             Card::Summary(report) => ui.summary(inner, report),
-            Card::Trend(report) => {
+            Card::Trend(report, peak) => {
                 // A leading chart uses both header slots for controls. Keep its scope visible
                 // even when the other usage sections have been hidden.
-                ui.trend(inner, ai.active_metric, report, scope.take().is_some(), charts);
+                ui.trend(inner, ai.active_metric, report, peak, scope.take().is_some(), charts);
             }
             Card::Models(models) => ui.models(inner, models),
             Card::Message(title, hint, is_warning) => {
@@ -580,24 +585,18 @@ impl Detail<'_> {
         }
     }
 
-    fn empty(
-        &self,
-        r: D2D_RECT_F,
-        period: MagpiePeriod,
-        state: UsageState<'_>,
-        hits: &mut Vec<PopupHit>,
-    ) {
+    fn empty(&self, r: D2D_RECT_F, state: UsageState<'_>, hits: &mut Vec<PopupHit>) {
         let row = rect(r.left, r.top + HEADER_H, width(r), EMPTY_H - HEADER_H);
         let (message, action) = match state {
             UsageState::Loading => ("正在加载用量…", None),
             UsageState::Error(error) => (error, None),
-            UsageState::NoModels => ("暂无模型明细", None),
-            UsageState::NoActivity => match period {
-                MagpiePeriod::Today => ("今天暂无用量", Some(("查看近 7 天", MagpiePeriod::Week))),
-                MagpiePeriod::Week => ("近 7 天暂无用量", Some(("查看近 30 天", MagpiePeriod::Month))),
-                MagpiePeriod::Month => ("近 30 天暂无用量", Some(("查看累计", MagpiePeriod::All))),
-                MagpiePeriod::All => ("暂无用量记录", None),
-            },
+            UsageState::Unavailable => ("用量暂不可用", None),
+            UsageState::NoActivity { message, period } => (message, match period {
+                Some(MagpiePeriod::Today) => Some(("查看近 7 天", MagpiePeriod::Week)),
+                Some(MagpiePeriod::Week) => Some(("查看近 30 天", MagpiePeriod::Month)),
+                Some(MagpiePeriod::Month) => Some(("查看累计", MagpiePeriod::All)),
+                _ => None,
+            }),
         };
         let mut end = row.right;
         if let Some((label, target)) = action {
@@ -714,13 +713,17 @@ impl Detail<'_> {
         r: D2D_RECT_F,
         metric: AiActivityMetric,
         report: &GatewayUsage,
+        peak: Option<f64>,
         show_scope: bool,
         charts: &mut ChartInput<'_>,
     ) {
-        let buckets = report.sorted_series();
-        let values: Vec<_> = buckets.iter().map(|pt| metric_value(metric, pt)).collect();
-        if !values.iter().any(Option::is_some) {
-            let message = if show_scope { format!("{}暂无数据", self.scope_label()) } else { "暂无数据".into() };
+        let Some(peak) = peak.filter(|&v| v > 0.0) else {
+            let value = match peak {
+                Some(_) if metric == AiActivityMetric::Cost && report.unpriced.unwrap_or(0) > 0 => "有请求未计价".into(),
+                Some(v) => format_metric_value(metric, v, true),
+                None => "暂无走势数据".into(),
+            };
+            let message = if show_scope { format!("{} · {value}", self.scope_label()) } else { value };
             draw_label(
                 self.gfx, self.family,
                 &message,
@@ -728,8 +731,10 @@ impl Detail<'_> {
                 D2D_RECT_F { top: r.top + HEADER_H, ..r }, hex_color(self.pal.muted),
             );
             return;
-        }
+        };
 
+        let buckets = report.sorted_series();
+        let values: Vec<_> = buckets.iter().map(|pt| metric_value(metric, pt)).collect();
         let bucket = report.bucket_kind();
         let hourly = bucket == "hour";
         let axis_label = match (show_scope, bucket) {
@@ -751,8 +756,6 @@ impl Detail<'_> {
             })
         });
 
-        let maximum = values.iter().flatten().copied().fold(0.0f64, f64::max);
-        let peak = if maximum > 0.0 { maximum } else { 1.0 };
         let plot_w = width(plot_rect).max(1.0);
 
         // Use each gridline as the vertical center of its label, including the two endpoints.
@@ -1046,10 +1049,9 @@ mod tests {
             });
         }
         let view = cards(&ai, &prefs, "ai:THIRD:43200:1");
-        assert_eq!(view.len(), 1);
-        let Card::Accounts(accounts) = &view[0]
+        let [Card::Accounts(accounts), Card::Empty { state: UsageState::Unavailable, .. }] = view.as_slice()
         else {
-            panic!("accounts card first");
+            panic!("an account without a usage report is not a zero-usage account");
         };
         assert_eq!(ai.subscriptions().map(Service::provider_name).collect::<Vec<_>>(), ["First", "Second", "Third"]);
         assert_eq!(provider_label(&ai, "ai:THIRD:43200:1").as_deref(), Some("Third"));
@@ -1108,7 +1110,7 @@ mod tests {
         let route = quota_windows(&ai.services[1])[0].key.clone();
         ai.sync_subscription_for_section(&route);
         assert!(matches!(cards(&ai, &prefs, &route).as_slice(),
-            [Card::Accounts(..), Card::Empty { .. }]));
+            [Card::Accounts(..), Card::Empty { state: UsageState::Unavailable, .. }]));
 
         let point = UsagePoint { input: Some(10), output: Some(3), ..Default::default() };
         ai.set_preview_report(&route, GatewayUsage {
@@ -1117,7 +1119,7 @@ mod tests {
         });
         let view = cards(&ai, &prefs, &route);
         let [Card::Accounts(accounts), Card::Summary(summary),
-            Card::Trend(trend), Card::Models(models)] = view.as_slice()
+            Card::Trend(trend, Some(13.0)), Card::Models(models)] = view.as_slice()
         else { panic!("expected all four scoped cards") };
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].primary.as_ref().unwrap().key, route);
@@ -1130,8 +1132,14 @@ mod tests {
         ai.active_subscription = Some(Subscription::Account(ai.services[0].selection_id()));
         assert_eq!(settings_target(&ai, &route), quota_windows(&ai.services[0])[0].key);
         ai.set_preview_report(&route, GatewayUsage { calls: Some(0), ..Default::default() });
-        assert!(matches!(cards(&ai, &prefs, &route).as_slice(),
-            [Card::Accounts(..), Card::Empty { .. }]));
+        assert!(matches!(cards(&ai, &prefs, &route).as_slice(), [
+            Card::Accounts(..),
+            Card::Empty { title: "Token 用量", state: UsageState::NoActivity {
+                message: "0 Token · 0 次请求", period: Some(MagpiePeriod::Week),
+            } },
+            Card::Empty { title: "活动走势", state: UsageState::NoActivity { period: None, .. } },
+            Card::Empty { title: "模型用量", state: UsageState::NoActivity { period: None, .. } },
+        ]));
         ai.active_subscription = Some(Subscription::All);
         assert_eq!(settings_target(&ai, &route), SOURCES_KEY);
         assert_eq!(provider_label(&ai, &route).as_deref(), Some(ALL_SERVICES));
@@ -1158,6 +1166,7 @@ mod tests {
                 UsagePoint {
                     input: Some(10),
                     output: Some(5),
+                    cost: Some(0.0),
                     ..Default::default()
                 };
                 7
@@ -1167,12 +1176,25 @@ mod tests {
         ai.set_preview_report(OVERVIEW, ai.week.clone().unwrap());
         assert!(matches!(
             cards(&ai, &prefs, OVERVIEW).as_slice(),
-            [Card::Accounts(..), Card::Summary(..), Card::Trend(..)]
+            [Card::Accounts(..), Card::Summary(..), Card::Trend(..), Card::Empty {
+                title: "模型用量", state: UsageState::NoActivity { message: "暂无模型明细", period: None },
+            }]
         ));
         prefs.move_card(OVERVIEW, "trend", "summary", false);
         assert!(matches!(cards(&ai, &prefs, OVERVIEW)[1], Card::Trend(..)));
         prefs.toggle_card(OVERVIEW, "summary");
-        assert_eq!(cards(&ai, &prefs, OVERVIEW).len(), 2);
+        assert_eq!(cards(&ai, &prefs, OVERVIEW).len(), 3);
+        prefs.toggle_card(OVERVIEW, "models");
+        for (metric, expected, height) in [
+            (AiActivityMetric::Cost, Some(0.0), EMPTY_H),
+            (AiActivityMetric::Speed, None, EMPTY_H),
+            (AiActivityMetric::Tokens, Some(15.0), TREND_H),
+        ] {
+            ai.active_metric = metric;
+            let view = cards(&ai, &prefs, OVERVIEW);
+            assert!(matches!(view.as_slice(), [Card::Accounts(..), Card::Trend(_, peak)] if *peak == expected));
+            assert_eq!(view[1].height(), height);
+        }
     }
 
     #[test]
@@ -1202,6 +1224,9 @@ mod tests {
                 <= inner);
         }
         assert!(measure_ui_text(&gfx, None, "部分请求未计价，估算费用不完整。", 10.5, DWRITE_FONT_WEIGHT_NORMAL, NOTE_H) <= inner);
+        let zero = measure_ui_text(&gfx, None, "0 Token · 0 次请求", 11.5, DWRITE_FONT_WEIGHT_NORMAL, 30.0);
+        let link = measure_ui_text(&gfx, None, "查看近 30 天", 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0) + 22.0;
+        assert!(zero + 6.0 + link <= 244.0 - 2.0 * CARD_PAD - 4.0);
     }
 
     #[test]
