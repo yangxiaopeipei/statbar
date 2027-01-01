@@ -520,10 +520,11 @@ impl SettingsWindow {
                 std::mem::size_of::<i32>() as u32,
             );
             let dpi = GetDpiForWindow(self.hwnd);
-            // The caption follows the settings theme; the taskbar can have the opposite background.
-            for (kind, metric, light_bg) in [
-                (ICON_SMALL, SM_CXSMICON, light),
-                (ICON_BIG, SM_CXICON, crate::theme::system_taskbar_light()),
+            // Windows can use either icon size on the taskbar, independently of the caption theme.
+            let light_bg = crate::theme::system_taskbar_light();
+            for (kind, metric) in [
+                (ICON_SMALL, SM_CXSMICON),
+                (ICON_BIG, SM_CXICON),
             ] {
                 let size = GetSystemMetricsForDpi(metric, dpi);
                 if let Some(icon) = super::tray::load_brand_icon(light_bg, size) {
@@ -1451,7 +1452,13 @@ impl SettingsWindow {
         self.tooltips.clear();
         self.all_body_focus.clear();
 
-        let pal = palette_with_scheme(prefs.theme_mode, prefs.color_scheme);
+        let ui_light = is_light(prefs.theme_mode);
+        let high_contrast = crate::theme::system_high_contrast();
+        let pal = if high_contrast {
+            palette_with_scheme(prefs.theme_mode, prefs.color_scheme)
+        } else {
+            crate::theme::scheme(prefs.color_scheme).settings_palette(ui_light)
+        };
         let light = crate::theme::system_taskbar_light();
         let preview_height = self.preview_height.unwrap_or(42.0);
         let mut desired_edit: Option<(EditPurpose, D2D_RECT_F, String)> = None;
@@ -1530,7 +1537,7 @@ impl SettingsWindow {
 
             // Brand header aligned horizontally with the rail icon grid and vertically with the right header
             let brand_emblem_rect = D2D_RECT_F { left: RAIL_ICON_X - 12.0, top: 14.0, right: RAIL_ICON_X + 12.0, bottom: 38.0 };
-            draw_brand_emblem(g, is_light(prefs.theme_mode), brand_emblem_rect);
+            draw_brand_emblem(g, ui_light, brand_emblem_rect);
             draw_text_line(
                 g,
                 family,
@@ -1650,7 +1657,12 @@ impl SettingsWindow {
                 let chosen = selected.as_deref() == Some(item.key.as_str());
                 let shown = prefs.shown(&item.key);
                 let icon = item_icon(&item.key, &item.title);
-                let selected_fg = button::segment(g, &pal, select_rect, chosen);
+                let selected_fg = draw_rail_selection(g, &pal, select_rect, chosen);
+                if self.rail_dragging && !chosen && !high_contrast
+                    && self.rail_drag_key.as_deref() == Some(item.key.as_str())
+                {
+                    reorder::draw_source(g, &pal, select_rect);
+                }
                 let badge_hex = if chosen { selected_fg } else { pal.muted };
                 reorder::draw_grip(g, badge_hex, select_rect);
                 let icon_box = D2D_RECT_F {
@@ -1673,7 +1685,7 @@ impl SettingsWindow {
                 );
 
                 // Toggle switch on right
-                draw_toggle(g, &pal, tog_rect, shown);
+                draw_settings_toggle(g, &pal, tog_rect, shown);
                 if let Some(rect) = clip_rect(toggle_hit, list_clip) {
                     hits.push(HitRegion { rect, action: SettingsAction::ToggleItem(item.key.clone()) });
                 }
@@ -2900,8 +2912,14 @@ fn draw_item_settings_page(
                 prefs.network_arrow_weight.clamp(0, 2) as usize, x, y, w, hits,
                 |i| SettingsAction::SetNetworkArrowWeight(i as i32),
             );
+        }
+        let tint_speed = crate::theme::scheme(prefs.color_scheme).id == crate::theme::PRISM
+            && !crate::theme::system_high_contrast();
+        if !prefs.hide_network_arrows || tint_speed {
+            let label = if prefs.hide_network_arrows { "网速颜色" }
+                else if tint_speed { "网速与箭头颜色" } else { "箭头颜色" };
             y = draw_choice_setting(
-                g, family, pal, "箭头颜色", &["自动", "素色", "自选"],
+                g, family, pal, label, &["自动", "素色", "自选"],
                 prefs.network_arrow_color_mode.clamp(0, 2) as usize, x, y, w, hits,
                 |i| SettingsAction::SetNetworkArrowColorMode(i as i32),
             );
@@ -3717,6 +3735,17 @@ fn section_label(g: &Graphics, family: Option<&str>, pal: &Palette, text: &str, 
     row.bottom + 4.0
 }
 
+fn draw_rail_selection(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, selected: bool) -> &'static str {
+    let fg = button::segment(g, pal, rect, selected);
+    if selected && !crate::theme::system_high_contrast() {
+        // The gutter stays clear of both the drag grip and the keyboard focus outline.
+        let mid = (rect.top + rect.bottom) * 0.5;
+        let mark = D2D_RECT_F { left: rect.left - 7.0, right: rect.left - 4.0, top: mid - 9.0, bottom: mid + 9.0 };
+        fill_round(g, mark, 1.5, hex_color(pal.selected_border));
+    }
+    fg
+}
+
 fn draw_rail_cat(
     g: &Graphics,
     family: Option<&str>,
@@ -3726,7 +3755,7 @@ fn draw_rail_cat(
     name: &str,
     selected: bool,
 ) {
-    let fg = button::segment(g, pal, rect, selected);
+    let fg = draw_rail_selection(g, pal, rect, selected);
     let badge_hex = if selected { fg } else { pal.muted };
     let badge = D2D_RECT_F {
         left: RAIL_ICON_X - 12.0,
@@ -3791,17 +3820,28 @@ fn draw_reset_button(
     }
 }
 
+fn draw_settings_toggle(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, on: bool) {
+    if on && !crate::theme::system_high_contrast() {
+        paint_toggle(g, rect, on, pal.accent, pal.selected_border, pal.input);
+    } else {
+        draw_toggle(g, pal, rect, on);
+    }
+}
+
 pub(super) fn draw_toggle(g: &Graphics, pal: &Palette, rect: D2D_RECT_F, on: bool) {
-    let (selected_bg, selected_fg) = selected_colors(pal);
+    let (track, ink) = if on { selected_colors(pal) } else { (pal.input, pal.muted) };
+    paint_toggle(g, rect, on, track, ink, ink);
+}
+
+fn paint_toggle(g: &Graphics, rect: D2D_RECT_F, on: bool, track: &str, edge: &str, thumb: &str) {
     let h = rect.bottom - rect.top;
     let r = h * 0.5;
-    fill_round(g, rect, r, hex_color(if on { selected_bg } else { pal.input }));
-    let edge = if on { selected_fg } else { pal.muted };
+    fill_round(g, rect, r, hex_color(track));
     stroke_round(g, rect, r, hex_color(edge));
     let knob = (h - 6.0).max(9.0);
     let kx = if on { rect.right - knob - 3.0 } else { rect.left + 3.0 };
     let kr = D2D_RECT_F { left: kx, top: rect.top + 3.0, right: kx + knob, bottom: rect.top + 3.0 + knob };
-    fill_round(g, kr, knob * 0.5, hex_color(edge));
+    fill_round(g, kr, knob * 0.5, hex_color(thumb));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3876,7 +3916,7 @@ fn draw_toggle_setting(
     draw_wrapped_text(g, family, name, 13.0,
         D2D_RECT_F { left: x, top: y, right: tog.left - CONTROL_GAP, bottom: y + ROW_H }, pal.ink);
     let hit = expand_y(tog, 5.0);
-    draw_toggle(g, pal, tog, on);
+    draw_settings_toggle(g, pal, tog, on);
     hits.push(HitRegion { rect: hit, action });
 }
 
@@ -4510,6 +4550,24 @@ mod tests {
                         page, a.action, a.rect, b.action, b.rect
                     );
                 }
+            }
+        }
+        // Hiding the arrows must not strand custom colors on tinted speed readings.
+        win.select_page(Some("system:NET".into()), &prefs);
+        for scheme in &SCHEMES {
+            prefs.color_scheme = scheme.id;
+            for (hide, mode) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
+                prefs.hide_network_arrows = hide;
+                prefs.network_mode = mode;
+                win.paint(dc, &gfx, &items, &prefs, &weather, &ai, &power, &update);
+                let has = |action| win.all_body_focus.iter().any(|(_, target)| {
+                    matches!(target, input::Target::Button(a) if a == &action)
+                });
+                let colors = !hide || (scheme.id == crate::theme::PRISM && !crate::theme::system_high_contrast());
+                assert_eq!(has(SettingsAction::SetNetworkArrowWeight(0)), !hide);
+                assert_eq!(has(SettingsAction::SetNetworkArrowColorMode(1)), colors);
+                assert_eq!(has(SettingsAction::SetNetworkUpColor(1)), colors && mode != 1);
+                assert_eq!(has(SettingsAction::SetNetworkDownColor(1)), colors && mode != 2);
             }
         }
         unsafe {

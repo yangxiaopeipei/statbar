@@ -4,7 +4,7 @@ use crate::config::{MeterKind, MeterStyle, Prefs, PALETTE_COLORS};
 use crate::theme::rgb_contrast as contrast;
 use crate::theme::{
     hex_color, hex_with_alpha, scheme, strip_ink, system_contrast_colors, Scheme, BLUE, CORAL,
-    DARK_PALETTE, DEFAULT_SCHEME, GOLD, PINK, WHITE,
+    DARK_PALETTE, DEFAULT_SCHEME, GOLD, PINK, PRISM, WHITE,
 };
 use crate::ui::Graphics;
 use crate::weather::describe_code;
@@ -287,7 +287,19 @@ pub(super) struct StripColors {
     pub muted: D2D1_COLOR_F,
     scheme: &'static Scheme,
     highlight: Option<D2D1_COLOR_F>,
-    ring_alpha: f32,
+    ring_track: D2D1_COLOR_F,
+    tint_text: bool,
+}
+
+impl StripColors {
+    fn surface(self) -> D2D1_COLOR_F {
+        self.highlight.map_or(self.bg, |t| blend(self.bg, t, t.a))
+    }
+
+    fn label_ink(self, accent: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        // A custom swatch suitable for a mark may be too faint for small text.
+        chart_label_ink(accent, self.surface())
+    }
 }
 
 pub(super) fn strip_colors(id: i32, light: bool, hovered: bool, active: bool) -> StripColors {
@@ -301,40 +313,42 @@ pub(super) fn strip_colors(id: i32, light: bool, hovered: bool, active: bool) ->
         return StripColors {
             scheme,
             highlight: None,
-            ring_alpha: 1.0,
+            ring_track: hex_color(bg),
+            tint_text: false,
             bg: hex_color(bg),
             ink: hex_color(fg),
             muted: hex_color(fg),
         };
     }
     let pal = scheme.palette(light);
-    let (ink, muted) = if pal.legacy_colors {
-        let ink = strip_ink(WHITE, light);
-        (hex_color(ink), hex_with_alpha(ink, if light { 0.78 } else { 0.82 }))
-    } else {
-        (hex_color(pal.ink), hex_color(pal.muted))
-    };
-    let highlight = (hovered || active).then(|| match (light, pal.legacy_colors) {
-        (true, true) => hex_with_alpha("#000000", if active { 0.14 } else { 0.08 }),
-        (false, true) => hex_with_alpha("#FFFFFF", if active { 0.16 } else { 0.09 }),
-        (true, false) => hex_with_alpha(pal.accent, if active { 0.08 } else { 0.045 }),
-        (false, false) => hex_with_alpha(pal.accent, if active { 0.14 } else { 0.08 }),
+    let highlight = (hovered || active).then(|| {
+        let alpha = match (light, active) {
+            (true, false) => 0.045,
+            (false, true) => 0.14,
+            _ => 0.08,
+        };
+        hex_with_alpha(pal.ink, alpha)
     });
     // The selection tint already darkens a light taskbar. Keep the ring track pale.
-    let ring_alpha = match (light, pal.legacy_colors) {
-        (true, true) => 0.22,
-        (false, true) => 0.25,
-        (true, false) if active => 0.11,
+    let ring_alpha = match (light, active) {
+        (true, true) => 0.11,
         (true, false) => 0.15,
-        (false, false) => 0.23,
+        (false, _) => 0.23,
+    };
+    let tint_text = scheme.id == PRISM;
+    let (ink, muted) = match (tint_text, light) {
+        (true, false) => ("#FFFFFF", "#C0D1EA"),
+        (true, true) => ("#020408", "#364962"),
+        _ => (pal.ink, pal.muted),
     };
     StripColors {
         scheme,
         highlight,
-        ring_alpha,
+        ring_track: hex_with_alpha(pal.ink, ring_alpha),
+        tint_text,
         bg: hex_color(pal.preview_bg),
-        ink,
-        muted,
+        ink: hex_color(ink),
+        muted: hex_color(muted),
     }
 }
 
@@ -513,6 +527,11 @@ pub fn draw_band_cell_with_style(
     });
 }
 
+fn light_gauge_track(style: &MeterStyle, prefs: &Prefs, light: bool) -> bool {
+    // A dark bar or pie needs a bright fill even when its label sits on a light taskbar.
+    light && (style.kind() == MeterKind::Ring || !prefs.dark_gauge_track)
+}
+
 fn gauge_accent(
     style: &MeterStyle,
     base: &'static str,
@@ -521,29 +540,25 @@ fn gauge_accent(
     prefs: &Prefs,
     light: bool,
 ) -> &'static str {
-    // A dark bar or pie track needs a bright fill even on a light taskbar.
-    let light_fill = light && (style.kind() == MeterKind::Ring || !prefs.dark_gauge_track);
     if let Some(color) = style.explicit_color() {
-        return strip_ink(color, light_fill);
+        return strip_ink(color, light);
     }
     let scheme = scheme(prefs.color_scheme);
-    let pal = scheme.palette(light_fill);
-    if !pal.legacy_colors {
-        // Power sources reuse the GPU and disk keys for low and critical battery levels.
-        if key.starts_with("power:") {
-            match base {
-                CORAL => return pal.danger,
-                GOLD => return pal.warning,
-                _ => {}
-            }
-        } else if key.starts_with("ai:") {
-            if let Some(value) = percent {
-                let remaining = if prefs.show_used_quota { 100.0 - value } else { value };
-                return scheme.strip_quota(light_fill, remaining);
-            }
+    let pal = scheme.palette(light);
+    // Power sources reuse the GPU and disk keys for low and critical battery levels.
+    if key.starts_with("power:") {
+        match base {
+            CORAL => return pal.danger,
+            GOLD => return pal.warning,
+            _ => {}
+        }
+    } else if key.starts_with("ai:") {
+        if let Some(value) = percent {
+            let remaining = if prefs.show_used_quota { 100.0 - value } else { value };
+            return pal.quota_color(remaining);
         }
     }
-    scheme.strip_accent(base, light_fill)
+    scheme.strip_accent(base, light)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,8 +600,11 @@ fn draw_gauge(
     } else {
         colors.ink
     };
+    let accent_for = |light| gauge_accent(style, accent, key, percent, prefs, light);
     let caption_color = if kind == MeterKind::Text && style.explicit_color().is_some() {
-        D2D1_COLOR_F { a: colors.muted.a, ..read_color }
+        read_color
+    } else if colors.tint_text {
+        colors.label_ink(hex_color(accent_for(light)))
     } else {
         colors.muted
     };
@@ -599,7 +617,7 @@ fn draw_gauge(
         draw_meter_on(
             gfx,
             style,
-            gauge_accent(style, accent, key, percent, prefs, light),
+            accent_for(light_gauge_track(style, prefs, light)),
             percent,
             gx,
             gy,
@@ -708,7 +726,7 @@ fn draw_gauge(
         if horizontal_stacked(gh, row, h) && gw.min(gh) >= MIN_MARK {
             let top = y + (h - row - HORIZ_GAP - gh) * 0.5;
             if label_only && !missing && gfx.measure_text_width(label, &fmt) <= text_w {
-                draw_caption(gfx, &fmt, label, colors.muted, tx, top, text_w, row);
+                draw_caption(gfx, &fmt, label, caption_color, tx, top, text_w, row);
             } else {
                 draw_value(tx, top, text_w, row);
             }
@@ -733,7 +751,7 @@ fn draw_gauge(
         tx
     };
     if label_only && !missing && gfx.measure_text_width(label, &fmt) <= words {
-        draw_caption(gfx, &fmt, label, colors.muted, text_left, y, words, h);
+        draw_caption(gfx, &fmt, label, caption_color, text_left, y, words, h);
     } else {
         draw_value(text_left, y, words, h);
     }
@@ -1071,7 +1089,7 @@ fn draw_network_row(
     arrow_h: f32,
     arrow_gap: f32,
     arrow_color: D2D1_COLOR_F,
-    text_color: D2D1_COLOR_F,
+    colors: StripColors,
     x: f32,
     y: f32,
     w: f32,
@@ -1100,7 +1118,7 @@ fn draw_network_row(
         fmt,
         value,
         val_w_needed,
-        text_color,
+        if colors.tint_text { colors.label_ink(arrow_color) } else { colors.ink },
         vx,
         y,
         vw,
@@ -1160,7 +1178,7 @@ fn draw_network_cell(
             arrow_h,
             arrow_gap,
             up_color,
-            colors.ink,
+            colors,
             tx,
             mid - row,
             tw,
@@ -1179,7 +1197,7 @@ fn draw_network_cell(
             arrow_h,
             arrow_gap,
             down_color,
-            colors.ink,
+            colors,
             tx,
             mid,
             tw,
@@ -1215,7 +1233,7 @@ fn draw_network_cell(
             arrow_h,
             arrow_gap,
             arrow_color,
-            colors.ink,
+            colors,
             tx,
             y,
             tw,
@@ -1225,7 +1243,7 @@ fn draw_network_cell(
     }
 }
 
-pub(super) fn blend(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+pub(crate) fn blend(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     let lerp = |u, v| u + (v - u) * t;
     D2D1_COLOR_F {
         r: lerp(a.r, b.r),
@@ -1233,6 +1251,11 @@ pub(super) fn blend(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
         b: lerp(a.b, b.b),
         a: 1.0,
     }
+}
+
+// Allow a small margin above the text and mark thresholds for 8-bit channel rounding.
+pub(crate) fn chart_label_ink(mark: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    contrasting_ink(mark, bg, 4.55)
 }
 
 fn contrasting_ink(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F, min: f32) -> D2D1_COLOR_F {
@@ -1271,17 +1294,17 @@ fn meter_fraction(value: Option<f64>) -> Option<f32> {
 
 // The shell is transparent: keep the original tint and translucent track instead of a card outline.
 fn strip_meter_colors(
-    kind: MeterKind,
+    style: &MeterStyle,
     accent: &str,
     light: bool,
     dark: bool,
     colors: StripColors,
 ) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
-    let legacy_pie = kind == MeterKind::Pie && colors.scheme.light.legacy_colors;
+    let kind = style.kind();
     let (mut track, edge) = match (light, dark) {
         (true, true) => (hex_color("#D61F2023"), hex_color("#CF202125")),
         (true, false) => (
-            hex_with_alpha("#1E2430", if legacy_pie { 0.14 } else { 0.08 }),
+            hex_with_alpha("#1E2430", 0.08),
             if kind == MeterKind::Pie {
                 hex_color("#727984")
             } else {
@@ -1311,9 +1334,14 @@ fn strip_meter_colors(
         edge
     };
     if kind == MeterKind::Ring {
-        track = hex_with_alpha(accent, colors.ring_alpha);
+        track = colors.ring_track;
     }
-    (track, hex_color(accent), edge)
+    let mut fill = hex_color(accent);
+    if style.explicit_color().is_none() {
+        // Only adjust automatic marks that need it on the composited taskbar track.
+        fill = contrasting_ink(fill, blend(colors.surface(), track, track.a), 3.05);
+    }
+    (track, fill, edge)
 }
 
 pub fn draw_strip_sample(
@@ -1325,7 +1353,7 @@ pub fn draw_strip_sample(
     light: bool,
 ) {
     let colors = strip_colors(prefs.color_scheme, light, false, false);
-    let accent = gauge_accent(style, base, "", None, prefs, light);
+    let accent = gauge_accent(style, base, "", None, prefs, light_gauge_track(style, prefs, light));
     draw_meter_on(
         gfx,
         style,
@@ -1406,7 +1434,7 @@ fn draw_meter_on(
     let (track, fill, edge) = if system.is_some() {
         (surface, ink, ink)
     } else if let Some(light) = classic {
-        strip_meter_colors(style.kind(), accent, light, dark_track, colors)
+        strip_meter_colors(style, accent, light, dark_track, colors)
     } else {
         let raw_track = raw_meter_track(dark_track, surface, ink);
         let edge = contrasting_ink(ink, surface, 3.0);
@@ -1622,9 +1650,9 @@ mod tests {
     }
 
     #[test]
-    fn new_schemes_distinguish_alerts_from_hardware_and_follow_remaining_quota() {
+    fn schemes_distinguish_alerts_from_hardware_and_follow_remaining_quota() {
         let style = MeterStyle::default();
-        for s in SCHEMES.iter().filter(|s| !s.light.legacy_colors) {
+        for s in &SCHEMES {
             let mut prefs = Prefs::default();
             prefs.color_scheme = s.id;
             for light in [false, true] {
@@ -1649,26 +1677,44 @@ mod tests {
     }
 
     #[test]
-    fn new_taskbar_meters_contrast_with_the_composited_track() {
+    fn taskbar_meters_contrast_with_shared_composited_tracks() {
         if system_contrast_colors().is_some() {
             return;
         }
-        for s in SCHEMES.iter().filter(|s| !s.light.legacy_colors) {
+        for s in &SCHEMES {
             for light in [true, false] {
                 for (hover, active) in [(false, false), (true, false), (true, true)] {
                     let colors = strip_colors(s.id, light, hover, active);
-                    let bg = colors.highlight.map_or(colors.bg, |t| blend(colors.bg, t, t.a));
+                    let base = strip_colors(DEFAULT_SCHEME, light, hover, active);
+                    assert_eq!(colors.bg, base.bg);
+                    assert_eq!(colors.highlight, base.highlight);
+                    let bg = colors.surface();
                     assert!(contrast(colors.ink, bg) >= 4.5);
                     assert!(contrast(colors.muted, bg) >= 4.5);
+                    if s.id == PRISM {
+                        let pal = s.palette(light);
+                        for ink in pal.series().into_iter().chain([pal.danger, pal.warning, pal.quota_low]) {
+                            let mark = hex_color(ink);
+                            assert!(contrast(mark, bg) >= 3.0, "{ink} mark on {}", pal.preview_bg);
+                            assert!(contrast(colors.label_ink(mark), bg) >= 4.5, "{ink} label on {}", pal.preview_bg);
+                        }
+                    }
                     for dark in [true, false] {
                         for kind in [MeterKind::Ring, MeterKind::Pie, MeterKind::Column, MeterKind::Horizontal] {
                             let light_fill = light && (kind == MeterKind::Ring || !dark);
                             let pal = s.palette(light_fill);
-                            let accents = crate::theme::SERIES_KEYS.map(|key| s.strip_accent(key, light_fill));
-                            for color in accents.into_iter().chain([pal.danger, pal.warning, pal.quota_low]) {
-                                let (track, fill, _) = strip_meter_colors(kind, color, light, dark, colors);
+                            let style = MeterStyle { shape: kind as i32, ..Default::default() };
+                            let (base_track, _, _) = strip_meter_colors(&style, BLUE, light, dark, base);
+                            let check = |color| {
+                                let (track, fill, _) = strip_meter_colors(&style, color, light, dark, colors);
+                                assert_eq!(track, base_track);
                                 assert!(contrast(fill, blend(bg, track, track.a)) >= 3.0,
                                     "{} {kind:?} {color} light={light} dark_track={dark} active={active}", s.name);
+                                fill
+                            };
+                            crate::theme::assert_series_separation(pal.series().map(check));
+                            for color in [pal.danger, pal.warning, pal.quota_low] {
+                                check(color);
                             }
                         }
                     }
@@ -1713,7 +1759,8 @@ mod tests {
         ] {
             for dark in [false, true] {
                 for kind in [MeterKind::Column, MeterKind::Horizontal] {
-                    let (_, _, edge) = strip_meter_colors(kind, BLUE, light, dark, strip_colors(0, light, false, false));
+                    let style = MeterStyle { shape: kind as i32, ..Default::default() };
+                    let (_, _, edge) = strip_meter_colors(&style, BLUE, light, dark, strip_colors(0, light, false, false));
                     assert!(contrast(edge, hex_color(bg)) >= 3.0);
                 }
             }
@@ -1721,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_strip_colors_keep_their_tints_when_classic_changes() {
+    fn explicit_strip_colors_keep_their_tints_on_light_and_dark_tracks() {
         if system_contrast_colors().is_some() {
             return;
         }
@@ -1734,8 +1781,9 @@ mod tests {
                     for (index, base) in PALETTE_COLORS.iter().enumerate().skip(1) {
                         let base = base.unwrap();
                         let style = MeterStyle { shape: kind as i32, palette: index as i32, ..Default::default() };
-                        let accent = gauge_accent(&style, BLUE, "system:CPU", None, &prefs, light);
-                        let (track, fill, _) = strip_meter_colors(kind, accent, light, dark, strip_colors(0, light, false, false));
+                        let fill_light = light_gauge_track(&style, &prefs, light);
+                        let accent = gauge_accent(&style, BLUE, "system:CPU", None, &prefs, fill_light);
+                        let (track, fill, _) = strip_meter_colors(&style, accent, light, dark, strip_colors(0, light, false, false));
                         if dark && kind == MeterKind::Column {
                             assert_eq!(track.a, 1.0);
                             assert!(contrast(track, hex_color("#FFFFFF")) >= 3.0);
@@ -1834,9 +1882,9 @@ mod tests {
                     contrast(down, bg) >= 3.0,
                     "down light={light} scheme={scheme}"
                 );
-                if scheme != 3 {
-                    assert_ne!(up, down);
-                }
+                assert_ne!(up, down);
+                assert_eq!(up, hex_color(choice.palette(light).chart_pink));
+                assert_eq!(down, hex_color(choice.palette(light).chart_blue));
                 // Monochrome mode matches taskbar ink.
                 prefs.network_arrow_color_mode = 1;
                 assert_eq!(
@@ -1913,18 +1961,36 @@ mod tests {
                 draw_strip_item(g, &item, prefs, 0.0, 0.0, cell_w, h as f32, true, false, false, 0.0);
             })
             .unwrap();
-            // Compare solid arrow pixels, ignoring antialiased edges and numeric text.
-            let up_ink = crate::color_ref(selected.strip_accent(PINK, true));
-            let down_ink = crate::color_ref(selected.strip_accent(BLUE, true));
+            // Prism tints both arrows (raw series color) and speed text (label_ink).
+            let arrow_end = (NET_PAD + network_arrow_metrics(prefs.font_size as f32).0) as i32;
+            let colors = strip_colors(prefs.color_scheme, true, false, false);
+            let up_raw = hex_color(selected.strip_accent(PINK, true));
+            let down_raw = hex_color(selected.strip_accent(BLUE, true));
+            let color_ref_d2d = |c: D2D1_COLOR_F| {
+                let (r, g, b) = (
+                    (c.r.clamp(0.0, 1.0) * 255.0).round() as u32,
+                    (c.g.clamp(0.0, 1.0) * 255.0).round() as u32,
+                    (c.b.clamp(0.0, 1.0) * 255.0).round() as u32,
+                );
+                windows::Win32::Foundation::COLORREF(r | (g << 8) | (b << 16))
+            };
+            let up_ink = color_ref_d2d(up_raw);
+            let down_ink = color_ref_d2d(down_raw);
+            let up_text = color_ref_d2d(colors.label_ink(up_raw));
+            let down_text = color_ref_d2d(colors.label_ink(down_raw));
             let mut up_bounds = (i32::MAX, i32::MIN);
             let mut down_bounds = (i32::MAX, i32::MIN);
+            let mut tinted = [false; 2];
             for py in 0..h {
+                let up_row = prefs.network_mode == 2 || (prefs.network_mode == 0 && py < h / 2);
                 for px in 0..w {
                     let c = unsafe { GetPixel(dc, px, py) };
-                    if py < h / 2 && c == up_ink {
+                    if px >= arrow_end {
+                        tinted[usize::from(!up_row)] |= c == if up_row { up_text } else { down_text };
+                    } else if up_row && c == up_ink {
                         up_bounds.0 = up_bounds.0.min(px);
                         up_bounds.1 = up_bounds.1.max(px);
-                    } else if py >= h / 2 && c == down_ink {
+                    } else if !up_row && c == down_ink {
                         down_bounds.0 = down_bounds.0.min(px);
                         down_bounds.1 = down_bounds.1.max(px);
                     }
@@ -1935,6 +2001,8 @@ mod tests {
                 let _ = DeleteObject(HGDIOBJ(bmp.0));
                 let _ = DeleteDC(dc);
             }
+            let prism = selected.id == PRISM;
+            assert_eq!(tinted, [prism && prefs.network_mode != 1, prism && prefs.network_mode != 2]);
             (up_bounds, down_bounds)
         };
 
@@ -1947,6 +2015,12 @@ mod tests {
             assert_eq!(up1, down1, "up and down arrows must align vertically");
             assert_eq!(up1, up2, "up arrow must not move when speed text changes");
             assert_eq!(down1, down2, "down arrow must not move when speed text changes");
+        }
+        prefs.color_scheme = PRISM;
+        prefs.hide_network_arrows = true;
+        for mode in 0..=2 {
+            prefs.network_mode = mode;
+            render_arrow_xs(&prefs, "88KB/s", "88MB/s");
         }
     }
 
@@ -2009,18 +2083,21 @@ mod tests {
             draw_strip_item(g, &item, &prefs, 0.0, 0.0, cell_w, bar_h, true, false, false, 0.0);
         })
         .unwrap();
-        // Mint bar fill has G noticeably higher than R; dark text pixels sit strictly above it.
+        // Light taskbar, dark bar track: the caption needs the darker battery tint.
+        let label = crate::color_ref(LIGHT_PALETTE.chart_mint);
+        let fill = crate::color_ref(DARK_PALETTE.chart_mint);
+        let reading = crate::color_ref("#020408");
         let mut min_bar_y = i32::MAX;
+        let mut min_label_y = i32::MAX;
         let mut min_ink_y = i32::MAX;
         for py in 0..h {
             for px in 0..w {
-                let c = unsafe { GetPixel(dc, px, py).0 };
-                let r = (c & 0xFF) as i32;
-                let g = ((c >> 8) & 0xFF) as i32;
-                let b = ((c >> 16) & 0xFF) as i32;
-                if g > r + 40 {
+                let c = unsafe { GetPixel(dc, px, py) };
+                if c == fill {
                     min_bar_y = min_bar_y.min(py);
-                } else if r < 100 && g < 100 && b < 100 {
+                } else if c == label {
+                    min_label_y = min_label_y.min(py);
+                } else if c == reading {
                     min_ink_y = min_ink_y.min(py);
                 }
             }
@@ -2031,6 +2108,7 @@ mod tests {
             let _ = DeleteDC(dc);
         }
         assert!(min_bar_y < h, "horizontal bar fill must render");
-        assert!(min_ink_y < min_bar_y, "label+value text must sit above horizontal bar");
+        assert!(min_label_y < min_bar_y, "label must use the taskbar tint above the bar");
+        assert!(min_ink_y < min_bar_y, "value must sit above the horizontal bar");
     }
 }

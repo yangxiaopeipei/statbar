@@ -240,7 +240,7 @@ pub(super) fn draw(
                 SettingsAction::ToggleCustomService(key.into())
             }
         };
-        draw_toggle(g, pal, toggle, item.enabled(prefs));
+        draw_settings_toggle(g, pal, toggle, item.enabled(prefs));
         hits.push(HitRegion { rect: expand_y(toggle, 5.0), action });
         row += height;
     }

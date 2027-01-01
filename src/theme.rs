@@ -15,7 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 mod schemes;
-pub use schemes::{scheme, Scheme, DEFAULT_SCHEME, SCHEMES};
+pub use schemes::{scheme, Scheme, DEFAULT_SCHEME, PRISM, SCHEMES};
+use schemes::{PRISM_DARK, PRISM_LIGHT};
 
 // Existing metric/color-choice keys; resolved independently of the semantic roles below.
 pub const BLUE: &str = "#65C5FF";
@@ -52,7 +53,6 @@ pub struct Palette {
     pub quota_low: &'static str,
     pub warm: &'static str,
     pub history_opacity: f32,
-    pub legacy_colors: bool,
     pub chart_blue: &'static str,
     pub chart_pink: &'static str,
     pub chart_amber: &'static str,
@@ -68,44 +68,6 @@ pub struct Palette {
 type Series = [&'static str; 6];
 pub(crate) const SERIES_KEYS: Series = [BLUE, PINK, GOLD, MINT, PURPLE, CORAL];
 
-struct DataScheme {
-    light: Series,
-    dark: Series,
-}
-
-const CLASSIC: DataScheme = DataScheme {
-    light: [
-        "#046A50", "#464BC0", "#00658D", "#50630D", "#602DA2", "#3F4F69",
-    ],
-    dark: [
-        "#3BD6A1", "#8C9EFF", "#78DBF5", "#ABD976", "#C6ABFF", "#9AACBE",
-    ],
-};
-const OCEAN: DataScheme = DataScheme {
-    light: [
-        "#006AAE", "#523AAC", "#00504F", "#007472", "#25286F", "#004877",
-    ],
-    dark: [
-        "#58D8FF", "#A3ACFF", "#4BDED2", "#61F4CC", "#9AB5D5", "#84EDFF",
-    ],
-};
-const MORANDI: DataScheme = DataScheme {
-    light: [
-        "#4865AF", "#7F3A60", "#856132", "#4D6E62", "#6C5988", "#814638",
-    ],
-    dark: [
-        "#90B6E3", "#DBA3B6", "#E4CC89", "#93E1BB", "#C0C8E4", "#F1A48C",
-    ],
-};
-const MONO: DataScheme = DataScheme {
-    light: [
-        "#181B20", "#44474C", "#26292E", "#53565B", "#35383D", "#62656A",
-    ],
-    dark: [
-        "#B1B2B7", "#DDDFE3", "#BEBFC3", "#EDEEF1", "#CDCFCF", "#FDFDFE",
-    ],
-};
-
 impl Palette {
     pub const fn series(&self) -> Series {
         [
@@ -118,34 +80,24 @@ impl Palette {
         ]
     }
 
-    const fn with_data(mut self, colors: Series) -> Self {
+    const fn with_theme(
+        mut self,
+        selected: &'static str,
+        accent: &'static str,
+        selected_border: &'static str,
+        colors: Series,
+    ) -> Self {
         self.chart_blue = colors[0];
         self.chart_pink = colors[1];
         self.chart_amber = colors[2];
         self.chart_mint = colors[3];
         self.chart_purple = colors[4];
         self.chart_coral = colors[5];
-        if self.legacy_colors {
-            self.quota_low = self.chart_coral;
-            self.warm = self.chart_amber;
-        }
+        self.selected = selected;
+        // Small control labels need more contrast than the marks and outlines.
+        self.accent = accent;
+        self.selected_border = selected_border;
         self
-    }
-
-    pub fn secondary_marker(&self, legacy: &'static str) -> &'static str {
-        if self.legacy_colors {
-            legacy
-        } else {
-            self.muted
-        }
-    }
-
-    pub fn efficiency_core(&self) -> &'static str {
-        if self.legacy_colors {
-            self.chart_mint
-        } else {
-            self.chart_coral
-        }
     }
 
     pub fn quota_color(&self, remaining: f64) -> &'static str {
@@ -170,30 +122,29 @@ pub const DARK_PALETTE: Palette = Palette {
     card_border: "#353B47",
     shell_border: "#3E4452",
     tile: "#2C3039",
-    selected: "#35475A",
+    selected: "#123A56",
     input: "#16191F",
     input_border: "#7D899A",
     button_border: "#6E7A8C",
-    selected_border: "#549CCB",
+    selected_border: "#82C6F4",
     danger_border: "#BA7881",
     line: "#3B404B",
     ink: "#F4F6FB",
     muted: "#B3BCCB",
     dim: "#ACB4C3",
-    accent: "#65C5FF",
+    accent: "#76C1F4",
     success: "#5DE0B1",
     warning: "#FFC46B",
     danger: "#FFA59A",
-    quota_low: CLASSIC.dark[5],
-    warm: CLASSIC.dark[2],
-    history_opacity: 1.0,
-    legacy_colors: true,
-    chart_blue: CLASSIC.dark[0],
-    chart_pink: CLASSIC.dark[1],
-    chart_amber: CLASSIC.dark[2],
-    chart_mint: CLASSIC.dark[3],
-    chart_purple: CLASSIC.dark[4],
-    chart_coral: CLASSIC.dark[5],
+    quota_low: "#FFA569",
+    warm: "#D9AC76",
+    history_opacity: 0.97,
+    chart_blue: PRISM_DARK[0],
+    chart_pink: PRISM_DARK[1],
+    chart_amber: PRISM_DARK[2],
+    chart_mint: PRISM_DARK[3],
+    chart_purple: PRISM_DARK[4],
+    chart_coral: PRISM_DARK[5],
     track: "#444A58",
     quota_track: "#484F5D",
     preview_bg: "#12161D",
@@ -201,35 +152,34 @@ pub const DARK_PALETTE: Palette = Palette {
 
 pub const LIGHT_PALETTE: Palette = Palette {
     canvas: "#EFEFF2",
-    rail: "#E6E8EE",
+    rail: "#FCFCFD",
     card: "#FCFCFD",
     card_border: "#DADCE2",
     shell_border: "#C2C5CE",
     tile: "#E4E7F0",
-    selected: "#DCEBFF",
+    selected: "#CCE5FF",
     input: "#FFFFFF",
     input_border: "#777E89",
     button_border: "#7D8492",
-    selected_border: "#5284BB",
+    selected_border: "#1B569F",
     danger_border: "#BF6570",
     line: "#D8DBE2",
     ink: "#1F2329",
-    muted: "#5C6270",
+    muted: "#515F71",
     dim: "#5E6573",
-    accent: "#0059B8",
+    accent: "#1B5BAB",
     success: "#086447",
     warning: "#854B00",
     danger: "#A3293A",
-    quota_low: CLASSIC.light[5],
-    warm: CLASSIC.light[2],
-    history_opacity: 1.0,
-    legacy_colors: true,
-    chart_blue: CLASSIC.light[0],
-    chart_pink: CLASSIC.light[1],
-    chart_amber: CLASSIC.light[2],
-    chart_mint: CLASSIC.light[3],
-    chart_purple: CLASSIC.light[4],
-    chart_coral: CLASSIC.light[5],
+    quota_low: "#9C4017",
+    warm: "#885928",
+    history_opacity: 0.97,
+    chart_blue: PRISM_LIGHT[0],
+    chart_pink: PRISM_LIGHT[1],
+    chart_amber: PRISM_LIGHT[2],
+    chart_mint: PRISM_LIGHT[3],
+    chart_purple: PRISM_LIGHT[4],
+    chart_coral: PRISM_LIGHT[5],
     track: "#D7D8DC",
     quota_track: "#E3E5EA",
     preview_bg: "#E4E7EE",
@@ -364,7 +314,6 @@ fn contrast_palette(colors: SystemContrastColors, focus: &'static str) -> Palett
         quota_low: ink,
         warm: ink,
         history_opacity: 1.0,
-        legacy_colors: false,
         chart_blue: ink,
         chart_pink: ink,
         chart_amber: ink,
@@ -518,6 +467,9 @@ pub fn hex_with_alpha(hex: &str, alpha: f32) -> D2D1_COLOR_F {
 }
 
 #[cfg(test)]
+pub(crate) use tests::assert_series_separation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -539,7 +491,8 @@ mod tests {
     #[test]
     fn scheme_ids_are_unique_and_have_a_stable_default() {
         assert_eq!(SCHEMES[0].id, DEFAULT_SCHEME);
-        assert_eq!(scheme(DEFAULT_SCHEME).name, "海岛蓝");
+        assert_eq!(scheme(0).id, DEFAULT_SCHEME);
+        assert_eq!(scheme(DEFAULT_SCHEME).name, "棱镜青");
         assert_eq!(scheme(-1).id, DEFAULT_SCHEME);
         assert_eq!(scheme(i32::MAX).id, DEFAULT_SCHEME);
         assert_eq!(scheme(0).strip_accent("#123456", true), "#123456");
@@ -567,25 +520,58 @@ mod tests {
     }
 
     #[test]
-    fn classic_keeps_its_id_and_separates_capacity_from_alerts() {
-        let classic = scheme(0);
-        assert_eq!(classic.name, "经典");
-        for (pal, series) in [(classic.light, CLASSIC.light), (classic.dark, CLASSIC.dark)] {
-            assert_eq!(pal.series(), series);
-            assert_ne!(pal.chart_coral, pal.quota_color(15.0));
-            assert_ne!(pal.chart_amber, pal.warm);
-            assert_eq!(pal.secondary_marker(pal.chart_amber), pal.muted);
+    fn settings_controls_pair_distinct_selections_with_readable_accents() {
+        for light in [true, false] {
+            for (i, scheme) in SCHEMES.iter().enumerate() {
+                let p = scheme.settings_palette(light);
+                let base = scheme.palette(light);
+                assert_eq!(
+                    (p.card, p.rail, p.preview_bg, p.series()),
+                    (base.card, base.rail, base.preview_bg, base.series())
+                );
+                assert!(SCHEMES[..i]
+                    .iter()
+                    .all(|s| s.settings_palette(light).selected != p.selected));
+                for bg in [p.rail, p.card, p.input, p.tile, p.selected] {
+                    for ink in semantic_inks(p) {
+                        assert!(contrast(ink, bg) >= 4.5, "{}: {ink} on {bg}", scheme.name);
+                    }
+                    assert!(contrast(p.selected_border, bg) >= 3.0);
+                }
+            }
         }
     }
 
     #[test]
-    fn legacy_schemes_keep_their_original_surfaces_and_data_colors() {
-        for (id, old) in [(1, OCEAN), (2, MORANDI), (3, MONO)] {
-            let s = scheme(id);
-            assert_eq!(semantic_inks(s.light), semantic_inks(LIGHT_PALETTE));
-            assert_eq!(semantic_inks(s.dark), semantic_inks(DARK_PALETTE));
-            assert_eq!(s.light.series(), old.light);
-            assert_eq!(s.dark.series(), old.dark);
+    fn schemes_share_surfaces_and_match_strip_and_detail_colors() {
+        let surfaces = |p: &Palette| {
+            [
+                p.canvas,
+                p.rail,
+                p.card,
+                p.tile,
+                p.input,
+                p.track,
+                p.quota_track,
+                p.preview_bg,
+            ]
+        };
+        for (light, base) in [(true, LIGHT_PALETTE), (false, DARK_PALETTE)] {
+            for (i, entry) in SCHEMES.iter().enumerate() {
+                let pal = entry.palette(light);
+                assert_eq!(surfaces(pal), surfaces(&base));
+                assert_eq!(
+                    SERIES_KEYS.map(|key| entry.strip_accent(key, light)),
+                    pal.series()
+                );
+                assert_ne!(pal.chart_coral, pal.quota_color(15.0));
+                assert_ne!(pal.chart_amber, pal.warm);
+                for other in &SCHEMES[..i] {
+                    assert_ne!(pal.selected, other.palette(light).selected);
+                    assert_ne!(pal.accent, other.palette(light).accent);
+                    assert_ne!(pal.chart_pink, other.palette(light).chart_pink);
+                }
+            }
         }
     }
 
@@ -595,14 +581,27 @@ mod tests {
             for entry in &SCHEMES {
                 let scheme = entry.id;
                 let p = entry.palette(light);
-                for bg in [p.card, p.tile, p.selected] {
+                for bg in [
+                    p.canvas,
+                    p.rail,
+                    p.card,
+                    p.tile,
+                    p.input,
+                    p.selected,
+                    p.preview_bg,
+                ] {
                     for color in p.series() {
+                        let label =
+                            crate::ui::meter::chart_label_ink(hex_color(color), hex_color(bg));
                         assert!(
-                            contrast(color, bg) >= 4.5,
+                            rgb_contrast(label, hex_color(bg)) >= 4.5,
                             "light={light} scheme={scheme}: {color} on {bg}"
                         );
                     }
                 }
+                let drive = hex_color(p.chart_coral);
+                let badge = crate::ui::meter::blend(hex_color(p.card), drive, 0.14);
+                assert!(rgb_contrast(drive, badge) >= 4.5);
             }
         }
     }
@@ -623,8 +622,8 @@ mod tests {
         m.map(|[x, y, z]| x * r + y * g + z * b)
     }
 
-    fn simulated_lab(hex: &str, simulation: [[f32; 3]; 3]) -> [f32; 3] {
-        let rgb = transform(simulation, linear_rgb(hex_color(hex))).map(|s| s.clamp(0.0, 1.0));
+    fn simulated_lab(color: D2D1_COLOR_F, simulation: [[f32; 3]; 3]) -> [f32; 3] {
+        let rgb = transform(simulation, linear_rgb(color)).map(|s| s.clamp(0.0, 1.0));
         // OKLab's perceptual axes make distances meaningful across hue and lightness.
         let lms = transform(
             [
@@ -645,13 +644,33 @@ mod tests {
         )
     }
 
+    pub(crate) fn assert_series_separation(colors: [D2D1_COLOR_F; 6]) {
+        for matrix in [PROTANOPIA, DEUTERANOPIA] {
+            let simulated = colors.map(|c| simulated_lab(c, matrix));
+            for (i, &[l1, a1, b1]) in simulated.iter().enumerate() {
+                for (j, &[l2, a2, b2]) in simulated.iter().enumerate().skip(i + 1) {
+                    let distance =
+                        ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt();
+                    // Project guardrail, not a WCAG threshold. Chart order varies, so
+                    // check every pair rather than just adjacent entries in the palette.
+                    assert!(
+                        distance >= 0.07,
+                        "{:?} vs {:?}: {distance:.3}",
+                        colors[i],
+                        colors[j]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn data_marks_contrast_and_categories_survive_color_vision_simulation() {
         for light in [true, false] {
             for entry in &SCHEMES {
                 let scheme = entry.id;
                 let p = entry.palette(light);
-                let surfaces = [p.preview_bg, p.card, p.track, p.quota_track];
+                let surfaces = [p.preview_bg, p.card, p.selected, p.track, p.quota_track];
                 let colors = p.series();
                 for a in colors.into_iter().chain([p.quota_low, p.warm]) {
                     for &bg in &surfaces {
@@ -661,24 +680,12 @@ mod tests {
                         );
                     }
                 }
-                for matrix in [PROTANOPIA, DEUTERANOPIA] {
-                    for (i, &a) in colors.iter().enumerate() {
-                        for &b in &colors[i + 1..] {
-                            let [l1, a1, b1] = simulated_lab(a, matrix);
-                            let [l2, a2, b2] = simulated_lab(b, matrix);
-                            let distance =
-                                ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt();
-                            // Project guardrails, not WCAG thresholds. Compare all pairs because
-                            // chart order varies. Mono packs six levels into the usable text
-                            // contrast range and needs labels/separators in addition to lightness.
-                            let minimum = if scheme == 3 { 0.04 } else { 0.05 };
-                            assert!(
-                                distance >= minimum,
-                                "scheme={scheme} light={light}: {a} vs {b}: {distance:.3}"
-                            );
-                        }
-                    }
-                }
+                assert_series_separation(colors.map(hex_color));
+                let card = hex_color(p.card);
+                let history =
+                    colors.map(|c| crate::ui::meter::blend(card, hex_color(c), p.history_opacity));
+                assert!(history.iter().all(|&c| rgb_contrast(c, card) >= 3.0));
+                assert_series_separation(history);
             }
         }
     }

@@ -105,107 +105,25 @@ fn line_palette(
             fog_ink: ink,
         };
     }
-    match (light, scheme) {
-        // 极简 (Mono): restrained neutral tonal line + subtle tint
-        (true, 3) => LinePalette {
-            sun_ink: hex_color("#2C323B"),
-            sun_tint: hex_with_alpha("#4B5563", 0.14),
-            moon_ink: hex_color("#374151"),
-            moon_tint: hex_with_alpha("#4B5563", 0.14),
-            cloud_ink: hex_color("#475160"),
-            cloud_tint: hex_with_alpha("#64748B", 0.10),
-            back_cloud_ink: hex_color("#647082"),
-            rain_ink: hex_color("#374151"),
-            snow_ink: hex_color("#4B5563"),
-            fog_ink: hex_color("#5C6675"),
-        },
-        (false, 3) => LinePalette {
-            sun_ink: hex_color("#F1F5F9"),
-            sun_tint: hex_with_alpha("#E2E8F0", 0.18),
-            moon_ink: hex_color("#E2E8F0"),
-            moon_tint: hex_with_alpha("#CBD5E1", 0.16),
-            cloud_ink: hex_color("#CBD5E1"),
-            cloud_tint: hex_with_alpha("#CBD5E1", 0.12),
-            back_cloud_ink: hex_color("#94A3B8"),
-            rain_ink: hex_color("#DDE3EC"),
-            snow_ink: hex_color("#F1F5F9"),
-            fog_ink: hex_color("#94A3B8"),
-        },
-        // 莫兰迪 (Morandi): muted desaturated tones
-        (true, 2) => LinePalette {
-            sun_ink: hex_color("#9C692B"),
-            sun_tint: hex_with_alpha("#C89B54", 0.22),
-            moon_ink: hex_color("#5B6496"),
-            moon_tint: hex_with_alpha("#737EB3", 0.18),
-            cloud_ink: hex_color("#556070"),
-            cloud_tint: hex_with_alpha("#6B778A", 0.11),
-            back_cloud_ink: hex_color("#6D788A"),
-            rain_ink: hex_color("#4865AF"),
-            snow_ink: hex_color("#4F6F8C"),
-            fog_ink: hex_color("#626E7F"),
-        },
-        (false, 2) => LinePalette {
-            sun_ink: hex_color("#E4CC89"),
-            sun_tint: hex_with_alpha("#E4CC89", 0.20),
-            moon_ink: hex_color("#B8C3E6"),
-            moon_tint: hex_with_alpha("#B8C3E6", 0.18),
-            cloud_ink: hex_color("#C4CCD8"),
-            cloud_tint: hex_with_alpha("#C4CCD8", 0.13),
-            back_cloud_ink: hex_color("#8D99AC"),
-            rain_ink: hex_color("#90B6E3"),
-            snow_ink: hex_color("#C6DCF0"),
-            fog_ink: hex_color("#9AA6B8"),
-        },
-        // 海洋蓝 (Ocean): crisp cool coastal accents
-        (true, 1) => LinePalette {
-            sun_ink: hex_color("#C76900"),
-            sun_tint: hex_with_alpha("#F59E0B", 0.20),
-            moon_ink: hex_color("#4358B0"),
-            moon_tint: hex_with_alpha("#5B70D4", 0.18),
-            cloud_ink: hex_color("#44566B"),
-            cloud_tint: hex_with_alpha("#5E758F", 0.11),
-            back_cloud_ink: hex_color("#60768F"),
-            rain_ink: hex_color("#006AAE"),
-            snow_ink: hex_color("#007472"),
-            fog_ink: hex_color("#586C82"),
-        },
-        (false, 1) => LinePalette {
-            sun_ink: hex_color("#FBBF24"),
-            sun_tint: hex_with_alpha("#FBBF24", 0.20),
-            moon_ink: hex_color("#A5C4FF"),
-            moon_tint: hex_with_alpha("#A5C4FF", 0.18),
-            cloud_ink: hex_color("#CBE0F0"),
-            cloud_tint: hex_with_alpha("#CBE0F0", 0.13),
-            back_cloud_ink: hex_color("#8AA7C2"),
-            rain_ink: hex_color("#58D8FF"),
-            snow_ink: hex_color("#84EDFF"),
-            fog_ink: hex_color("#90ADC7"),
-        },
-        // 经典 (Classic, default)
-        (true, _) => LinePalette {
-            sun_ink: hex_color("#C76900"),
-            sun_tint: hex_with_alpha("#F59E0B", 0.22),
-            moon_ink: hex_color("#4756B8"),
-            moon_tint: hex_with_alpha("#5B6CE0", 0.18),
-            cloud_ink: hex_color("#475569"),
-            cloud_tint: hex_with_alpha("#64748B", 0.11),
-            back_cloud_ink: hex_color("#64748B"),
-            rain_ink: hex_color("#0066CC"),
-            snow_ink: hex_color("#2070B0"),
-            fog_ink: hex_color("#5C6B7F"),
-        },
-        (false, _) => LinePalette {
-            sun_ink: hex_color("#FBBF24"),
-            sun_tint: hex_with_alpha("#FBBF24", 0.20),
-            moon_ink: hex_color("#A5B8FF"),
-            moon_tint: hex_with_alpha("#A5B8FF", 0.18),
-            cloud_ink: hex_color("#CBD5E1"),
-            cloud_tint: hex_with_alpha("#CBD5E1", 0.13),
-            back_cloud_ink: hex_color("#8EA0B8"),
-            rain_ink: hex_color("#65C5FF"),
-            snow_ink: hex_color("#BAE6FD"),
-            fog_ink: hex_color("#94A3B8"),
-        },
+    let scheme = crate::theme::scheme(scheme);
+    let pal = scheme.palette(light);
+    // Prism's memory series is yellow; keep the moon distinct from the sun.
+    let moon = match (scheme.id, light) {
+        (crate::theme::PRISM, true) => "#4E00FF",
+        (crate::theme::PRISM, false) => "#B48BFF",
+        _ => pal.chart_purple,
+    };
+    LinePalette {
+        sun_ink: hex_color(pal.warning),
+        sun_tint: hex_with_alpha(pal.warning, if light { 0.22 } else { 0.20 }),
+        moon_ink: hex_color(moon),
+        moon_tint: hex_with_alpha(moon, 0.18),
+        cloud_ink: hex_color(pal.muted),
+        cloud_tint: hex_with_alpha(pal.muted, if light { 0.11 } else { 0.13 }),
+        back_cloud_ink: hex_color(pal.dim),
+        rain_ink: hex_color(pal.accent),
+        snow_ink: hex_color(pal.accent),
+        fog_ink: hex_color(pal.dim),
     }
 }
 
@@ -1034,7 +952,7 @@ mod tests {
         gfx.paint_dc_buffered(dc, 128, 128, 96.0, |g, _, _| {
             for &code in &[0, 1, 2, 3, 45, 51, 56, 61, 63, 65, 66, 71, 95, 96, 999] {
                 draw_weather_icon(g, code, 1, 0.0, 0.0, 56.0, true, 0, Some(0.8));
-                draw_strip_weather_icon(g, code, 0, 64.0, 0.0, 18.0, false, 3, None, Some(0.8));
+                draw_strip_weather_icon(g, code, 0, 64.0, 0.0, 18.0, false, SCHEMES[1].id, None, Some(0.8));
                 draw_strip_weather_icon(
                     g,
                     code,

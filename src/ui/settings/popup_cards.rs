@@ -178,7 +178,7 @@ pub(super) fn draw(
                 hex_color(pal.muted),
             );
         } else {
-            draw_toggle(g, pal, toggle, visible);
+            draw_settings_toggle(g, pal, toggle, visible);
             hits.push(HitRegion {
                 rect: expand_y(toggle, 5.0),
                 action: SettingsAction::TogglePopupCard(key.into(), id),

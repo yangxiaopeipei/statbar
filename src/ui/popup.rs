@@ -2905,6 +2905,9 @@ mod navigation_tests {
             prefs.ui_font_size = size.parse::<i32>().unwrap().clamp(10, 14);
             gfx.ui_font_scale = prefs.ui_font_scale();
         }
+        if let Ok(id) = std::env::var("STATBAR_PREVIEW_SCHEME") {
+            prefs.color_scheme = id.parse().unwrap();
+        }
         let dpi = std::env::var("STATBAR_PREVIEW_DPI")
             .map_or(144.0, |v| v.parse::<f32>().unwrap().clamp(96.0, 288.0));
         let shell_w = std::env::var("STATBAR_PREVIEW_WIDTH")
@@ -4211,8 +4214,6 @@ fn draw_weather_detail(
                             pal.warm
                         } else if lo <= 10.0 {
                             pal.chart_blue
-                        } else if pal.legacy_colors {
-                            pal.chart_mint
                         } else {
                             pal.chart_pink
                         };
@@ -4771,13 +4772,13 @@ fn draw_monitor_detail(
                 HeroKpi {
                     value: kpi1_val,
                     caption: kpi1_cap,
-                    accent: hex_color(kpi1_ink.unwrap_or(pal.secondary_marker(pal.chart_amber))),
+                    accent: hex_color(kpi1_ink.unwrap_or(pal.muted)),
                     value_ink: kpi1_ink,
                 },
                 HeroKpi {
                     value: freq_val,
                     caption: "当前主频",
-                    accent: if pal.legacy_colors { user_color } else { hex_color(pal.muted) },
+                    accent: hex_color(pal.muted),
                     value_ink: None,
                 },
                 HeroKpi {
@@ -4942,7 +4943,7 @@ fn draw_monitor_detail(
                     let mut cur_x = left;
                     let mut prev_cls: Option<u8> = None;
                     let p_core_col = data_color(pal.chart_blue);
-                    let e_core_col = hex_color(pal.efficiency_core());
+                    let e_core_col = hex_color(pal.chart_coral);
                     for &(_, cls, load) in &cores {
                         if let Some(pc) = prev_cls {
                             if pc != cls {
@@ -4989,7 +4990,7 @@ fn draw_monitor_detail(
                 }
                 let mut gy = y + 74.0;
                 let p_core_col = data_color(pal.chart_blue);
-                let e_core_col = hex_color(pal.efficiency_core());
+                let e_core_col = hex_color(pal.chart_coral);
                 for (&cls, loads) in by_class.iter().rev() {
                     let fast = cls == max_class;
                     let avg = loads.iter().sum::<f64>() / loads.len().max(1) as f64;
@@ -5101,7 +5102,7 @@ fn draw_monitor_detail(
                 HeroKpi {
                     value: bytes(mem_pct.map(|_| (snap.total_memory - snap.memory).max(0.0))),
                     caption: "立即可用",
-                    accent: hex_color(pal.secondary_marker(pal.chart_mint)),
+                    accent: hex_color(pal.muted),
                     value_ink: None,
                 },
                 HeroKpi {
@@ -5318,13 +5319,13 @@ fn draw_monitor_detail(
                 let ink = if t >= 78.0 { Some(pal.danger) } else if t >= 58.0 { Some(pal.warning) } else { None };
                 kpis.push(HeroKpi {
                     value: format!("{t:.0}°C"), caption: "核心温度",
-                    accent: hex_color(ink.unwrap_or(pal.secondary_marker(pal.chart_amber))), value_ink: ink,
+                    accent: hex_color(ink.unwrap_or(pal.muted)), value_ink: ink,
                 });
             }
             if let Some(w) = gpu_power {
                 kpis.push(HeroKpi {
                     value: format!("{w:.1} W"), caption: "实时功耗",
-                    accent: hex_color(pal.secondary_marker(pal.chart_blue)), value_ink: None,
+                    accent: hex_color(pal.muted), value_ink: None,
                 });
             }
             if let Some(used) = memory.dedicated {
@@ -6109,7 +6110,7 @@ fn popup_button(gfx: &Graphics, family: Option<&str>, pal: &Palette, text: &str,
         // Borderless, unified-surface flat controls (hover/focus feedback stays crisp via draw_feedback).
         let (fill, fg) = match (&action, style) {
             (PopupAction::OpenVolume(_), _) => (Some(hex_with_alpha(pal.ink, 0.055)), pal.accent),
-            (_, ButtonStyle::Primary) => (Some(hex_with_alpha(pal.accent, 0.12)), pal.accent),
+            (_, ButtonStyle::Primary) => (Some(hex_with_alpha(pal.ink, 0.12)), pal.accent),
             (_, ButtonStyle::Danger) => (None, pal.danger),
             (_, ButtonStyle::Link) => (None, pal.muted),
             (_, ButtonStyle::Disabled) => (None, pal.dim),

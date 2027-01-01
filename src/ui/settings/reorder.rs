@@ -119,10 +119,15 @@ pub(super) fn draw_grip(g: &Graphics, ink: &str, row: D2D_RECT_F) -> D2D_RECT_F 
     D2D_RECT_F { right: row.left + 22.0, ..row }
 }
 
+pub(super) fn draw_source(g: &Graphics, pal: &Palette, rect: D2D_RECT_F) {
+    let ink = if crate::theme::system_high_contrast() { pal.ink } else { pal.accent };
+    fill_round(g, rect, 5.0, hex_with_alpha(ink, 0.09));
+}
+
 pub(super) fn draw_indicator(g: &Graphics, pal: &Palette, rows: &[Row], drag: Option<&Drag>, view: D2D_RECT_F) {
     let Some(drag) = drag.filter(|d| d.active) else { return };
     if let Some(source) = rows.iter().find(|r| r.item == drag.item) {
-        fill_round(g, source.rect, 5.0, hex_with_alpha(pal.accent, 0.09));
+        draw_source(g, pal, source.rect);
     }
     if let Some((_, _, y)) = drag.drop_target(rows, drag.pointer.0, drag.pointer.1, view) {
         fill_rect(g, D2D_RECT_F { left: view.left, top: y - 1.0,

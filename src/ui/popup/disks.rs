@@ -447,7 +447,7 @@ fn draw_physical_disks(
                 y + 37.0 + (i / 2) as f32 * 18.0,
                 col.right - col.left,
                 hex_color(pal.muted),
-                hex_color(chart_mark(color, pal)),
+                crate::ui::meter::chart_label_ink(hex_color(color), hex_color(chrome::surface(pal))),
                 true,
             );
         }

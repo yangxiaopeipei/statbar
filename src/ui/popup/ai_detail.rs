@@ -507,7 +507,7 @@ impl Detail<'_> {
         items.push(HeroKpi {
             value: if q.no_expiry { "未提供".into() } else { format_remaining_time(q) },
             caption: if q.no_expiry { "重置时间" } else { &reset },
-            accent: hex_color(self.pal.secondary_marker(self.pal.chart_mint)),
+            accent: hex_color(self.pal.muted),
             value_ink: None,
         });
         let expiry_caption;
@@ -524,13 +524,13 @@ impl Detail<'_> {
             items.push(HeroKpi {
                 value: date.into(),
                 caption,
-                accent: hex_color(self.pal.secondary_marker(self.pal.chart_purple)),
+                accent: hex_color(self.pal.muted),
                 value_ink: None,
             });
         } else if let Some(amount) = &service.balance {
             items.push(HeroKpi {
                 value: private_label(amount), caption: "账户余额",
-                accent: hex_color(self.pal.secondary_marker(self.pal.chart_purple)), value_ink: None,
+                accent: hex_color(self.pal.muted), value_ink: None,
             });
         }
         draw_hero_kpi_stack(
@@ -795,7 +795,7 @@ impl Detail<'_> {
         } else {
             base_hex
         });
-        let hover_slot_fill = hex_with_alpha(self.pal.accent, 0.12);
+        let hover_slot_fill = hex_with_alpha(self.pal.ink, 0.12);
 
         for (i, val) in values.iter().enumerate() {
             let slot_left = plot_rect.left + i as f32 * slot_w;

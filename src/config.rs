@@ -1687,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn color_schemes_load_save_and_default_to_island_blue() {
+    fn color_schemes_load_save_and_default_to_prism_cyan() {
         let dir = TestDir::new();
         assert_eq!(Prefs::load_from(&dir.0).color_scheme, crate::theme::DEFAULT_SCHEME);
         for json in [r#"{}"#, r#"{"ColorScheme":-1}"#, r#"{"ColorScheme":99}"#] {
@@ -1705,15 +1705,29 @@ mod tests {
     }
 
     #[test]
+    fn retired_schemes_preserve_theme_and_explicit_colors() {
+        let dir = TestDir::new();
+        for (id, expected) in [0, 0, 0, 0, 0, 9, 10, 10, 0].into_iter().enumerate() {
+            let json = format!(r#"{{"ThemeMode":2,"ColorScheme":{id},"Styles":{{"system:CPU":{{"Palette":4}}}}}}"#);
+            fs::write(dir.0.join("settings.json"), json).unwrap();
+            let loaded = Prefs::load_from(&dir.0);
+            assert!(loaded.load_warning().is_none());
+            assert_eq!(loaded.theme_mode, 2);
+            assert_eq!(loaded.color_scheme, expected);
+            assert_eq!(loaded.style_for("system:CPU").palette, 4);
+        }
+    }
+
+    #[test]
     fn retired_theme_follows_system_without_resetting_color_scheme() {
         let dir = TestDir::new();
         let mut p = Prefs::default();
         p.theme_mode = 3;
-        p.color_scheme = 3;
+        p.color_scheme = crate::theme::SCHEMES[1].id;
         p.save_to(&dir.0).unwrap();
         let loaded = Prefs::load_from(&dir.0);
         assert_eq!(loaded.theme_mode, 0);
-        assert_eq!(loaded.color_scheme, 3);
+        assert_eq!(loaded.color_scheme, p.color_scheme);
     }
 
     #[test]
@@ -1807,12 +1821,12 @@ mod tests {
         assert_eq!(p.gap_after(cpu), 9);
         assert_eq!(p.gap_after("weather"), 3);
         p.right_gaps.insert("weather".into(), 5);
-        p.color_scheme = 3;
+        p.color_scheme = crate::theme::SCHEMES[1].id;
         before.restore(&mut p);
         assert!(StyleSnapshot::capture(&p, true) == before);
         assert_eq!(p.style_for("power:pc").kind(), MeterKind::Column);
         assert_eq!(p.gap_after("weather"), 5);
-        assert_eq!(p.color_scheme, 3);
+        assert_eq!(p.color_scheme, crate::theme::SCHEMES[1].id);
         p.edit_style(cpu, |s| s.palette = Some(4));
         assert!(p.revert_item(cpu));
         assert_eq!(p.style_for(cpu).palette, 0);

@@ -419,20 +419,23 @@ pub(super) fn draw_hero_ring(
         .filter(|&(frac, _)| frac.is_finite() && frac > 0.002)
         .collect();
 
-    let gap_frac = if active.len() > 1 { 0.012 } else { 0.0 };
+    // Separate monochrome arcs in high-contrast mode only; colored segments meet seamlessly.
     let mut cursor = 0.0f32;
     let total_active: f32 = active.iter().map(|(f, _)| *f).sum();
     let scale = if total_active > 1.0 { 1.0 / total_active } else { 1.0 };
 
     for (idx, &(raw_frac, col)) in active.iter().enumerate() {
         let frac = (raw_frac * scale).clamp(0.0, 1.0);
-        let draw_frac = if active.len() > 1 {
-            (frac - gap_frac).max(0.006)
+        let draw_frac = if hc && active.len() > 1 {
+            let gap = (frac * 0.25).min(0.012);
+            (frac - gap).max(0.004)
         } else {
             frac
         };
         let start_a = -TAU * 0.25 + cursor * TAU;
-        let sweep_a = (draw_frac * TAU).min(TAU - 0.002);
+        // Extend non-final colored arcs slightly underneath the next arc to avoid a 1px AA seam.
+        let seam_pad = if !hc && idx + 1 < active.len() { 0.003 } else { 0.0 };
+        let sweep_a = (draw_frac * TAU + seam_pad).min(TAU - 0.002);
         let mark = if hc {
             hex_color(pal.ink)
         } else {
@@ -884,7 +887,7 @@ pub(super) fn draw_dual_speed_hero(
                 right: right_x,
                 bottom: rect.top + 30.0,
             },
-            mark,
+            crate::ui::meter::chart_label_ink(mark, hex_color(surface(pal))),
         );
         // Dot + caption centered below
         let lw = measure_ui_text(gfx, family, label, 11.5, DWRITE_FONT_WEIGHT_NORMAL, 18.0);

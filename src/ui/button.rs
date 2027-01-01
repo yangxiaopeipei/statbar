@@ -96,13 +96,14 @@ pub(super) fn draw_feedback(
         top: rect.top + inset, bottom: rect.bottom - inset,
     };
     let contrast = system_high_contrast();
-    let color = if contrast { hex_color(pal.accent) } else { hex_with_alpha(pal.accent, alpha) };
+    let outline = contrast || matches!(feedback, Feedback::Focus | Feedback::Outline { .. });
+    let color = hex_with_alpha(if outline { pal.accent } else { pal.ink }, if contrast { 1.0 } else { alpha });
     let Ok(brush) = g.brush(color) else { return };
     let r = if contrast { 0.0 } else { RADIUS - inset };
     let shape = D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r };
     unsafe {
         if let Some(clip) = clip { g.dc_target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED); }
-        if contrast || matches!(feedback, Feedback::Focus | Feedback::Outline { .. }) {
+        if outline {
             g.dc_target.DrawRoundedRectangle(&shape, &brush, width, None);
         } else {
             g.dc_target.FillRoundedRectangle(&shape, &brush);
