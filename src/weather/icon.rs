@@ -107,12 +107,7 @@ fn line_palette(
     }
     let scheme = crate::theme::scheme(scheme);
     let pal = scheme.palette(light);
-    // Prism's memory series is yellow; keep the moon distinct from the sun.
-    let moon = match (scheme.id, light) {
-        (crate::theme::PRISM, true) => "#4E00FF",
-        (crate::theme::PRISM, false) => "#B48BFF",
-        _ => pal.chart_purple,
-    };
+    let moon = pal.chart_purple;
     LinePalette {
         sun_ink: hex_color(pal.warning),
         sun_tint: hex_with_alpha(pal.warning, if light { 0.22 } else { 0.20 }),

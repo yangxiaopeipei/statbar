@@ -3933,11 +3933,12 @@ fn draw_scheme_picker(
         text_width(g, family, s.name, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)
     }).fold(0.0, f32::max);
     // Two series samples on the left, a check on the right. Stack before clipping either.
+    let max_cols = SCHEMES.len().clamp(1, 3);
     let min_cell = name_w + 58.0;
     let row_width = (w - label_w - CONTROL_GAP).min(CHOICE_WIDTH * 1.5);
-    let stacked = row_width < min_cell * 3.0 + CONTROL_GAP * 2.0;
+    let stacked = row_width < min_cell * max_cols as f32 + CONTROL_GAP * (max_cols - 1) as f32;
     let width = if stacked { w } else { row_width };
-    let columns = grid_columns(width, min_cell, CONTROL_GAP, 3);
+    let columns = grid_columns(width, min_cell, CONTROL_GAP, max_cols);
     let cell = (width - CONTROL_GAP * (columns - 1) as f32) / columns as f32;
     let label_bottom = y + if stacked { SECTION_HEADER_H } else { ROW_H };
     draw_text_line(g, family, label, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3952,7 +3953,7 @@ fn draw_scheme_picker(
         let fg = button::face(g, pal, rect, ButtonStyle::choice(selected));
         if !high_contrast {
             let sample = scheme.palette(light);
-            for (dx, color) in [(9.0, sample.chart_blue), (20.0, sample.chart_pink)] {
+            for (dx, color) in [(9.0, sample.net_down), (20.0, sample.net_up)] {
                 let dot = D2D_RECT_F { left: left + dx, top: mid - 4.5, right: left + dx + 9.0, bottom: mid + 4.5 };
                 fill_round(g, dot, 4.5, hex_color(color));
             }

@@ -199,8 +199,8 @@ fn draw_disk_trend(
     );
 
     let speed_fmt = if compact { format_speed_compact } else { format_speed };
-    let read_col = hex_color(chart_mark(pal.chart_pink, pal));
-    let write_col = hex_color(chart_mark(pal.chart_blue, pal));
+    let read_col = hex_color(chart_mark(pal.disk_read, pal));
+    let write_col = hex_color(chart_mark(pal.disk_write, pal));
     let (kpi3_val, kpi3_cap) = if let Some(vol) = primary {
         (
             format!(
@@ -428,8 +428,8 @@ fn draw_physical_disks(
             },
         );
         for (i, (label, value, color)) in [
-            (if compact { "读" } else { "读取" }, speed(disk.read_bps), pal.chart_pink),
-            (if compact { "写" } else { "写入" }, speed(disk.write_bps), pal.chart_blue),
+            (if compact { "读" } else { "读取" }, speed(disk.read_bps), pal.disk_read),
+            (if compact { "写" } else { "写入" }, speed(disk.write_bps), pal.disk_write),
             (if compact { "活动" } else { "活动时间" }, active, pal.ink),
             (if compact { "IOPS" } else { "每秒读写" }, iops, pal.ink),
             ("响应时间", response, pal.ink),

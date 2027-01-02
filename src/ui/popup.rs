@@ -4959,7 +4959,7 @@ fn draw_monitor_detail(
                     let mut cur_x = left;
                     let mut prev_cls: Option<u8> = None;
                     let p_core_col = data_color(pal.chart_blue);
-                    let e_core_col = hex_color(pal.chart_coral);
+                    let e_core_col = hex_color(pal.chart_pink);
                     for &(_, cls, load) in &cores {
                         if let Some(pc) = prev_cls {
                             if pc != cls {
@@ -5006,7 +5006,7 @@ fn draw_monitor_detail(
                 }
                 let mut gy = y + 74.0;
                 let p_core_col = data_color(pal.chart_blue);
-                let e_core_col = hex_color(pal.chart_coral);
+                let e_core_col = hex_color(pal.chart_pink);
                 for (&cls, loads) in by_class.iter().rev() {
                     let fast = cls == max_class;
                     let avg = loads.iter().sum::<f64>() / loads.len().max(1) as f64;
@@ -5085,7 +5085,7 @@ fn draw_monitor_detail(
             let total_str = bytes(mem_pct.map(|_| snap.total_memory));
             let track = hex_color(pal.track);
             let used_col = bar_mark(data_color(pal.chart_purple), track);
-            let commit_col = bar_mark(hex_color(pal.chart_blue), track);
+            let commit_col = bar_mark(hex_color(pal.mem_commit), track);
             let used_frac = mem_pct.unwrap_or_default() as f32 / 100.0;
 
             // Commit has its own limit and is not a slice of physical RAM.
@@ -5156,7 +5156,7 @@ fn draw_monitor_detail(
                     inner_w,
                     hits,
                 );
-                let pool_col = bar_mark(hex_color(pal.chart_pink), track);
+                let pool_col = bar_mark(hex_color(pal.mem_pool), track);
                 let pool = snap.nonpaged.filter(|v| (0.0..=snap.memory).contains(v));
                 let other = mem_pct.map(|_| snap.memory - pool.unwrap_or_default());
                 if let Some(other) = other {
@@ -5354,7 +5354,7 @@ fn draw_monitor_detail(
             if let Some(shared) = memory.shared.filter(|_| kpis.len() < 3) {
                 kpis.push(HeroKpi {
                     value: format_bytes(shared, compact), caption: "共享显存",
-                    accent: hex_color(pal.chart_purple), value_ink: None,
+                    accent: hex_color(pal.gpu_shared), value_ink: None,
                 });
             }
             if let Some((engine, _, load)) = engines.first().filter(|_| kpis.len() < 3) {
@@ -5426,7 +5426,7 @@ fn draw_monitor_detail(
                 &format!("峰值 {}", format_percent_precise(peak)));
 
             if let Some(y) = layout.top("vram", y) {
-                let shared_col = hex_color(pal.chart_purple);
+                let shared_col = hex_color(pal.gpu_shared);
                 let bar = memory.proportions();
                 let title = if bar.is_some() && memory.total.is_none() { "显存分布" } else { "显存使用" };
                 draw_section_header(
@@ -5496,17 +5496,14 @@ fn draw_monitor_detail(
                         hex_color(pal.muted),
                     );
                 } else {
-                    for (i, (label, col_kind, val)) in engines.iter().enumerate() {
+                    for (i, (label, _col_kind, val)) in engines.iter().enumerate() {
                         let ey = y + 28.0 + i as f32 * 24.0;
-                        let col = match col_kind {
-                            0 => pal.chart_blue,
-                            1 => pal.chart_purple,
-                            2 => pal.chart_mint,
-                            3 => pal.chart_coral,
-                            4 => pal.chart_pink,
-                            _ => pal.chart_amber,
+                        let col = if *val >= 0.5 {
+                            gpu_col
+                        } else {
+                            D2D1_COLOR_F { a: 0.36, ..gpu_col }
                         };
-                        chart_dot(gfx, D2D_POINT_2F { x: left + 3.5, y: ey + 10.0 }, 3.0, hex_color(col));
+                        chart_dot(gfx, D2D_POINT_2F { x: left + 3.5, y: ey + 10.0 }, 3.0, col);
                         draw_label(
                             gfx,
                             family,
@@ -5534,7 +5531,7 @@ fn draw_monitor_detail(
                                 bottom: ey + 13.5,
                             },
                             (*val as f32 / 100.0).clamp(0.0, 1.0),
-                            hex_color(col),
+                            col,
                         );
                         draw_label_tabular(
                             gfx,
@@ -5591,8 +5588,8 @@ fn draw_monitor_detail(
 
             let compact = inner_w < 244.0 * gfx.ui_font_scale;
             let fmt_spd = if compact { format_speed_compact } else { format_speed };
-            let up_col = hex_color(pal.chart_pink);
-            let dn_col = hex_color(pal.chart_blue);
+            let up_col = hex_color(pal.net_up);
+            let dn_col = hex_color(pal.net_down);
             draw_dual_speed_hero(
                 gfx,
                 family,
@@ -5760,7 +5757,11 @@ fn draw_process_table_card(
             .filter_map(|a| a.cpu_pct)
             .fold(10.0, f64::max),
     };
-    let bar_col = hex_color(chart_mark(bar_hex, pal));
+    let bar_col = if crate::theme::system_high_contrast() {
+        hex_color(pal.ink)
+    } else {
+        checked_mark(hex_color(prefs.style_for(key).color(bar_hex)), pal.card, pal.ink)
+    };
     let show_bar = inner_w >= if mode == 2 { 278.0 } else { 236.0 } * gfx.ui_font_scale;
     let bar_w = if mode == 2 { 38.0 } else { 48.0 };
 
@@ -6225,9 +6226,7 @@ fn gpu_readings(snap: &Snapshot, luid: Option<&str>) -> (Option<f64>, Option<f64
 }
 
 fn bar_mark(col: D2D1_COLOR_F, track: D2D1_COLOR_F) -> D2D1_COLOR_F {
-    if rgb_contrast(col, track) >= 3.0 { col }
-    else if rgb_contrast(hex_color("#FFFFFF"), track) >= 3.0 { hex_color("#FFFFFF") }
-    else { hex_color("#000000") }
+    super::meter::contrasting_ink(col, track, 3.0)
 }
 
 fn draw_segmented_bar(

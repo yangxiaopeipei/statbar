@@ -755,7 +755,7 @@ impl View<'_, '_> {
                 let col = if ms < 150 {
                     pal.success
                 } else if ms < 350 {
-                    pal.chart_blue
+                    pal.net_down
                 } else {
                     pal.warning
                 };

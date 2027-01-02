@@ -1707,7 +1707,7 @@ mod tests {
     #[test]
     fn retired_schemes_preserve_theme_and_explicit_colors() {
         let dir = TestDir::new();
-        for (id, expected) in [0, 0, 0, 0, 0, 9, 10, 10, 0].into_iter().enumerate() {
+        for (id, expected) in [0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0].into_iter().enumerate() {
             let json = format!(r#"{{"ThemeMode":2,"ColorScheme":{id},"Styles":{{"system:CPU":{{"Palette":4}}}}}}"#);
             fs::write(dir.0.join("settings.json"), json).unwrap();
             let loaded = Prefs::load_from(&dir.0);

@@ -1017,7 +1017,7 @@ fn quota_bar_color(remaining: f64, pal: &Palette) -> &str {
 }
 
 fn chart_color(pal: &Palette) -> &str {
-    [pal.chart_blue, pal.accent, pal.ink]
+    [pal.accent, pal.net_down, pal.ink]
         .into_iter()
         .find(|color| contrast(color, pal.quota_track) >= 3.0 && contrast(color, pal.card) >= 3.0)
         .unwrap_or(pal.ink)

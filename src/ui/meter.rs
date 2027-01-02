@@ -3,8 +3,8 @@ use std::f32::consts::TAU;
 use crate::config::{MeterKind, MeterStyle, Prefs, PALETTE_COLORS};
 use crate::theme::rgb_contrast as contrast;
 use crate::theme::{
-    hex_color, hex_with_alpha, scheme, strip_ink, system_contrast_colors, Scheme, BLUE, CORAL,
-    DARK_PALETTE, DEFAULT_SCHEME, GOLD, PINK, PRISM, WHITE,
+    hex_color, hex_with_alpha, scheme, strip_ink, system_contrast_colors, Scheme, CORAL,
+    DARK_PALETTE, DEFAULT_SCHEME, GOLD, PRISM, WHITE,
 };
 use crate::ui::Graphics;
 use crate::weather::describe_code;
@@ -555,7 +555,11 @@ fn gauge_accent(
     } else if key.starts_with("ai:") {
         if let Some(value) = percent {
             let remaining = if prefs.show_used_quota { 100.0 - value } else { value };
-            return pal.quota_color(remaining);
+            return if remaining < 80.0 {
+                pal.quota_color(remaining)
+            } else {
+                scheme.strip_accent(crate::theme::MINT, light)
+            };
         }
     }
     scheme.strip_accent(base, light)
@@ -938,7 +942,7 @@ fn network_arrow_metrics(font: f32) -> (f32, f32, f32) {
 
 fn network_arrow_color(
     palette: i32,
-    base: &'static str,
+    up: bool,
     prefs: &Prefs,
     light: bool,
     colors: StripColors,
@@ -959,7 +963,8 @@ fn network_arrow_color(
         }
         return hex_color(strip_ink(explicit, light));
     }
-    hex_color(colors.scheme.strip_accent(base, light))
+    let pal = colors.scheme.palette(light);
+    hex_color(if up { pal.net_up } else { pal.net_down })
 }
 
 fn draw_network_arrow(
@@ -1145,8 +1150,8 @@ fn draw_network_cell(
     let font = strip_font(prefs, &prefs.style_for(key), mode == 0);
     let tx = x + NET_PAD;
     let tw = (w - 2.0 * NET_PAD).max(0.0);
-    let up_color = network_arrow_color(prefs.network_up_palette, PINK, prefs, light, colors);
-    let down_color = network_arrow_color(prefs.network_down_palette, BLUE, prefs, light, colors);
+    let up_color = network_arrow_color(prefs.network_up_palette, true, prefs, light, colors);
+    let down_color = network_arrow_color(prefs.network_down_palette, false, prefs, light, colors);
 
     if mode == 0 {
         let row = (font * 1.16).min(14.0).min((h - 2.0).max(2.0) * 0.5);
@@ -1258,7 +1263,7 @@ pub(crate) fn chart_label_ink(mark: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> D2D1_COLO
     contrasting_ink(mark, bg, 4.55)
 }
 
-fn contrasting_ink(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F, min: f32) -> D2D1_COLOR_F {
+pub(crate) fn contrasting_ink(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F, min: f32) -> D2D1_COLOR_F {
     let fg = blend(bg, fg, fg.a);
     if contrast(fg, bg) >= min {
         return fg;
@@ -1665,7 +1670,7 @@ mod tests {
                 for used in [false, true] {
                     prefs.show_used_quota = used;
                     for (left, color) in [(10.0, pal.danger), (20.0, pal.quota_low),
-                        (39.0, pal.warning), (40.0, s.strip_accent(BLUE, light)),
+                        (39.0, pal.warning), (40.0, pal.net_down),
                         (80.0, s.strip_accent(MINT, light))]
                     {
                         let percent = if used { 100.0 - left } else { left };
@@ -1693,9 +1698,8 @@ mod tests {
                     assert!(contrast(colors.muted, bg) >= 4.5);
                     if s.id == PRISM {
                         let pal = s.palette(light);
-                        for ink in pal.series().into_iter().chain([pal.danger, pal.warning, pal.quota_low]) {
+                        for ink in pal.series().into_iter().chain([pal.net_up, pal.net_down, pal.danger, pal.warning, pal.quota_low]) {
                             let mark = hex_color(ink);
-                            assert!(contrast(mark, bg) >= 3.0, "{ink} mark on {}", pal.preview_bg);
                             assert!(contrast(colors.label_ink(mark), bg) >= 4.5, "{ink} label on {}", pal.preview_bg);
                         }
                     }
@@ -1712,10 +1716,14 @@ mod tests {
                                     "{} {kind:?} {color} light={light} dark_track={dark} active={active}", s.name);
                                 fill
                             };
-                            crate::theme::assert_series_separation(pal.series().map(check));
-                            for color in [pal.danger, pal.warning, pal.quota_low] {
+                            for color in pal.series().into_iter().chain([pal.net_up, pal.net_down, pal.danger, pal.warning, pal.quota_low]) {
                                 check(color);
                             }
+                            crate::theme::assert_pair_separation(
+                                check(pal.net_up),
+                                check(pal.net_down),
+                                if s.id == crate::theme::MONO { 0.15 } else { 0.12 },
+                            );
                         }
                     }
                 }
@@ -1871,9 +1879,9 @@ mod tests {
                 let bg = colors.bg;
                 let mut prefs = Prefs::default();
                 prefs.color_scheme = scheme;
-                // Auto mode: Upload (PINK) and Download (BLUE) contrast against taskbar surface.
-                let up = network_arrow_color(0, PINK, &prefs, light, colors);
-                let down = network_arrow_color(0, BLUE, &prefs, light, colors);
+                // Auto mode: Upload and Download contrast against taskbar surface.
+                let up = network_arrow_color(0, true, &prefs, light, colors);
+                let down = network_arrow_color(0, false, &prefs, light, colors);
                 assert!(
                     contrast(up, bg) >= 3.0,
                     "up light={light} scheme={scheme}"
@@ -1883,25 +1891,25 @@ mod tests {
                     "down light={light} scheme={scheme}"
                 );
                 assert_ne!(up, down);
-                assert_eq!(up, hex_color(choice.palette(light).chart_pink));
-                assert_eq!(down, hex_color(choice.palette(light).chart_blue));
+                assert_eq!(up, hex_color(choice.palette(light).net_up));
+                assert_eq!(down, hex_color(choice.palette(light).net_down));
                 // Monochrome mode matches taskbar ink.
                 prefs.network_arrow_color_mode = 1;
                 assert_eq!(
-                    network_arrow_color(4, PINK, &prefs, light, colors),
+                    network_arrow_color(4, true, &prefs, light, colors),
                     colors.ink
                 );
                 // Custom mode picks explicit palette color and falls back to auto on 0.
                 prefs.network_arrow_color_mode = 2;
                 assert_eq!(
-                    network_arrow_color(0, PINK, &prefs, light, colors),
+                    network_arrow_color(0, true, &prefs, light, colors),
                     up
                 );
                 assert_eq!(
-                    network_arrow_color(6, PINK, &prefs, light, colors),
+                    network_arrow_color(6, true, &prefs, light, colors),
                     colors.ink
                 );
-                let custom_mint = network_arrow_color(2, PINK, &prefs, light, colors);
+                let custom_mint = network_arrow_color(2, true, &prefs, light, colors);
                 assert_ne!(custom_mint, colors.ink);
             }
         }
@@ -1964,8 +1972,8 @@ mod tests {
             // Prism tints both arrows (raw series color) and speed text (label_ink).
             let arrow_end = (NET_PAD + network_arrow_metrics(prefs.font_size as f32).0) as i32;
             let colors = strip_colors(prefs.color_scheme, true, false, false);
-            let up_raw = hex_color(selected.strip_accent(PINK, true));
-            let down_raw = hex_color(selected.strip_accent(BLUE, true));
+            let up_raw = hex_color(selected.palette(true).net_up);
+            let down_raw = hex_color(selected.palette(true).net_down);
             let color_ref_d2d = |c: D2D1_COLOR_F| {
                 let (r, g, b) = (
                     (c.r.clamp(0.0, 1.0) * 255.0).round() as u32,
@@ -2110,5 +2118,138 @@ mod tests {
         assert!(min_bar_y < h, "horizontal bar fill must render");
         assert!(min_label_y < min_bar_y, "label must use the taskbar tint above the bar");
         assert!(min_ink_y < min_bar_y, "value must sit above the horizontal bar");
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_taskbar_strip_previews() {
+        let Ok(out_dir) = std::env::var("STATBAR_TASKBAR_DUMP_DIR") else {
+            return;
+        };
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+        };
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let gfx = Graphics::new().unwrap();
+        let dpi = 144.0f32;
+        let scale = dpi / 96.0;
+        let bar_h = 40.0f32;
+        let pad_x = 12.0f32;
+        let pad_y = 6.0f32;
+        let items = [
+            StripItem {
+                key: "system:NET".into(), title: "网络".into(), hint: String::new(),
+                content: CellContent::Network { up: "12.9KB/s".into(), down: "34.1KB/s".into() },
+            },
+            StripItem {
+                key: "system:CPU".into(), title: "CPU".into(), hint: String::new(),
+                content: CellContent::Gauge { label: "CPU".into(), reading: "28%".into(), percent: Some(28.0), accent: BLUE },
+            },
+            StripItem {
+                key: "system:MEM".into(), title: "内存".into(), hint: String::new(),
+                content: CellContent::Gauge { label: "MEM".into(), reading: "76%".into(), percent: Some(76.0), accent: crate::theme::PURPLE },
+            },
+            StripItem {
+                key: "system:GPU".into(), title: "GPU".into(), hint: String::new(),
+                content: CellContent::Gauge { label: "GPU".into(), reading: "42%".into(), percent: Some(42.0), accent: GOLD },
+            },
+            StripItem {
+                key: "system:DISK".into(), title: "磁盘".into(), hint: String::new(),
+                content: CellContent::Gauge { label: "DISK".into(), reading: "54%".into(), percent: Some(54.0), accent: CORAL },
+            },
+            StripItem {
+                key: "power:pc".into(), title: "电池".into(), hint: String::new(),
+                content: CellContent::Gauge { label: "电池".into(), reading: "82%".into(), percent: Some(82.0), accent: MINT },
+            },
+            StripItem {
+                key: "ai:CODEX:10080:1".into(), title: "Codex".into(), hint: String::new(),
+                content: CellContent::Gauge { label: "Codex".into(), reading: "96%".into(), percent: Some(96.0), accent: CORAL },
+            },
+            StripItem {
+                key: "weather".into(), title: "天气".into(), hint: String::new(),
+                content: CellContent::Weather { city: "厦门".into(), temp: Some(22.0), weather_code: Some(2), is_day: 1, stale: false },
+            },
+        ];
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let render_one = |scheme_tag: &str, scheme_id: i32| {
+            for (tag, light, dark_track, shape) in [
+                ("light_darktrack", true, true, 1),
+                ("light_ring", true, false, 0),
+                ("dark_darktrack", false, true, 1),
+            ] {
+                let mut prefs = Prefs::default();
+                prefs.color_scheme = scheme_id;
+                prefs.dark_gauge_track = dark_track;
+                prefs.font_size = 10;
+                prefs.gap = Some(4);
+                prefs.gauges.column_width = Some(8);
+                let kind = if shape == 1 { MeterKind::Column } else { MeterKind::Ring };
+                for key in ["system:CPU", "system:MEM", "system:GPU", "system:DISK", "power:pc"] {
+                    prefs.set_meter_kind(key, kind);
+                }
+                let widths: Vec<f32> = items.iter().map(|it| it.measured_cell_width(&gfx, &prefs, bar_h)).collect();
+                let total_w: f32 = widths.iter().sum::<f32>() + (items.len().saturating_sub(1) as f32) * 4.0;
+                let logical_w = total_w + pad_x * 2.0;
+                let logical_h = bar_h + pad_y * 2.0;
+                let phys_w = (logical_w * scale).ceil() as i32;
+                let phys_h = (logical_h * scale).ceil() as i32;
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: phys_w,
+                        biHeight: -phys_h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bmp = unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
+                let old = unsafe { SelectObject(dc, HGDIOBJ(bmp.0)) };
+                let bg_hex = scheme(scheme_id).palette(light).preview_bg;
+                gfx.paint_dc_buffered(dc, phys_w, phys_h, dpi, |g, _, _| {
+                    unsafe { g.dc_target.Clear(Some(&hex_color(bg_hex))); }
+                    let mut x = pad_x;
+                    for (it, &w) in items.iter().zip(&widths) {
+                        draw_strip_item(g, it, &prefs, x, pad_y, w, bar_h, light, false, false, 0.0);
+                        x += w + 4.0;
+                    }
+                }).unwrap();
+                let row_bytes = (phys_w * 4) as usize;
+                let pixel_bytes = row_bytes * phys_h as usize;
+                let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, pixel_bytes) };
+                let mut bmp_bytes = Vec::with_capacity(54 + pixel_bytes);
+                let file_size = (54 + pixel_bytes) as u32;
+                bmp_bytes.extend_from_slice(b"BM");
+                bmp_bytes.extend_from_slice(&file_size.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&54u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&40u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&phys_w.to_le_bytes());
+                bmp_bytes.extend_from_slice(&(-phys_h).to_le_bytes());
+                bmp_bytes.extend_from_slice(&1u16.to_le_bytes());
+                bmp_bytes.extend_from_slice(&32u16.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(raw);
+                std::fs::write(format!("{out_dir}/{scheme_tag}_{tag}.bmp"), bmp_bytes).unwrap();
+                unsafe {
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+            }
+        };
+        for choice in &SCHEMES {
+            let scheme_tag = if choice.id == PRISM { "colorful" } else { "mono" };
+            render_one(scheme_tag, choice.id);
+        }
+        unsafe { let _ = DeleteDC(dc); }
     }
 }

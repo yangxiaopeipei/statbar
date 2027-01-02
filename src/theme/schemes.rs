@@ -1,10 +1,9 @@
 //! Numeric IDs are persisted in settings, independently of display order.
-use super::{Palette, Series, DARK_PALETTE, LIGHT_PALETTE, SERIES_KEYS};
+use super::{Palette, Series, DARK_PALETTE, LIGHT_PALETTE, PINK, SERIES_KEYS};
 
 pub const PRISM: i32 = 0;
 pub const DEFAULT_SCHEME: i32 = PRISM;
-const LAVA: i32 = 9;
-const AURORA: i32 = 10;
+pub const MONO: i32 = 3;
 
 pub struct Scheme {
     pub id: i32,
@@ -31,73 +30,112 @@ impl Scheme {
         let Some(i) = SERIES_KEYS.iter().position(|&key| key == base) else {
             return base;
         };
-        self.palette(light).series()[i]
+        let pal = self.palette(light);
+        if self.id == MONO {
+            // Keep taskbar hardware gauges uniformly crisp while separating upload from download.
+            if base == PINK {
+                pal.chart_pink
+            } else {
+                pal.chart_blue
+            }
+        } else {
+            pal.series()[i]
+        }
     }
 }
 
 pub fn scheme(id: i32) -> &'static Scheme {
-    // Preserve the nearest accent for retired Orange Soda, Berry Pink and Lime Green.
+    // Map retired Graphite Blue to Monochrome; other retired schemes fall back to Colorful.
     let id = match id {
-        5 => LAVA,
-        6 | 7 => AURORA,
+        8 => MONO,
         _ => id,
     };
     SCHEMES.iter().find(|s| s.id == id).unwrap_or(&SCHEMES[0])
 }
 
-// SERIES_KEYS order: CPU/download, upload, GPU, battery, memory, disk.
+// SERIES_KEYS order: CPU (orange), CPU companion (deep/peach orange), GPU (bright gold),
+// battery (green), memory (purple), disk (pink). Network gets dedicated red/blue slots below
+// so all seven taskbar categories use pure chromatic basic colors (zero gray, zero transitional hues).
 pub(super) const PRISM_LIGHT: Series = [
-    "#0075F5", "#DB3877", "#C4129E", "#121984", "#A45E0D", "#105432",
+    "#DE5800", "#8F3000", "#C28A00", "#0F7235", "#864BF6", "#BD1D68",
 ];
 pub(super) const PRISM_DARK: Series = [
-    "#00ECFF", "#FF6EB4", "#FF9935", "#58B2FF", "#FFDB00", "#10F596",
+    "#FF8A2B", "#FFD0A2", "#FACC15", "#38D978", "#A78BFA", "#F472B6",
 ];
+pub(super) const PRISM_NET_LIGHT: (&str, &str) = ("#DC2626", "#1D5CE6");
+pub(super) const PRISM_NET_DARK: (&str, &str) = ("#FF5252", "#5CA4FF");
+// Same-hue secondary companions: (mem_pool, mem_commit, gpu_shared, disk_read, disk_write).
+pub(super) const PRISM_COMPANION_LIGHT: (&str, &str, &str, &str, &str) = (
+    "#4C1D95", "#5B21B6", "#6B4C00", "#831246", "#DE4B90",
+);
+pub(super) const PRISM_COMPANION_DARK: (&str, &str, &str, &str, &str) = (
+    "#E6DAFF", "#D4C2FF", "#FFF09E", "#F472B6", "#FCE0F0",
+);
 
-pub static SCHEMES: [Scheme; 3] = [
+// Pure achromatic grayscale (R == G == B): zero chromatic ink across UI, status, weather and charts.
+const MONO_LIGHT: Palette = Palette {
+    selected: "#E2E2E6",
+    selected_border: "#4A4A4A",
+    danger_border: "#5C5C5C",
+    accent: "#181818",
+    success: "#383838",
+    warning: "#464646",
+    danger: "#101010",
+    quota_low: "#2E2E2E",
+    warm: "#525252",
+    chart_blue: "#181818",
+    chart_pink: "#6E6E6E",
+    chart_amber: "#242424",
+    chart_mint: "#383838",
+    chart_purple: "#424242",
+    chart_coral: "#565656",
+    net_up: "#6E6E6E",
+    net_down: "#181818",
+    mem_pool: "#6E6E6E",
+    mem_commit: "#181818",
+    gpu_shared: "#6E6E6E",
+    disk_read: "#181818",
+    disk_write: "#6E6E6E",
+    ..LIGHT_PALETTE
+};
+
+const MONO_DARK: Palette = Palette {
+    selected: "#36363A",
+    selected_border: "#B2B2B2",
+    danger_border: "#9C9C9C",
+    accent: "#F4F4F4",
+    success: "#D8D8D8",
+    warning: "#C8C8C8",
+    danger: "#FFFFFF",
+    quota_low: "#E0E0E0",
+    warm: "#B6B6B6",
+    chart_blue: "#FAFAFA",
+    chart_pink: "#969696",
+    chart_amber: "#F5F5F5",
+    chart_mint: "#DDDDDD",
+    chart_purple: "#CECECE",
+    chart_coral: "#B2B2B2",
+    net_up: "#969696",
+    net_down: "#FAFAFA",
+    mem_pool: "#969696",
+    mem_commit: "#FAFAFA",
+    gpu_shared: "#969696",
+    disk_read: "#FAFAFA",
+    disk_write: "#969696",
+    ..DARK_PALETTE
+};
+
+pub static SCHEMES: [Scheme; 2] = [
     Scheme {
         id: PRISM,
-        name: "棱镜青",
+        name: "多彩",
         light: LIGHT_PALETTE,
         dark: DARK_PALETTE,
     },
     Scheme {
-        id: LAVA,
-        name: "熔岩橙",
-        light: LIGHT_PALETTE.with_theme(
-            "#FEDDBF",
-            "#A44314",
-            "#974017",
-            [
-                "#DA4500", "#667285", "#B40FE5", "#035362", "#8D1B3B", "#401702",
-            ],
-        ),
-        dark: DARK_PALETTE.with_theme(
-            "#4B311F",
-            "#F3A365",
-            "#F3AB74",
-            [
-                "#FF9200", "#AEB9C9", "#F8A98C", "#FFF4CC", "#FFD855", "#FECCA8",
-            ],
-        ),
-    },
-    Scheme {
-        id: AURORA,
-        name: "极光紫",
-        light: LIGHT_PALETTE.with_theme(
-            "#E5DEFF",
-            "#6544A4",
-            "#613A9F",
-            [
-                "#8338EC", "#118B52", "#0579AF", "#2C2C3C", "#7D2C01", "#80206C",
-            ],
-        ),
-        dark: DARK_PALETTE.with_theme(
-            "#392F54",
-            "#C5ACF5",
-            "#CCB6F5",
-            [
-                "#BF8BFF", "#01D98B", "#7DC4CB", "#EEFCFF", "#8EEFD5", "#CACAFE",
-            ],
-        ),
+        id: MONO,
+        name: "单色",
+        light: MONO_LIGHT,
+        dark: MONO_DARK,
     },
 ];
