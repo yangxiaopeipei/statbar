@@ -73,7 +73,7 @@
 > **Windows SmartScreen 提示**：由于本项目暂未购买商业代码签名证书，首次运行可执行文件时 Windows 可能提示「Windows 已保护你的电脑」。所有正式发行包均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/statbar/actions/workflows/release.yml) 从公开源码自动编译，你可以核对 `SHA256SUMS.txt` 后选择「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
 >
 > ```powershell
-> Get-FileHash .\StatBar_0.1.2_x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\StatBar_0.1.3_x64-portable.zip -Algorithm SHA256
 > ```
 
 ### 常用交互

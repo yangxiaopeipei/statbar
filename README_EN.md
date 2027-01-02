@@ -73,7 +73,7 @@ Download the latest release from [GitHub Releases](https://github.com/yangxiaope
 > **Windows SmartScreen notice**: Because this independent project does not currently purchase a commercial code-signing certificate, Windows SmartScreen may show a warning on first launch. All official builds are compiled directly from public source via [GitHub Actions](https://github.com/yangxiaopeipei/statbar/actions/workflows/release.yml). You can verify `SHA256SUMS.txt` and click **More info → Run anyway**, or build from source below:
 >
 > ```powershell
-> Get-FileHash .\StatBar_0.1.2_x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\StatBar_0.1.3_x64-portable.zip -Algorithm SHA256
 > ```
 
 ### Configuration & Data
